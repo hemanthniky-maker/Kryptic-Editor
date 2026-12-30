@@ -18,10 +18,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Subtitles
@@ -75,6 +77,8 @@ fun KrypticEditorTopBar(
     onPickSrt: () -> Unit,
     onRequestDiscard: () -> Unit,
     onOpenExportSheet: () -> Unit,
+    onOpenAiMagicSheet: () -> Unit = {},
+    onOpenApiKeySettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -131,6 +135,18 @@ fun KrypticEditorTopBar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        IconButton(
+            onClick = onOpenAiMagicSheet,
+            modifier = Modifier.testTag("editor_ai_magic_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = "AI Magic Edit",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
             )
         }
 
@@ -343,6 +359,21 @@ fun KrypticEditorTopBar(
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Import SRT")
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showSettingsDialog = false
+                            onOpenApiKeySettings()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_settings_api_key_button")
+                    ) {
+                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("AI Settings / Gemini API Key")
                     }
 
                     OutlinedButton(

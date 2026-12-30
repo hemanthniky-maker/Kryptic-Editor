@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
@@ -110,6 +111,7 @@ import com.example.model.EditorUiState
 import com.example.model.ExportResolution
 import com.example.model.NewProjectConfig
 import com.example.ui.components.AmbientObsidianBackdrop
+import com.example.ui.components.KrypticAiMagicBottomSheet
 import com.example.ui.components.KrypticEditorExpandedToolSheet
 import com.example.ui.components.KrypticEditorExportBottomSheet
 import com.example.ui.components.KrypticEditorTextInputDialogs
@@ -117,6 +119,7 @@ import com.example.ui.components.KrypticEditorTimeline
 import com.example.ui.components.KrypticEditorToolBottomRail
 import com.example.ui.components.KrypticEditorTopBar
 import com.example.ui.components.KrypticEditorViewport
+import com.example.ui.components.KrypticGeminiApiKeyDialog
 import com.example.ui.components.KrypticOpenSourceLicensesDialog
 import com.example.ui.components.KrypticTabHeader
 import com.example.ui.components.KrypticTimelineResizeHandle
@@ -245,6 +248,16 @@ fun EditorScreen(
     onTapTimelineItem: (EditorTrackType, String, Boolean) -> Unit = { _, _, _ -> },
     onEnsureItemSelectedForMenu: (EditorTrackType, String) -> Unit = { _, _ -> },
     onDeleteSelected: () -> Unit = {},
+    onOpenAiMagicSheet: () -> Unit = {},
+    onDismissAiMagicSheet: () -> Unit = {},
+    onOpenApiKeyDialog: () -> Unit = {},
+    onDismissApiKeyDialog: () -> Unit = {},
+    onSaveGeminiApiKey: (String) -> Unit = {},
+    onClearGeminiApiKey: () -> Unit = {},
+    onPickAiBackgroundMusic: () -> Unit = {},
+    onClearAiBackgroundMusic: () -> Unit = {},
+    onStartAiMagicEdit: (String) -> Unit = {},
+    onCancelAiMagicEdit: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val project = uiState.project
@@ -253,6 +266,8 @@ fun EditorScreen(
             savedDrafts = uiState.savedDrafts,
             draftThumbnails = draftThumbnails,
             isLoading = uiState.isLoadingMedia,
+            hasGeminiApiKey = uiState.hasGeminiApiKey,
+            onOpenApiKeySettings = onOpenApiKeyDialog,
             onNewProject = { cfg ->
                 onSetPendingNewProjectConfig(cfg)
                 onPickClips()
@@ -261,6 +276,15 @@ fun EditorScreen(
             onDeleteDraft = onDeleteDraft,
             modifier = modifier
         )
+        if (uiState.showApiKeyDialog) {
+            KrypticGeminiApiKeyDialog(
+                hasSavedKey = uiState.hasGeminiApiKey,
+                savedKeyHint = uiState.geminiApiKeyHint,
+                onSaveKey = onSaveGeminiApiKey,
+                onClearKey = onClearGeminiApiKey,
+                onDismiss = onDismissApiKeyDialog
+            )
+        }
         return
     }
 
@@ -718,7 +742,9 @@ fun EditorScreen(
                     onDiscardAndCloseProject()
                 }
             },
-            onOpenExportSheet = onOpenExportSheet
+            onOpenExportSheet = onOpenExportSheet,
+            onOpenAiMagicSheet = onOpenAiMagicSheet,
+            onOpenApiKeySettings = onOpenApiKeyDialog
         )
     }
 
@@ -1042,6 +1068,37 @@ fun EditorScreen(
         )
     }
 
+    if (uiState.showAiMagicSheet) {
+        val targetClip = uiState.activeClip?.takeIf { !it.isImage }
+            ?: project.clips.firstOrNull { !it.isImage }
+        KrypticAiMagicBottomSheet(
+            targetClipName = targetClip?.displayName,
+            hasSavedKey = uiState.hasGeminiApiKey,
+            aiMusicName = uiState.aiMusicDisplayName,
+            stripMetadata = uiState.exportSettings.stripMetadata,
+            editState = uiState.aiMagicState,
+            onToggleStripMetadata = { enabled ->
+                onUpdateExportSettings { it.copy(stripMetadata = enabled) }
+            },
+            onPickMusic = onPickAiBackgroundMusic,
+            onClearMusic = onClearAiBackgroundMusic,
+            onOpenApiKeySettings = onOpenApiKeyDialog,
+            onStartMagicEdit = onStartAiMagicEdit,
+            onCancelMagicEdit = onCancelAiMagicEdit,
+            onDismiss = onDismissAiMagicSheet
+        )
+    }
+
+    if (uiState.showApiKeyDialog) {
+        KrypticGeminiApiKeyDialog(
+            hasSavedKey = uiState.hasGeminiApiKey,
+            savedKeyHint = uiState.geminiApiKeyHint,
+            onSaveKey = onSaveGeminiApiKey,
+            onClearKey = onClearGeminiApiKey,
+            onDismiss = onDismissApiKeyDialog
+        )
+    }
+
     if (showExitConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showExitConfirmDialog = false },
@@ -1237,6 +1294,8 @@ private fun EditorStudioHome(
     savedDrafts: List<EditorDraftSummary>,
     draftThumbnails: Map<String, Bitmap>,
     isLoading: Boolean,
+    hasGeminiApiKey: Boolean,
+    onOpenApiKeySettings: () -> Unit,
     onNewProject: (NewProjectConfig) -> Unit,
     onOpenDraft: (String) -> Unit,
     onDeleteDraft: (String) -> Unit,
@@ -1260,6 +1319,16 @@ private fun EditorStudioHome(
                 title = stringResource(id = R.string.app_name),
                 modifier = Modifier.widthIn(max = 720.dp),
                 actions = {
+                    IconButton(
+                        onClick = onOpenApiKeySettings,
+                        modifier = Modifier.testTag("editor_home_ai_key_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = "AI Settings / Gemini API Key",
+                            tint = if (hasGeminiApiKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(
                         onClick = { showLicensesDialog = true },
                         modifier = Modifier.testTag("editor_home_licenses_button")

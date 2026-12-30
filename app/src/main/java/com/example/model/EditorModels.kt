@@ -652,7 +652,14 @@ data class EditorUiState(
     val canRedo: Boolean = false,
     val exportSettings: EditorExportSettings = EditorExportSettings(),
     val showExportSheet: Boolean = false,
-    val exportState: EditorExportState = EditorExportState.Idle
+    val exportState: EditorExportState = EditorExportState.Idle,
+    val hasGeminiApiKey: Boolean = false,
+    val geminiApiKeyHint: String? = null,
+    val showApiKeyDialog: Boolean = false,
+    val showAiMagicSheet: Boolean = false,
+    val aiMusicUriString: String? = null,
+    val aiMusicDisplayName: String? = null,
+    val aiMagicState: AiMagicEditState = AiMagicEditState.Idle
 ) {
     val activeClip: EditorClip?
         get() = if (activeClipId != null) project?.clips?.firstOrNull { it.id == activeClipId } else null

@@ -56,6 +56,8 @@ zxing = "3.5.4"
 commonsNet = "3.13.0"
 jsch = "2.28.10"
 smbj = "0.15.0"
+kotlinxSerializationJson = "1.8.1"
+mlkitFaceDetection = "16.1.7"
 
 
 [libraries]
@@ -130,11 +132,14 @@ zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" 
 commons-net = { group = "commons-net", name = "commons-net", version.ref = "commonsNet" }
 jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
 smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
+kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
 
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 google-devtools-ksp = { id = "com.google.devtools.ksp", version.ref = "googleDevtoolsKsp" }
 secrets = { id = "com.google.android.libraries.mapsplatform.secrets-gradle-plugin", version.ref = "secretsGradlePlugin" }
 google-services = { id = "com.google.gms.google-services", version.ref = "googleServices" }

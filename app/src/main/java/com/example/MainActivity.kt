@@ -100,6 +100,15 @@ private fun KrypticEditorApp(
         }
     }
 
+    // Zero-permission system document picker for optional AI Magic Edit background music
+    val editorAiMusicPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            editorViewModel.setAiBackgroundMusic(uri)
+        }
+    }
+
     LaunchedEffect(editorEvent) {
         val event = editorEvent ?: return@LaunchedEffect
         when (event) {
@@ -266,7 +275,19 @@ private fun KrypticEditorApp(
                 onResetTextStyle = editorViewModel::resetActiveTextStyle,
                 onTapTimelineItem = editorViewModel::tapTimelineItem,
                 onEnsureItemSelectedForMenu = editorViewModel::ensureItemSelectedForMenu,
-                onDeleteSelected = editorViewModel::deleteSelectedTimelineItems
+                onDeleteSelected = editorViewModel::deleteSelectedTimelineItems,
+                onOpenAiMagicSheet = editorViewModel::openAiMagicSheet,
+                onDismissAiMagicSheet = editorViewModel::dismissAiMagicSheet,
+                onOpenApiKeyDialog = editorViewModel::openApiKeyDialog,
+                onDismissApiKeyDialog = editorViewModel::dismissApiKeyDialog,
+                onSaveGeminiApiKey = editorViewModel::saveGeminiApiKey,
+                onClearGeminiApiKey = editorViewModel::clearGeminiApiKey,
+                onPickAiBackgroundMusic = {
+                    editorAiMusicPickerLauncher.launch(arrayOf("audio/*"))
+                },
+                onClearAiBackgroundMusic = editorViewModel::clearAiBackgroundMusic,
+                onStartAiMagicEdit = editorViewModel::runAiMagicEdit,
+                onCancelAiMagicEdit = editorViewModel::cancelAiMagicEdit
             )
         }
     }
