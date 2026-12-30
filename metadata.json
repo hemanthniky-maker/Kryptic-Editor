@@ -1,0 +1,6 @@
+{
+  "name": "Kryptic Editor",
+  "description": "Standalone dark mobile video editor with multi-track timeline, color grading, speed & transform tools, audio & subtitle layering, and metadata-stripped MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="database" path="kryptic_explorer.db" />
+    <exclude domain="database" path="kryptic_explorer.db-shm" />
+    <exclude domain="database" path="kryptic_explorer.db-wal" />
+    <exclude domain="file" path="private_vault" />
+    <exclude domain="file" path="private_vault_thumbs" />
+    <exclude domain="file" path="explorer_trash" />
+    <exclude domain="file" path="datastore" />
+</full-backup-content>

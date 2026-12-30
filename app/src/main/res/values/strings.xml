@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Kryptic Editor</string>
+    <string name="brand_tagline">STANDALONE VIDEO EDITOR</string>
+    <string name="saved_location_label">Saved to Movies/Kryptic Editor</string>
+    <string name="cd_app_logo">Kryptic Editor logo</string>
+    <string name="cd_share_video">Share edited video</string>
+    <string name="cd_open_video">Preview edited video</string>
+    <string name="nav_editor">Kryptic Editor</string>
+</resources>
