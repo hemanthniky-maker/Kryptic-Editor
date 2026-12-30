@@ -23,7 +23,7 @@ android {
   }
 
   base {
-    archivesName.set("KrypticFiles")
+    archivesName.set("KrypticEditor")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
