@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AiTranscriptCache
 import com.example.data.EditorStorage
@@ -135,8 +136,8 @@ class KrypticUpgradesRobolectricTest {
     }
 
     @Test
-    fun `ai api key dialog hides all model ids and model fields`() {
-        var capturedModelId: String? = "UNSET"
+    fun `ai api key dialog supports per-provider model selection and connected state`() {
+        var capturedModelId: String? = null
         val settings = AiProviderSettings(
             selectedProvider = AiProvider.GEMINI,
             configs = AiProviderSettings.defaultConfigs() + (
@@ -153,6 +154,7 @@ class KrypticUpgradesRobolectricTest {
                     settings = settings,
                     verificationState = AiKeyVerificationState.Idle,
                     onVerifyAndSaveConfig = { _, _, modelId, _ -> capturedModelId = modelId },
+                    onSwitchProvider = { _, modelId, _ -> capturedModelId = modelId },
                     onClearKey = {},
                     onResetVerification = {},
                     onDismiss = {}
@@ -160,14 +162,15 @@ class KrypticUpgradesRobolectricTest {
             }
         }
 
-        // Model ID input and model names must NOT exist anywhere in UI
-        composeRule.onAllNodesWithTag("ai_model_id_input").assertCountEquals(0)
-        composeRule.onAllNodesWithText("gemini-", substring = true, ignoreCase = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("helium", substring = true, ignoreCase = true).assertCountEquals(0)
-        composeRule.onAllNodesWithText("big-pickle", substring = true, ignoreCase = true).assertCountEquals(0)
+        // Unchanged active connected provider displays "Connected & Active" button
+        composeRule.onNodeWithTag("ai_model_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("gemini_api_key_save_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Connected & Active", substring = true).assertIsDisplayed()
 
+        // Changing model enables saving immediately with that chosen model ID
+        composeRule.onNodeWithTag("ai_model_input").performScrollTo().performTextReplacement("gemini-2.5-flash")
         composeRule.onNodeWithTag("gemini_api_key_save_button").performScrollTo().performClick()
-        assertEquals("", capturedModelId)
+        assertEquals("gemini-2.5-flash", capturedModelId)
     }
 
     @Test

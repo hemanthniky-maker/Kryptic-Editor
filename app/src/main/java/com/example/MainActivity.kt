@@ -26,8 +26,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -113,10 +115,15 @@ private fun KrypticEditorApp(
         }
     }
 
-    // Optional notification permission (Android 13+) for live foreground service progress
+    // Optional notification permission (Android 13+) for live foreground service progress.
+    // Wait until permission dialog resolves so Android shows the ongoing & completion notifications reliably.
+    var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { /* Job proceeds either way; notification displays when granted */ }
+    ) {
+        pendingNotificationAction?.invoke()
+        pendingNotificationAction = null
+    }
 
     LaunchedEffect(editorEvent) {
         val event = editorEvent ?: return@LaunchedEffect
@@ -297,9 +304,11 @@ private fun KrypticEditorApp(
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED
                     ) {
+                        pendingNotificationAction = { editorViewModel.runAiSubtitles() }
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        editorViewModel.runAiSubtitles()
                     }
-                    editorViewModel.runAiSubtitles()
                 },
                 onCancelAiSubtitles = editorViewModel::cancelAiSubtitles,
                 onOpenSubtitleStudio = editorViewModel::openSubtitleStudio,
@@ -308,6 +317,10 @@ private fun KrypticEditorApp(
                 onOpenApiKeyDialog = editorViewModel::openApiKeyDialog,
                 onDismissApiKeyDialog = editorViewModel::dismissApiKeyDialog,
                 onVerifyAndSaveAiProviderConfig = editorViewModel::verifyAndSaveAiProviderConfig,
+                onSwitchActiveAiProvider = editorViewModel::switchActiveAiProvider,
+                onResetAiProviderUsage = editorViewModel::resetAiProviderUsage,
+                onRefreshDiscoveredModels = editorViewModel::refreshDiscoveredModels,
+                onCancelAiKeyVerification = editorViewModel::cancelAiKeyVerification,
                 onClearAiProviderKey = editorViewModel::clearAiProviderKey,
                 onResetAiKeyVerification = editorViewModel::resetAiKeyVerification,
                 onPickAiBackgroundMusic = {
@@ -320,9 +333,11 @@ private fun KrypticEditorApp(
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED
                     ) {
+                        pendingNotificationAction = { editorViewModel.runAiMagicEdit(prompt) }
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        editorViewModel.runAiMagicEdit(prompt)
                     }
-                    editorViewModel.runAiMagicEdit(prompt)
                 },
                 onCancelAiMagicEdit = editorViewModel::cancelAiMagicEdit,
                 onResolvePending4kImport = editorViewModel::resolvePending4kImport,

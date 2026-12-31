@@ -12,6 +12,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Base64
+import com.example.model.AiCaptionPlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
 import com.example.model.DetectedFace
@@ -249,7 +250,9 @@ object AiVideoAnalyzer {
                 audioMp3Bytes = audioMp3Bytes,
                 spokenTranscript = spokenTranscript,
                 fineSpeechWindows = fineSpeechWindows,
-                detectedSpeakerCount = maxVisibleFaces
+                detectedSpeakerCount = maxVisibleFaces,
+                rawPcmBytes = videoPcmBytes,
+                pcmSampleRateHz = PCM_SAMPLE_RATE
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
@@ -713,6 +716,247 @@ object AiVideoAnalyzer {
             }
         }
         return merged.take(300)
+    }
+
+    /**
+     * Deterministic on-device multi-speaker clustering using fundamental voice pitch (F0),
+     * spectral brightness (zero-crossing rate), pause gaps, and optional ML Kit face-side cuts.
+     * Never requires extra API calls or network bandwidth, making it reliable across all providers.
+     */
+    fun clusterSpeakersByVoice(
+        cues: List<AiCaptionPlan>,
+        pcmBytes: ByteArray?,
+        sampleRateHz: Int = PCM_SAMPLE_RATE,
+        faceSamples: List<FaceSample> = emptyList()
+    ): List<AiCaptionPlan> {
+        if (cues.size < 2) return cues
+
+        data class CueAcousticFeatures(
+            val idx: Int,
+            val pitchNorm: Double,
+            val zcrNorm: Double,
+            val pitchHz: Double,
+            val faceX: Float?,
+            val hasVoice: Boolean
+        )
+
+        val sampleCount = (pcmBytes?.size ?: 0) / 2
+        val samples = if (pcmBytes != null && sampleCount > 0 && sampleRateHz >= 8000) {
+            val sb = ByteBuffer.wrap(pcmBytes, 0, sampleCount * 2)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asShortBuffer()
+            FloatArray(sampleCount) { i -> sb.get(i) / 32768f }
+        } else null
+
+        val singleFaces = faceSamples.filter { it.faces.size <= 1 }
+        val faceXs = singleFaces.map { it.centerX }
+        val hasClearFaceFlip = singleFaces.size >= 2 &&
+            ((faceXs.maxOrNull() ?: 0.5f) - (faceXs.minOrNull() ?: 0.5f)) >= 0.24f
+        val faceMidpoint = if (hasClearFaceFlip) {
+            ((faceXs.minOrNull() ?: 0.5f) + (faceXs.maxOrNull() ?: 0.5f)) / 2f
+        } else 0.5f
+
+        val features = cues.mapIndexed { idx, cue ->
+            val midTime = (cue.startSec + cue.endSec) * 0.5
+            val nearFace = if (hasClearFaceFlip) {
+                singleFaces.minByOrNull { kotlin.math.abs(it.timeSec - midTime) }?.centerX
+            } else null
+
+            if (samples == null) {
+                return@mapIndexed CueAcousticFeatures(
+                    idx = idx,
+                    pitchNorm = 0.5,
+                    zcrNorm = 0.5,
+                    pitchHz = 0.0,
+                    faceX = nearFace,
+                    hasVoice = false
+                )
+            }
+
+            val sIdx = (cue.startSec * sampleRateHz).toInt().coerceIn(0, (samples.size - 1).coerceAtLeast(0))
+            val eIdx = (cue.endSec * sampleRateHz).toInt().coerceIn(sIdx, samples.size)
+            val frameLen = (sampleRateHz * 0.025).toInt().coerceAtLeast(200)
+            val hopLen = (frameLen / 2).coerceAtLeast(100)
+            if (eIdx - sIdx < frameLen) {
+                return@mapIndexed CueAcousticFeatures(idx, 0.5, 0.5, 0.0, nearFace, false)
+            }
+
+            val minLag = (sampleRateHz / 320.0).toInt().coerceAtLeast(20)
+            val maxLag = (sampleRateHz / 75.0).toInt().coerceAtLeast(minLag + 4)
+            val pitches = mutableListOf<Double>()
+            val zcrs = mutableListOf<Double>()
+
+            var pos = sIdx
+            while (pos + frameLen <= eIdx) {
+                var energy = 0.0
+                var zc = 0
+                for (j in 0 until frameLen) {
+                    val v = samples[pos + j]
+                    energy += v * v
+                    if (j > 0 && ((v >= 0f && samples[pos + j - 1] < 0f) || (v < 0f && samples[pos + j - 1] >= 0f))) {
+                        zc++
+                    }
+                }
+                val rms = sqrt(energy / frameLen)
+                if (rms >= 0.015) {
+                    zcrs += zc.toDouble() / frameLen.toDouble()
+                    var bestLag = -1
+                    var bestCorr = 0.0
+                    var zeroLag = 0.0
+                    val acLen = frameLen - maxLag
+                    if (acLen > 64) {
+                        for (j in 0 until acLen) {
+                            val v = samples[pos + j].toDouble()
+                            zeroLag += v * v
+                        }
+                        if (zeroLag > 1e-6) {
+                            val maxLoopLag = min(maxLag, frameLen - 32)
+                            val corrVals = DoubleArray(maxLoopLag + 1)
+                            for (lag in minLag..maxLoopLag) {
+                                var num = 0.0
+                                var lagSq = 0.0
+                                for (j in 0 until acLen) {
+                                    val a = samples[pos + j].toDouble()
+                                    val b = samples[pos + j + lag].toDouble()
+                                    num += a * b
+                                    lagSq += b * b
+                                }
+                                val norm = num / sqrt(zeroLag * lagSq + 1e-9)
+                                corrVals[lag] = norm
+                                if (norm > bestCorr) {
+                                    bestCorr = norm
+                                    bestLag = lag
+                                }
+                            }
+                            if (bestCorr >= 0.42) {
+                                val cutoff = bestCorr * 0.94
+                                for (lag in minLag..maxLoopLag) {
+                                    val cur = corrVals[lag]
+                                    val prev = if (lag > minLag) corrVals[lag - 1] else cur
+                                    val next = if (lag < maxLoopLag) corrVals[lag + 1] else cur
+                                    if (cur >= cutoff && cur >= prev && cur >= next) {
+                                        bestLag = lag
+                                        break
+                                    }
+                                }
+                                if (bestLag > 0) {
+                                    pitches += sampleRateHz.toDouble() / bestLag.toDouble()
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += hopLen
+            }
+
+            if (pitches.isEmpty() && zcrs.isEmpty()) {
+                CueAcousticFeatures(idx, 0.5, 0.5, 0.0, nearFace, false)
+            } else {
+                val sortedP = pitches.sorted()
+                val medPitch = if (sortedP.isNotEmpty()) sortedP[sortedP.size / 2] else 145.0
+                val meanZcr = if (zcrs.isNotEmpty()) zcrs.average() else 0.08
+                CueAcousticFeatures(
+                    idx = idx,
+                    pitchNorm = ((medPitch - 75.0) / 225.0).coerceIn(0.0, 1.0),
+                    zcrNorm = (meanZcr / 0.25).coerceIn(0.0, 1.0),
+                    pitchHz = medPitch,
+                    faceX = nearFace,
+                    hasVoice = pitches.isNotEmpty()
+                )
+            }
+        }
+
+        val voiced = features.filter { it.hasVoice }
+        val scores = voiced.map { it.pitchNorm * 0.72 + it.zcrNorm * 0.28 }.sorted()
+        val hasAcousticSplit = if (scores.size >= 4) {
+            val lowScore = scores[(scores.size * 0.15).toInt().coerceIn(0, scores.lastIndex)]
+            val highScore = scores[(scores.size * 0.85).toInt().coerceIn(0, scores.lastIndex)]
+            val pitchesSorted = voiced.map { it.pitchHz }.sorted()
+            val lowHz = pitchesSorted[(pitchesSorted.size * 0.15).toInt().coerceIn(0, pitchesSorted.lastIndex)]
+            val highHz = pitchesSorted[(pitchesSorted.size * 0.85).toInt().coerceIn(0, pitchesSorted.lastIndex)]
+            (highScore - lowScore) >= 0.16 || (highHz - lowHz) >= 24.0
+        } else false
+
+        if (!hasAcousticSplit && !hasClearFaceFlip) {
+            return cues
+        }
+
+        if (!hasAcousticSplit && hasClearFaceFlip) {
+            val firstSideLeft = (features.first().faceX ?: faceMidpoint) < faceMidpoint
+            return cues.mapIndexed { idx, cue ->
+                val isLeft = (features[idx].faceX ?: faceMidpoint) < faceMidpoint
+                cue.copy(speaker = if (isLeft == firstSideLeft) 1 else 2)
+            }
+        }
+
+        // 2-means clustering seeded with 15th & 85th percentile voice features
+        val orderedVoiced = voiced.sortedBy { it.pitchNorm * 0.72 + it.zcrNorm * 0.28 }
+        var c0Pitch = orderedVoiced[(orderedVoiced.size * 0.15).toInt().coerceIn(0, orderedVoiced.lastIndex)].pitchNorm
+        var c0Zcr = orderedVoiced[(orderedVoiced.size * 0.15).toInt().coerceIn(0, orderedVoiced.lastIndex)].zcrNorm
+        var c1Pitch = orderedVoiced[(orderedVoiced.size * 0.85).toInt().coerceIn(0, orderedVoiced.lastIndex)].pitchNorm
+        var c1Zcr = orderedVoiced[(orderedVoiced.size * 0.85).toInt().coerceIn(0, orderedVoiced.lastIndex)].zcrNorm
+
+        val labels = IntArray(features.size) { 0 }
+        repeat(8) {
+            for (i in features.indices) {
+                val f = features[i]
+                if (!f.hasVoice) continue
+                val d0 = (f.pitchNorm - c0Pitch) * (f.pitchNorm - c0Pitch) * 1.6 +
+                    (f.zcrNorm - c0Zcr) * (f.zcrNorm - c0Zcr) * 0.6
+                val d1 = (f.pitchNorm - c1Pitch) * (f.pitchNorm - c1Pitch) * 1.6 +
+                    (f.zcrNorm - c1Zcr) * (f.zcrNorm - c1Zcr) * 0.6
+                labels[i] = if (d0 <= d1) 0 else 1
+            }
+            val g0 = features.indices.filter { features[it].hasVoice && labels[it] == 0 }
+            val g1 = features.indices.filter { features[it].hasVoice && labels[it] == 1 }
+            if (g0.isNotEmpty()) {
+                c0Pitch = g0.map { features[it].pitchNorm }.average()
+                c0Zcr = g0.map { features[it].zcrNorm }.average()
+            }
+            if (g1.isNotEmpty()) {
+                c1Pitch = g1.map { features[it].pitchNorm }.average()
+                c1Zcr = g1.map { features[it].zcrNorm }.average()
+            }
+        }
+
+        // Fill unvoiced cues & enforce pause continuity smoothing so rapid mid-sentence words don't flicker
+        for (i in features.indices) {
+            if (!features[i].hasVoice) {
+                labels[i] = if (i > 0) labels[i - 1] else 0
+            }
+        }
+        for (i in 1 until features.lastIndex) {
+            val cueDur = (cues[i].endSec - cues[i].startSec).coerceAtLeast(0.0)
+            val prevGap = (cues[i].startSec - cues[i - 1].endSec).coerceAtLeast(0.0)
+            val nextGap = (cues[i + 1].startSec - cues[i].endSec).coerceAtLeast(0.0)
+            val pitchDiffPrev = kotlin.math.abs(features[i].pitchHz - features[i - 1].pitchHz)
+            val sameFaceSide = if (hasClearFaceFlip && features[i].faceX != null && features[i - 1].faceX != null) {
+                (features[i].faceX!! < faceMidpoint) == (features[i - 1].faceX!! < faceMidpoint)
+            } else true
+            if (labels[i - 1] == labels[i + 1] &&
+                labels[i] != labels[i - 1] &&
+                cueDur < 0.55 &&
+                pitchDiffPrev < 35.0 &&
+                prevGap < 0.25 &&
+                nextGap < 0.25 &&
+                sameFaceSide
+            ) {
+                labels[i] = labels[i - 1]
+            }
+        }
+
+        val count0 = labels.count { it == 0 }
+        val count1 = labels.count { it == 1 }
+        val minShare = minOf(count0, count1).toDouble() / labels.size.coerceAtLeast(1).toDouble()
+        if (minShare < 0.12 && !hasClearFaceFlip) {
+            return cues
+        }
+
+        val firstLabel = labels.first()
+        return cues.mapIndexed { idx, cue ->
+            val spk = if (labels[idx] == firstLabel) 1 else 2
+            cue.copy(speaker = spk)
+        }
     }
 
     private fun round2(value: Double): Double =

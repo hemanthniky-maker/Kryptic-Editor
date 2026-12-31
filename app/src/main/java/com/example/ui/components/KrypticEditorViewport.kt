@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.example.R
@@ -95,6 +96,7 @@ import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
 import com.example.model.PreviewQuality
 import com.example.model.SafeZonePreset
+import com.example.model.TextAnimationStyle
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
@@ -134,6 +136,9 @@ fun KrypticEditorViewport(
     onCommitContinuousEdit: () -> Unit,
     previewQuality: PreviewQuality = PreviewQuality.FULL,
     safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
+    isScrubbing: Boolean = false,
+    isViewportSuspended: Boolean = false,
+    filmstrips: Map<String, List<Bitmap>> = emptyMap(),
     onCyclePreviewQuality: () -> Unit = {},
     onCycleSafeZonePreset: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -440,20 +445,52 @@ fun KrypticEditorViewport(
                         // so Android never detaches/stalls the TextureView hardware surface right on the cut seam.
                         val showVideoView = clip != null && !clip.isImage && track.visible
                         val videoAlpha = if (showVideoView) alphaVal else 0f
+                        val scrubThumbBmp = if (isScrubbing && showVideoView && clip != null) {
+                            val frames = filmstrips[clip.id].orEmpty()
+                            if (frames.isNotEmpty()) {
+                                val frac = (localEffMs.toFloat() / clip.effectiveDurationMs.coerceAtLeast(1L).toFloat())
+                                    .coerceIn(0f, 1f)
+                                val idx = (frac * (frames.size - 1)).roundToInt().coerceIn(0, frames.lastIndex)
+                                frames[idx].takeIf { !it.isRecycled }
+                            } else null
+                        } else null
 
                         Box(
                             modifier = layerTransformMod.graphicsLayer {
                                 alpha = videoAlpha
                             }
                         ) {
+                            if (scrubThumbBmp != null) {
+                                Image(
+                                    bitmap = scrubThumbBmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            rotationZ = rotZ
+                                            scaleX = rotScale
+                                            scaleY = rotScale
+                                        }
+                                )
+                            }
                             AndroidView(
                                 factory = { ctx ->
                                     (LayoutInflater.from(ctx).inflate(R.layout.editor_player_view, null, false) as PlayerView).apply {
-                                        this.player = ep
+                                        this.player = if (isViewportSuspended) null else ep
                                     }
                                 },
                                 update = { pv ->
-                                    if (pv.player !== ep) pv.player = ep
+                                    if (isViewportSuspended) {
+                                        if (pv.player != null) pv.player = null
+                                    } else {
+                                        if (pv.player !== ep) {
+                                            pv.player = ep
+                                            if (!ep.isPlaying) {
+                                                ep.seekTo(ep.currentPosition)
+                                            }
+                                        }
+                                    }
                                     val desiredVis = if (showVideoView) View.VISIBLE else View.INVISIBLE
                                     if (pv.visibility != desiredVis) {
                                         pv.visibility = desiredVis
@@ -634,7 +671,15 @@ fun KrypticEditorViewport(
                 val stageW = stageSize.width.toFloat()
                 val stageH = stageSize.height.toFloat()
                 val previewScale = minOf(stageW, stageH) / 360f
-                val maxTextWidthDp = with(density) { (stageW * 0.84f).toDp() }
+                val defaultMaxTextWidthDp = with(density) { (stageW * 0.84f).toDp() }
+                val subtitleMaxTextWidthDp = with(density) { (stageW * 0.68f).toDp() }
+                val safeInsetFractions = when (safeZonePreset) {
+                    SafeZonePreset.REELS -> floatArrayOf(0.11f, 0.24f, 0.16f, 0.05f)
+                    SafeZonePreset.TIKTOK -> floatArrayOf(0.10f, 0.26f, 0.17f, 0.05f)
+                    SafeZonePreset.SHORTS -> floatArrayOf(0.10f, 0.22f, 0.16f, 0.05f)
+                    SafeZonePreset.UNIVERSAL -> floatArrayOf(0.12f, 0.26f, 0.18f, 0.05f)
+                    SafeZonePreset.OFF -> null
+                }
 
                 visibleTexts.forEach { ov ->
                     key(ov.id) {
@@ -645,18 +690,51 @@ fun KrypticEditorViewport(
                         val textSp = with(density) { textPx.toSp() }
                         val padHDp = with(density) { (textPx * ov.pillPaddingHFactor.coerceIn(0.1f, 1.6f)).toDp() }
                         val padVDp = with(density) { (textPx * ov.pillPaddingVFactor.coerceIn(0.05f, 1.0f)).toDp() }
-                        val pillRadiusDp = with(density) { (textPx * ov.pillCornerRadiusFactor.coerceIn(0f, 1.0f)).toDp() }
+                        val pillRadiusDp = with(density) { (textPx * ov.pillCornerRadiusFactor.coerceIn(0f, 1f)).toDp() }
                         val pillRadiusPx = with(density) { pillRadiusDp.toPx() }
                         val pillBgColor = if (ov.hasBackgroundPill) {
                             Color(ov.pillColorHex).copy(alpha = ov.pillOpacity.coerceIn(0f, 1f))
                         } else Color.Transparent
 
                         val textLocalSec = ((playheadMs - ov.startMs).coerceIn(0L, ov.durationMs)) / 1000.0
-                        val evalX = ov.effectivePositionXAt(textLocalSec)
-                        val evalY = ov.effectivePositionYAt(textLocalSec)
-                        val evalScale = ov.effectiveScaleAt(textLocalSec)
+                        val rawEvalX = ov.effectivePositionXAt(textLocalSec)
+                        val rawEvalY = ov.effectivePositionYAt(textLocalSec)
+                        val evalX = if (ov.isSubtitle && safeInsetFractions != null) {
+                            val minX = safeInsetFractions[3] + 0.14f
+                            val maxX = 1f - safeInsetFractions[2] - 0.18f
+                            rawEvalX.coerceIn(minX.coerceAtMost(maxX), maxX.coerceAtLeast(minX))
+                        } else rawEvalX
+                        val evalY = if (ov.isSubtitle && safeInsetFractions != null) {
+                            val minY = safeInsetFractions[0] + 0.05f
+                            val maxY = 1f - safeInsetFractions[1] - 0.06f
+                            rawEvalY.coerceIn(minY.coerceAtMost(maxY), maxY.coerceAtLeast(minY))
+                        } else rawEvalY
+
+                        val animScale = when (ov.animationStyle) {
+                            TextAnimationStyle.POP -> {
+                                val t = (textLocalSec / 0.18).coerceIn(0.0, 1.0).toFloat()
+                                if (t < 0.7f) 0.78f + (t / 0.7f) * 0.28f else 1.06f - ((t - 0.7f) / 0.3f) * 0.06f
+                            }
+                            else -> 1f
+                        }
+                        val animSlideYPx = when (ov.animationStyle) {
+                            TextAnimationStyle.SLIDE_UP -> {
+                                val t = (textLocalSec / 0.20).coerceIn(0.0, 1.0).toFloat()
+                                val easeOut = 1f - (1f - t) * (1f - t)
+                                with(density) { 18.dp.toPx() } * (1f - easeOut)
+                            }
+                            else -> 0f
+                        }
+                        val animAlpha = when (ov.animationStyle) {
+                            TextAnimationStyle.FADE,
+                            TextAnimationStyle.SLIDE_UP -> (textLocalSec / 0.20).coerceIn(0.0, 1.0).toFloat()
+                            TextAnimationStyle.POP -> (textLocalSec / 0.10).coerceIn(0.0, 1.0).toFloat()
+                            TextAnimationStyle.NONE -> 1f
+                        }
+
+                        val evalScale = ov.effectiveScaleAt(textLocalSec) * animScale
                         val evalRot = ov.effectiveRotationAt(textLocalSec)
-                        val evalOpacity = ov.effectiveOpacityAt(textLocalSec)
+                        val evalOpacity = (ov.effectiveOpacityAt(textLocalSec) * animAlpha).coerceIn(0f, 1f)
 
                         val centerXPx = stageW * evalX
                         val centerYPx = stageH * evalY
@@ -689,9 +767,10 @@ fun KrypticEditorViewport(
                                         placeable.place(leftX, topY)
                                     }
                                 }
-                                .widthIn(max = maxTextWidthDp)
+                                .widthIn(max = if (ov.isSubtitle) subtitleMaxTextWidthDp else defaultMaxTextWidthDp)
                                 .onSizeChanged { textOverlaySizes[ov.id] = it }
                                 .graphicsLayer {
+                                    translationY = animSlideYPx
                                     scaleX = evalScale
                                     scaleY = evalScale
                                     rotationZ = evalRot

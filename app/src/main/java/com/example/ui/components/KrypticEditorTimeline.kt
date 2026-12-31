@@ -394,6 +394,16 @@ fun KrypticEditorTimeline(
     var kfStripExpanded by remember(keyframeTarget?.itemId) {
         mutableStateOf((keyframeTarget?.totalCount ?: 0) > 0)
     }
+    var prevKfCount by remember(keyframeTarget?.itemId) {
+        mutableIntStateOf(keyframeTarget?.totalCount ?: 0)
+    }
+    LaunchedEffect(keyframeTarget?.totalCount) {
+        val curCount = keyframeTarget?.totalCount ?: 0
+        if (prevKfCount == 0 && curCount > 0) {
+            kfStripExpanded = true
+        }
+        prevKfCount = curCount
+    }
     var selectedKfProperty by remember(keyframeTarget?.itemId) {
         mutableStateOf(
             keyframeTarget?.keyframes?.entries?.firstOrNull { it.value.isNotEmpty() }?.key
@@ -587,6 +597,60 @@ fun KrypticEditorTimeline(
                 onJumpAdjacentKeyframe = onJumpAdjacentKeyframe,
                 onClearKeyframes = onClearKeyframes
             )
+            if (showUnifiedKfLane) {
+                val hasAnyAtPlayhead = keyframeTarget.keyframes.values.flatten().any {
+                    abs(it.timeOffsetSec - keyframeTarget.localSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(leftRailWidthDp)
+                            .drawBehind {
+                                drawLine(
+                                    color = outlineVariant.copy(alpha = 0.45f),
+                                    start = Offset(size.width - 0.5f, 0f),
+                                    end = Offset(size.width - 0.5f, size.height),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
+                            .padding(vertical = 2.dp)
+                    ) {
+                        KeyframeStripHeaderCell(
+                            propertyLabel = "KF·${effectiveKfProperty.shortLaneLabel()}",
+                            count = keyframeTarget.totalCount,
+                            hasKeyframeAtPlayhead = hasAnyAtPlayhead,
+                            isLocked = keyframeTarget.isLocked,
+                            onSelect = { kfStripExpanded = !kfStripExpanded },
+                            onDeleteAll = { onClearKeyframes(null) }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(horizontalScrollState, enabled = !isPinching && !pinchSessionActive)
+                            .background(surfaceLow)
+                            .padding(start = sidePadDp, end = sidePadDp, top = 2.dp, bottom = 2.dp)
+                    ) {
+                        Box(modifier = Modifier.width(canvasWidthDp)) {
+                            KeyframeStripLane(
+                                target = keyframeTarget,
+                                selectedProperty = effectiveKfProperty,
+                                dpPerSec = dpPerSec,
+                                onSeekToRelativeSec = { sec ->
+                                    onSeekToClipRelativeSec(keyframeTarget.timelineStartMs, sec)
+                                },
+                                onMoveKeyframe = onMoveKeyframe
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = outlineVariant.copy(alpha = 0.2f))
+            }
         }
         Box(
             modifier = Modifier
@@ -896,20 +960,6 @@ fun KrypticEditorTimeline(
                             }
                         }
                     }
-                }
-
-                if (keyframeTarget != null && showUnifiedKfLane) {
-                    val hasAnyAtPlayhead = keyframeTarget.keyframes.values.flatten().any {
-                        abs(it.timeOffsetSec - keyframeTarget.localSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
-                    }
-                    KeyframeStripHeaderCell(
-                        propertyLabel = "KF·${effectiveKfProperty.shortLaneLabel()}",
-                        count = keyframeTarget.totalCount,
-                        hasKeyframeAtPlayhead = hasAnyAtPlayhead,
-                        isLocked = keyframeTarget.isLocked,
-                        onSelect = { kfStripExpanded = !kfStripExpanded },
-                        onDeleteAll = { onClearKeyframes(null) }
-                    )
                 }
 
                 // Blank filler cells matching extra expanded timeline height (no icons or labels)
@@ -1703,18 +1753,6 @@ fun KrypticEditorTimeline(
                                 }
                             }
                         }
-                    }
-
-                    if (keyframeTarget != null && showUnifiedKfLane) {
-                        KeyframeStripLane(
-                            target = keyframeTarget,
-                            selectedProperty = effectiveKfProperty,
-                            dpPerSec = dpPerSec,
-                            onSeekToRelativeSec = { sec ->
-                                onSeekToClipRelativeSec(keyframeTarget.timelineStartMs, sec)
-                            },
-                            onMoveKeyframe = onMoveKeyframe
-                        )
                     }
 
                     // Blank filler lanes matching extra expanded timeline height (no icons or labels)

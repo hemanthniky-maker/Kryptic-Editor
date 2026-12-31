@@ -123,10 +123,19 @@ object AiDirectorService {
 
     internal fun maxConcurrentRequestsForTesting(): Int = singleFlightDispatcher.maxRequests
 
+    private val verifyDispatcher: okhttp3.Dispatcher by lazy {
+        okhttp3.Dispatcher().apply {
+            maxRequests = 4
+            maxRequestsPerHost = 2
+        }
+    }
+
     private val verifyClient: OkHttpClient by lazy {
-        httpClient.newBuilder()
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+        OkHttpClient.Builder()
+            .dispatcher(verifyDispatcher)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -213,14 +222,7 @@ Rules:
         modelId: String? = null,
         customBaseUrl: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        apiOperationMutex.withLock {
-            paceBeforeNextRequest()
-            try {
-                verifyProviderKeyLocked(provider, apiKey, modelId, customBaseUrl)
-            } finally {
-                markApiRequestFinished()
-            }
-        }
+        verifyProviderKeyLocked(provider, apiKey, modelId, customBaseUrl)
     }
 
     private suspend fun verifyProviderKeyLocked(
@@ -261,29 +263,41 @@ Rules:
                 verifyClient.newCall(probeReq).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
-                        when (provider) {
-                            AiProvider.GEMINI -> {
-                                val ranked = rankAvailableGeminiModels(body)
-                                if (ranked.isNotEmpty()) {
-                                    geminiModelCache[cleanedKey.hashCode()] = ranked
-                                }
-                            }
-                            AiProvider.GROQ,
-                            AiProvider.HUGGINGFACE,
-                            AiProvider.VERCEL_AI,
-                            AiProvider.CLOUDFLARE -> {
-                                val ranked = rankOpenAiCompatibleChatModels(provider, body)
-                                if (ranked.isNotEmpty()) {
-                                    openAiCompatibleModelCache[modelCacheKey(provider, cleanedKey, baseUrl)] = ranked
-                                }
-                            }
-                            AiProvider.OPENAI -> {
-                                // OpenAI GET /v1/models succeeds even with $0 API credits; probe 1-token quota status cleanly.
-                                verifyOpenAiQuotaAfterModelsCheck(baseUrl, cleanedKey, resolvedModel)
-                            }
-                            else -> Unit
+                        cacheModelsFromResponse(provider, cleanedKey, baseUrl, body)
+                        if (provider == AiProvider.OPENAI) {
+                            verifyOpenAiQuotaAfterModelsCheck(baseUrl, cleanedKey, resolvedModel)
                         }
                         return@runCatching "Verified & Connected (${provider.displayName})"
+                    }
+                    if (provider == AiProvider.CLOUDFLARE && (resp.code == 403 || resp.code == 404)) {
+                        val fallbackUrl = "${baseUrl.trimEnd('/')}/models"
+                        val fallbackReq = Request.Builder()
+                            .url(fallbackUrl)
+                            .header("Authorization", "Bearer $cleanedKey")
+                            .get()
+                            .build()
+                        verifyClient.newCall(fallbackReq).execute().use { fbResp ->
+                            val fbBody = fbResp.body?.string().orEmpty()
+                            if (fbResp.isSuccessful) {
+                                cacheModelsFromResponse(provider, cleanedKey, baseUrl, fbBody)
+                                return@runCatching "Verified & Connected (${provider.displayName})"
+                            }
+                            if (fbResp.code == 404 || fbResp.code == 405) {
+                                return@runCatching verifyOpenAiCompatibleChatPing(
+                                    provider,
+                                    baseUrl,
+                                    cleanedKey,
+                                    FALLBACK_CLOUDFLARE_CHAT_MODELS.first()
+                                )
+                            }
+                            if (fbResp.code == 401 || fbResp.code == 403) {
+                                val parsed = parseApiError(fbBody.ifBlank { body }, cleanedKey)
+                                throw IOException(
+                                    parsed.detail?.let { "Unauthorized (${fbResp.code}): $it" }
+                                        ?: "Invalid or unauthorized Cloudflare Workers AI token (HTTP ${fbResp.code})."
+                                )
+                            }
+                        }
                     }
                     if (resp.code == 401 || resp.code == 403) {
                         val parsed = parseApiError(body, cleanedKey)
@@ -298,7 +312,6 @@ Rules:
                         throw IOException(format429Error(provider, parsed, retrySec))
                     }
                     if (provider.isOpenAiCompatible && (resp.code == 404 || resp.code == 405)) {
-                        // Some OpenAI-compatible servers don't expose GET /models; try minimal completion ping
                         return@runCatching verifyOpenAiCompatibleChatPing(provider, baseUrl, cleanedKey, resolvedModel)
                     }
                     val parsed = parseApiError(body, cleanedKey)
@@ -311,6 +324,82 @@ Rules:
                 throw IOException("Timed out verifying ${provider.displayName} key. Check your internet connection and try again.")
             } catch (_: UnknownHostException) {
                 throw IOException("Unable to reach ${provider.displayName}. Check your internet connection.")
+            }
+        }
+    }
+
+    private fun cacheModelsFromResponse(
+        provider: AiProvider,
+        cleanedKey: String,
+        baseUrl: String,
+        body: String
+    ): List<String> = when (provider) {
+        AiProvider.GEMINI -> {
+            val ranked = rankAvailableGeminiModels(body)
+            if (ranked.isNotEmpty()) geminiModelCache[cleanedKey.hashCode()] = ranked
+            ranked
+        }
+        AiProvider.GROQ,
+        AiProvider.HUGGINGFACE,
+        AiProvider.VERCEL_AI,
+        AiProvider.CLOUDFLARE -> {
+            val ranked = rankOpenAiCompatibleChatModels(provider, body)
+            if (ranked.isNotEmpty()) openAiCompatibleModelCache[modelCacheKey(provider, cleanedKey, baseUrl)] = ranked
+            ranked
+        }
+        else -> {
+            val ids = parseGenericModelIds(body)
+            if (ids.isNotEmpty()) openAiCompatibleModelCache[modelCacheKey(provider, cleanedKey, baseUrl)] = ids
+            ids
+        }
+    }
+
+    private fun parseGenericModelIds(listModelsBody: String): List<String> = runCatching {
+        val root = jsonCodec.parseToJsonElement(listModelsBody).jsonObject
+        val arr = (root["data"] ?: root["result"] ?: root["models"])?.jsonArray ?: return@runCatching emptyList()
+        arr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            (obj["id"] ?: obj["name"])?.jsonPrimitive?.contentOrNull?.trim()?.removePrefix("models/")?.takeIf { it.isNotEmpty() }
+        }.distinct()
+    }.getOrDefault(emptyList())
+
+    suspend fun fetchAvailableModels(
+        provider: AiProvider,
+        apiKey: String,
+        customBaseUrl: String? = null
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        val cleanedKey = apiKey.trim()
+        if (cleanedKey.isEmpty()) {
+            return@withContext Result.success(fallbackChatModelsFor(provider))
+        }
+        val baseUrl = resolveBaseUrl(provider, customBaseUrl)
+        if (provider == AiProvider.CLOUDFLARE && AiProvider.extractCloudflareAccountId(customBaseUrl) == null) {
+            return@withContext Result.success(FALLBACK_CLOUDFLARE_CHAT_MODELS)
+        }
+        runCatching {
+            val req = buildVerificationModelsRequest(provider, baseUrl, cleanedKey)
+            verifyClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    val found = cacheModelsFromResponse(provider, cleanedKey, baseUrl, body)
+                    return@runCatching found.ifEmpty {
+                        if (provider == AiProvider.GEMINI) FALLBACK_GEMINI_MODELS else fallbackChatModelsFor(provider)
+                    }
+                }
+                if (provider == AiProvider.CLOUDFLARE && (resp.code == 403 || resp.code == 404)) {
+                    val fbReq = Request.Builder()
+                        .url("${baseUrl.trimEnd('/')}/models")
+                        .header("Authorization", "Bearer $cleanedKey")
+                        .get()
+                        .build()
+                    verifyClient.newCall(fbReq).execute().use { fbResp ->
+                        if (fbResp.isSuccessful) {
+                            val fbFound = cacheModelsFromResponse(provider, cleanedKey, baseUrl, fbResp.body?.string().orEmpty())
+                            return@runCatching fbFound.ifEmpty { FALLBACK_CLOUDFLARE_CHAT_MODELS }
+                        }
+                    }
+                }
+                if (provider == AiProvider.GEMINI) FALLBACK_GEMINI_MODELS else fallbackChatModelsFor(provider)
             }
         }
     }
@@ -431,7 +520,7 @@ Rules:
             }
             .post(pingPayload.toRequestBody(jsonMediaType))
             .build()
-        return httpClient.newCall(req).execute().use { resp ->
+        return verifyClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (resp.isSuccessful) {
                 "Verified & Connected (${provider.displayName})"
@@ -575,11 +664,11 @@ Rules:
             ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
 
         val candidates = buildList {
+            if (explicitOverride != null && explicitOverride != "gemini-3.1-flash-lite") {
+                add(explicitOverride)
+            }
             if (liveRanked.isNotEmpty()) {
                 liveRanked.forEach { if (it !in this) add(it) }
-            }
-            if (explicitOverride != null && explicitOverride !in this && explicitOverride != "gemini-3.1-flash-lite") {
-                add(explicitOverride)
             }
             FALLBACK_GEMINI_MODELS.forEach { if (it !in this) add(it) }
         }
@@ -637,7 +726,7 @@ Rules:
         var sawTransientRateLimit = false
         var timeoutCount = 0
 
-        for (modelId in candidates.take(6)) {
+        for (modelId in candidates.take(8)) {
             if (timeoutCount >= 2) break
             // After a timeout, skip heavier non-flash/pro models so fallback hits a fast endpoint
             if (timeoutCount > 0 && modelId.contains("pro", ignoreCase = true) && candidates.any { it !in triedModels && it.contains("flash", ignoreCase = true) }) {
@@ -731,8 +820,9 @@ Rules:
     ): Pair<List<AiCaptionPlan>, Int>? {
         val payload = buildGeminiTranscribeRequestJson(analysis).toString()
         var timeoutCount = 0
-        for (modelId in candidates.take(4)) {
-            if (timeoutCount >= 1) break
+        var lastErrorMessage: String? = null
+        for (modelId in candidates.take(8)) {
+            if (timeoutCount >= 2) break
             var attempt = callGeminiGenerateContent(modelId, apiKey, payload)
             if (!attempt.succeeded && attempt.httpCode == 429 && !attempt.isQuotaExhausted) {
                 delay(computeRetryDelayMs(attempt.retryAfterSec, attemptIndex = 0))
@@ -742,12 +832,18 @@ Rules:
                 val parsed = parseGeminiTranscriptJson(attempt.candidateText, analysis.durationSec)
                 if (parsed != null) return parsed
             }
-            if (attempt.httpCode == 401 || attempt.httpCode == 403 || (attempt.httpCode == 429 && attempt.isQuotaExhausted)) {
+            if (attempt.httpCode == 401 || attempt.httpCode == 403) {
                 throw IOException(attempt.errorMessage ?: "Gemini API rejected request (HTTP ${attempt.httpCode}).")
+            }
+            if (!attempt.succeeded && attempt.errorMessage != null) {
+                lastErrorMessage = attempt.errorMessage
             }
             if (attempt.isTimeout) {
                 timeoutCount++
             }
+        }
+        if (lastErrorMessage != null) {
+            throw IOException(lastErrorMessage)
         }
         return null
     }
@@ -852,21 +948,25 @@ Rules:
         }
     }.getOrDefault(emptyList())
 
-    private fun isModelUnavailableError(attempt: GenerateAttempt): Boolean {
-        if (attempt.httpCode == 404) return true
-        if (attempt.httpCode == 400) {
-            val msg = attempt.errorMessage.orEmpty().lowercase(Locale.US)
-            return msg.contains("model") && (
+    internal fun isModelUnavailableError(httpCode: Int, errorMessage: String?): Boolean {
+        if (httpCode == 404 || httpCode == 410 || httpCode == 422) return true
+        val msg = errorMessage.orEmpty().lowercase(Locale.US)
+        if (httpCode == 400) {
+            return (msg.contains("model") && (
                 msg.contains("not found") ||
                     msg.contains("does not exist") ||
                     msg.contains("decommission") ||
                     msg.contains("deprecated") ||
                     msg.contains("unsupported") ||
-                    msg.contains("invalid")
-                )
+                    msg.contains("invalid") ||
+                    msg.contains("no longer")
+                )) || msg.contains("no longer available") || msg.contains("gone")
         }
         return false
     }
+
+    private fun isModelUnavailableError(attempt: GenerateAttempt): Boolean =
+        isModelUnavailableError(attempt.httpCode, attempt.errorMessage)
 
     private suspend fun generateWithOpenAiCompatibleProvider(
         provider: AiProvider,
@@ -917,8 +1017,21 @@ Rules:
                             cues = finalCues,
                             analysis = analysis
                         )
-                        if (diarized != null) {
+                        if (diarized != null && diarized.map { it.speaker }.distinct().size > 1) {
                             finalCues = diarized
+                        }
+                    }
+                    if (finalCues.size >= 2 && finalCues.map { it.speaker }.distinct().size <= 1) {
+                        val clustered = AiVideoAnalyzer.clusterSpeakersByVoice(
+                            cues = finalCues,
+                            pcmBytes = analysis.rawPcmBytes,
+                            sampleRateHz = analysis.pcmSampleRateHz,
+                            faceSamples = analysis.faceSamples
+                        )
+                        finalCues = if (clustered.map { it.speaker }.distinct().size > 1) {
+                            clustered
+                        } else {
+                            applyFaceCutSpeakerHeuristic(finalCues, analysis)
                         }
                     }
                     capturedWhisperCues = finalCues
@@ -961,15 +1074,9 @@ Rules:
                     if (found.isNotEmpty()) openAiCompatibleModelCache[cacheKey] = found
                 }
             buildList {
-                if (provider == AiProvider.CLOUDFLARE) {
-                    // Prefer verified high-throughput Cloudflare Workers AI instruct models first
-                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
-                    discovered.forEach { if (it !in this) add(it) }
-                } else {
-                    discovered.forEach { if (it !in this) add(it) }
-                    if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
-                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
-                }
+                if (explicitOverride != null) add(explicitOverride)
+                discovered.forEach { if (it !in this) add(it) }
+                fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
             }
         } else {
             listOf(explicitOverride ?: provider.defaultModelId)
@@ -1045,8 +1152,8 @@ Rules:
             if (attempt.httpCode == 401 || attempt.httpCode == 403 || (attempt.httpCode == 429 && attempt.isQuotaExhausted)) {
                 break
             }
-            // Rotate to the next active model on deprecated/unavailable model errors (e.g., Groq 404)
-            if (shouldDiscover && (isModelUnavailableError(attempt) || attempt.isTimeout)) {
+            // Rotate to the next active model on deprecated/unavailable/transient errors
+            if (shouldDiscover && (isModelUnavailableError(attempt) || attempt.isTimeout || attempt.httpCode >= 500 || (attempt.httpCode == 429 && !attempt.isQuotaExhausted))) {
                 continue
             }
             break
@@ -2078,7 +2185,7 @@ Rules:
         val minor = match?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
         val genScore = major * 1_000_000L + minor * 10_000L
         val isPreviewOrExp = lower.contains("preview") || lower.contains("-exp") || lower.contains("experimental")
-        val stabilityBonus = if (!isPreviewOrExp) 5_000L else 0L
+        val stabilityBonus = if (!isPreviewOrExp) 2_500_000L else 0L
         val tierBonus = when {
             lower.contains("helium") -> 4_500L
             lower.contains("flash-lite") -> 4_000L
@@ -2202,7 +2309,7 @@ Rules:
     ): JsonObject {
         val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
             "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
-            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here"}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25}"""
+            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"cross_dissolve","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2236,7 +2343,7 @@ Rules:
     ): JsonObject {
         val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
             "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
-            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here"}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25}"""
+            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"cross_dissolve","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2328,12 +2435,114 @@ STRICT RULES:
         }
     }
 
+    /**
+     * Repairs truncated or fence-wrapped JSON responses from token-limited LLMs by closing
+     * open string literals, trimming trailing incomplete tokens/commas, and closing open containers.
+     */
+    internal fun repairTruncatedJson(raw: String): String {
+        val unfenced = stripThinkingBlocks(raw)
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val startBrace = unfenced.indexOf('{')
+        if (startBrace < 0) return unfenced
+        val body = unfenced.substring(startBrace)
+        val stack = ArrayDeque<Char>()
+        var inString = false
+        var escaped = false
+        var balancedEnd = -1
+        for (i in body.indices) {
+            val ch = body[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> stack.addLast('}')
+                    '[' -> stack.addLast(']')
+                    '}', ']' -> {
+                        if (stack.isNotEmpty() && stack.last() == ch) {
+                            stack.removeLast()
+                            if (stack.isEmpty()) {
+                                balancedEnd = i
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (balancedEnd >= 0) {
+            return body.substring(0, balancedEnd + 1)
+        }
+
+        // Truncated before root '}' closed: peel back any trailing incomplete fragment to last safe boundary
+        var truncated = body
+        if (inString) {
+            val lastQuote = truncated.lastIndexOf('"')
+            val prevComma = truncated.lastIndexOf(',')
+            val prevOpenBrace = truncated.lastIndexOf('{')
+            val prevOpenBracket = truncated.lastIndexOf('[')
+            val cutAt = maxOf(prevComma, prevOpenBrace, prevOpenBracket)
+            truncated = if (cutAt >= 0 && lastQuote > cutAt) {
+                val keepOpen = body[cutAt] != ','
+                body.substring(0, if (keepOpen) cutAt + 1 else cutAt)
+            } else {
+                "$truncated\""
+            }
+        }
+        // Remove dangling colon/key fragments (e.g. `,"foo":` or `,"foo"`) and trailing commas
+        truncated = truncated.trimEnd()
+        while (truncated.endsWith(",") || truncated.endsWith(":")) {
+            if (truncated.endsWith(":")) {
+                val keyStart = truncated.lastIndexOf('"')
+                val commaBefore = if (keyStart > 0) truncated.lastIndexOf(',', keyStart) else -1
+                val braceBefore = if (keyStart > 0) maxOf(truncated.lastIndexOf('{', keyStart), truncated.lastIndexOf('[', keyStart)) else -1
+                truncated = when {
+                    commaBefore > braceBefore && commaBefore >= 0 -> truncated.substring(0, commaBefore).trimEnd()
+                    braceBefore >= 0 -> truncated.substring(0, braceBefore + 1).trimEnd()
+                    else -> truncated.dropLast(1).trimEnd()
+                }
+            } else {
+                truncated = truncated.dropLast(1).trimEnd()
+            }
+        }
+        // Recompute open container stack on repaired prefix and close cleanly
+        val closeStack = ArrayDeque<Char>()
+        var sInStr = false
+        var sEsc = false
+        for (ch in truncated) {
+            if (sInStr) {
+                if (sEsc) sEsc = false
+                else if (ch == '\\') sEsc = true
+                else if (ch == '"') sInStr = false
+            } else {
+                when (ch) {
+                    '"' -> sInStr = true
+                    '{' -> closeStack.addLast('}')
+                    '[' -> closeStack.addLast(']')
+                    '}', ']' -> if (closeStack.isNotEmpty() && closeStack.last() == ch) closeStack.removeLast()
+                }
+            }
+        }
+        val sb = StringBuilder(truncated)
+        if (sInStr) sb.append('"')
+        while (closeStack.isNotEmpty()) {
+            sb.append(closeStack.removeLast())
+        }
+        return sb.toString()
+    }
+
     internal fun parseGeminiTranscriptJson(rawJson: String, videoDurationSec: Double): Pair<List<AiCaptionPlan>, Int>? = runCatching {
         val safeDur = videoDurationSec.coerceAtLeast(0.5)
-        val trimmed = rawJson.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        val sIdx = trimmed.indexOf('{')
-        val eIdx = trimmed.lastIndexOf('}')
-        val cleaned = if (sIdx >= 0 && eIdx > sIdx) trimmed.substring(sIdx, eIdx + 1) else trimmed
+        val cleaned = repairTruncatedJson(rawJson)
         val root = jsonCodec.parseToJsonElement(cleaned).jsonObject
         val cuesArr = root["cues"]?.jsonArray ?: return@runCatching null
         val parsed = cuesArr.mapNotNull { elem ->
@@ -2449,6 +2658,12 @@ STRICT RULES:
             appendLine("SPEECH RANGES (sec): [$speechJson]")
             appendLine("BEAT TIMESTAMPS (sec): [$beatsJson]")
             appendLine("FACE CENTER X TIMELINE (time:0.0-1.0): [$facesJson]")
+            val activeSafeZone = analysis.safeZonePresetLabel?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("Off", ignoreCase = true)
+            }
+            if (activeSafeZone != null) {
+                appendLine("ACTIVE SAFE ZONE OVERLAY: $activeSafeZone — keep ALL captions, key subjects, and titles safely inside normalized bounds X:[0.08, 0.92], Y:[0.16, 0.72] clear of platform UI buttons and bottom bars.")
+            }
             if (isMultiSpeaker) {
                 appendLine("MULTI-SPEAKER SCENE DETECTED: Tag captions[] with \"speaker\": 1, 2, ... and set each clip's cropCenterX (or position_x keyframes) to follow the active speaker's face X!")
             }
@@ -2526,6 +2741,16 @@ STRICT RULES:
                         putJsonObject("endZoom") { put("type", "NUMBER") }
                         putJsonObject("fadeInSec") { put("type", "NUMBER") }
                         putJsonObject("fadeOutSec") { put("type", "NUMBER") }
+                        putJsonObject("transitionIn") {
+                            put("type", "STRING")
+                            put("enum", JsonArray(listOf("none", "cross_dissolve", "fade_black", "slide_left", "zoom_in").map { JsonPrimitive(it) }))
+                        }
+                        putJsonObject("transitionDurationSec") { put("type", "NUMBER") }
+                        putJsonObject("motionPreset") {
+                            put("type", "STRING")
+                            put("enum", JsonArray(listOf("none", "ken_burns", "punch_zoom", "whip_zoom", "impact_shake").map { JsonPrimitive(it) }))
+                        }
+                        putJsonObject("shakeIntensity") { put("type", "NUMBER") }
                         putJsonObject("keyframes") {
                             put("type", "ARRAY")
                             putJsonObject("items") {
@@ -2539,7 +2764,8 @@ STRICT RULES:
                                             JsonArray(
                                                 listOf(
                                                     "scale", "position_x", "position_y",
-                                                    "rotation", "opacity", "audio_volume"
+                                                    "rotation", "opacity", "audio_volume",
+                                                    "color_brightness", "color_contrast", "color_saturation"
                                                 ).map { JsonPrimitive(it) }
                                             )
                                         )
@@ -2566,12 +2792,16 @@ STRICT RULES:
                         putJsonObject("endSec") { put("type", "NUMBER") }
                         putJsonObject("text") { put("type", "STRING") }
                         putJsonObject("speaker") { put("type", "INTEGER") }
+                        putJsonObject("highlightWords") {
+                            put("type", "ARRAY")
+                            putJsonObject("items") { put("type", "STRING") }
+                        }
                     }
                 }
             }
             putJsonObject("aspectRatio") {
                 put("type", "STRING")
-                put("enum", JsonArray(listOf("9:16", "16:9", "1:1").map { JsonPrimitive(it) }))
+                put("enum", JsonArray(listOf("9:16", "16:9", "1:1", "4:5", "4:3").map { JsonPrimitive(it) }))
             }
             putJsonObject("colorPreset") {
                 put("type", "STRING")
@@ -2583,6 +2813,15 @@ STRICT RULES:
             putJsonObject("warmth") { put("type", "NUMBER") }
             putJsonObject("voiceGain") { put("type", "NUMBER") }
             putJsonObject("musicVolume") { put("type", "NUMBER") }
+            putJsonObject("captionAnimation") {
+                put("type", "STRING")
+                put("enum", JsonArray(listOf("none", "pop", "bounce", "slide_up", "fade", "typewriter", "karaoke").map { JsonPrimitive(it) }))
+            }
+            putJsonObject("captionFont") {
+                put("type", "STRING")
+                put("enum", JsonArray(listOf("nunito_sans", "archivo_black", "bebas_neue", "oswald", "montserrat", "poppins", "playfair_display", "jetbrains_mono", "bangers", "caveat").map { JsonPrimitive(it) }))
+            }
+            putJsonObject("targetDurationSec") { put("type", "NUMBER") }
         }
     }
 
@@ -2628,30 +2867,38 @@ STRICT RULES:
         allowCaptions: Boolean = true
     ): AiEditPlan {
         val safeDur = videoDurationSec.coerceAtLeast(0.5)
-        val trimmed = rawPlanJson.trim()
-        val unfenced = trimmed
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-        val startBrace = unfenced.indexOf('{')
-        val endBrace = unfenced.lastIndexOf('}')
-        val cleaned = if (startBrace >= 0 && endBrace > startBrace) {
-            unfenced.substring(startBrace, endBrace + 1)
-        } else {
-            unfenced
-        }
+        val cleaned = repairTruncatedJson(rawPlanJson)
 
         val decoded = jsonCodec.decodeFromString(AiEditPlan.serializer(), cleaned)
 
+        val validTransitions = setOf("none", "cross_dissolve", "fade_black", "slide_left", "zoom_in")
+        val validMotionPresets = setOf("none", "ken_burns", "punch_zoom", "whip_zoom", "impact_shake")
+        val validCaptionAnims = setOf("none", "pop", "bounce", "slide_up", "fade", "typewriter", "karaoke")
+        val validCaptionFonts = setOf(
+            "nunito_sans", "archivo_black", "bebas_neue", "oswald", "montserrat",
+            "poppins", "playfair_display", "jetbrains_mono", "bangers", "caveat"
+        )
+
         val sanitizedClips = decoded.clips
             .mapNotNull { clip ->
+                if (clip.endSec <= clip.startSec) return@mapNotNull null
                 val start = clip.startSec.coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
                 val end = clip.endSec.coerceIn(start + 0.25, safeDur)
                 if (end - start < 0.25) return@mapNotNull null
                 val speed = round2(clip.speed.coerceIn(0.5, 2.0))
                 val maxEffSec = ((end - start) / speed).coerceAtLeast(0.25)
                 val maxFadeSec = maxEffSec * 0.45
+                val sanitizedTransition = clip.transitionIn.trim().lowercase(Locale.US)
+                    .takeIf { it in validTransitions } ?: "none"
+                val sanitizedTransitionDur = if (sanitizedTransition == "none") 0.0
+                else round2(clip.transitionDurationSec.coerceIn(0.15, minOf(1.5, maxEffSec * 0.4)))
+                val sanitizedMotion = clip.motionPreset.trim().lowercase(Locale.US)
+                    .takeIf { it in validMotionPresets } ?: "none"
+                val sanitizedShake = if (sanitizedMotion == "impact_shake") {
+                    round2(clip.shakeIntensity.takeIf { it > 0.0 }?.coerceIn(0.0, 1.0) ?: 0.55)
+                } else {
+                    round2(clip.shakeIntensity.coerceIn(0.0, 1.0))
+                }
                 val sanitizedKeyframes = clip.keyframes.mapNotNull { kf ->
                     val propKey = kf.property.trim().lowercase(Locale.US)
                     val animProp = AnimatableProperty.entries.firstOrNull { it.name.lowercase(Locale.US) == propKey }
@@ -2676,6 +2923,10 @@ STRICT RULES:
                     endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
                     fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
                     fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                    transitionIn = sanitizedTransition,
+                    transitionDurationSec = sanitizedTransitionDur,
+                    motionPreset = sanitizedMotion,
+                    shakeIntensity = sanitizedShake,
                     keyframes = sanitizedKeyframes
                 )
             }
@@ -2735,6 +2986,12 @@ STRICT RULES:
         } else {
             0.0
         }
+        val capAnim = decoded.captionAnimation.trim().lowercase(Locale.US)
+            .takeIf { it in validCaptionAnims } ?: "none"
+        val capFont = decoded.captionFont.trim().lowercase(Locale.US)
+            .takeIf { it in validCaptionFonts } ?: "nunito_sans"
+        val targetDur = decoded.targetDurationSec?.takeIf { it.isFinite() && it >= 1.0 }
+            ?.let { round2(it.coerceAtMost(safeDur)) }
 
         return AiEditPlan(
             clips = sanitizedClips,
@@ -2746,7 +3003,10 @@ STRICT RULES:
             saturation = saturation,
             warmth = warmth,
             voiceGain = voiceGain,
-            musicVolume = musicVol
+            musicVolume = musicVol,
+            captionAnimation = capAnim,
+            captionFont = capFont,
+            targetDurationSec = targetDur
         )
     }
 
@@ -2781,6 +3041,9 @@ STRICT RULES:
                 }
                 val baseUrl = resolveBaseUrl(provider, customBaseUrl)
 
+                val explicitOverride = modelId?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+
                 runCatching {
                     when (provider) {
                         AiProvider.GEMINI -> {
@@ -2794,6 +3057,7 @@ STRICT RULES:
                                     if (it.isNotEmpty()) geminiModelCache[keyHash] = it
                                 }
                             val candidates = buildList {
+                                if (explicitOverride != null) add(explicitOverride)
                                 liveRanked.forEach { if (it !in this) add(it) }
                                 FALLBACK_GEMINI_MODELS.forEach { if (it !in this) add(it) }
                             }
@@ -2801,7 +3065,20 @@ STRICT RULES:
                                 ?: throw IOException("No spoken words were detected in this clip.")
                             val (cues, _) = stage1
                             if (cues.isEmpty()) throw IOException("No spoken words were detected in this clip.")
-                            val cleanedCues = if (detectMultiSpeaker) cues else cues.map { it.copy(speaker = 1) }
+                            var cleanedCues = if (detectMultiSpeaker) cues else cues.map { it.copy(speaker = 1) }
+                            if (detectMultiSpeaker && cleanedCues.size >= 2 && cleanedCues.map { it.speaker }.distinct().size <= 1) {
+                                val clustered = AiVideoAnalyzer.clusterSpeakersByVoice(
+                                    cues = cleanedCues,
+                                    pcmBytes = analysis.rawPcmBytes,
+                                    sampleRateHz = analysis.pcmSampleRateHz,
+                                    faceSamples = analysis.faceSamples
+                                )
+                                cleanedCues = if (clustered.map { it.speaker }.distinct().size > 1) {
+                                    clustered
+                                } else {
+                                    applyFaceCutSpeakerHeuristic(cleanedCues, analysis)
+                                }
+                            }
                             val spkCount = cleanedCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
                             cleanedCues to spkCount
                         }
@@ -2840,8 +3117,18 @@ STRICT RULES:
                                 if (diarized != null && diarized.map { it.speaker }.distinct().size > 1) {
                                     finalCues = diarized
                                 } else {
-                                    // Simple, zero-extra-API-call fallback using on-device face-side camera cuts
-                                    finalCues = applyFaceCutSpeakerHeuristic(rawCues, analysis)
+                                    // Acoustic pitch/timbre clustering + face-side camera cut fallback
+                                    val clustered = AiVideoAnalyzer.clusterSpeakersByVoice(
+                                        cues = rawCues,
+                                        pcmBytes = analysis.rawPcmBytes,
+                                        sampleRateHz = analysis.pcmSampleRateHz,
+                                        faceSamples = analysis.faceSamples
+                                    )
+                                    finalCues = if (clustered.map { it.speaker }.distinct().size > 1) {
+                                        clustered
+                                    } else {
+                                        applyFaceCutSpeakerHeuristic(rawCues, analysis)
+                                    }
                                 }
                             }
                             val spkCount = finalCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
@@ -2881,7 +3168,8 @@ STRICT RULES:
 
     internal fun buildDiarizationUserPrompt(
         cues: List<AiCaptionPlan>,
-        analysis: AiMediaAnalysis
+        analysis: AiMediaAnalysis,
+        indexOffset: Int = 0
     ): String = buildString {
         appendLine("SOURCE: duration=${fmt2(analysis.durationSec)}s, detectedFacesMax=${analysis.faceSamples.maxOfOrNull { it.faces.size } ?: 1}")
         val facesTimeline = formatFacesTimeline(analysis).take(600)
@@ -2890,13 +3178,13 @@ STRICT RULES:
         }
         appendLine("CUES (index | start-end | gapBefore | text):")
         var prevEnd = 0.0
-        cues.take(160).forEachIndexed { idx, cue ->
+        cues.forEachIndexed { localIdx, cue ->
             val gap = (cue.startSec - prevEnd).coerceAtLeast(0.0)
             val gapFlag = if (gap >= 0.40) "PAUSE ${fmt2(gap)}s" else "${fmt2(gap)}s"
-            appendLine("$idx | ${fmt2(cue.startSec)}-${fmt2(cue.endSec)} | $gapFlag | ${cue.text}")
+            appendLine("${indexOffset + localIdx} | ${fmt2(cue.startSec)}-${fmt2(cue.endSec)} | $gapFlag | ${cue.text}")
             prevEnd = cue.endSec
         }
-        appendLine("Assign speaker IDs (1, 2, 3...) for every cue index. Detect speaker switches on replies, questions/answers, reactions, and pauses. Output ONLY JSON: {\"speakers\":[[0,1],[1,1],[2,2]]}")
+        appendLine("Assign speaker IDs (1, 2, 3...) for every cue index. Detect speaker switches on replies, questions/answers, reactions, and pauses. Output ONLY JSON: {\"speakers\":[[${indexOffset},1],[${indexOffset + 1},1]]}")
     }
 
     private fun stripThinkingBlocks(raw: String): String =
@@ -2904,7 +3192,8 @@ STRICT RULES:
 
     internal fun parseSpeakerAssignmentsJson(
         rawJson: String,
-        originalCues: List<AiCaptionPlan>
+        originalCues: List<AiCaptionPlan>,
+        indexOffset: Int = 0
     ): List<AiCaptionPlan>? = runCatching {
         val stripped = stripThinkingBlocks(rawJson)
             .trim()
@@ -2923,14 +3212,16 @@ STRICT RULES:
         for (elem in arr) {
             when (elem) {
                 is JsonArray -> {
-                    val idx = elem.getOrNull(0)?.jsonPrimitive?.intOrNull ?: continue
+                    val rawIdx = elem.getOrNull(0)?.jsonPrimitive?.intOrNull ?: continue
                     val spk = (elem.getOrNull(1)?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 6)
-                    if (idx in originalCues.indices) assignments[idx] = spk
+                    val localIdx = if (rawIdx - indexOffset in originalCues.indices) rawIdx - indexOffset else rawIdx
+                    if (localIdx in originalCues.indices) assignments[localIdx] = spk
                 }
                 is JsonObject -> {
-                    val idx = (elem["i"] ?: elem["idx"] ?: elem["index"])?.jsonPrimitive?.intOrNull ?: continue
+                    val rawIdx = (elem["i"] ?: elem["idx"] ?: elem["index"])?.jsonPrimitive?.intOrNull ?: continue
                     val spk = (elem["s"] ?: elem["speaker"])?.jsonPrimitive?.intOrNull?.coerceIn(1, 6) ?: 1
-                    if (idx in originalCues.indices) assignments[idx] = spk
+                    val localIdx = if (rawIdx - indexOffset in originalCues.indices) rawIdx - indexOffset else rawIdx
+                    if (localIdx in originalCues.indices) assignments[localIdx] = spk
                 }
                 else -> Unit
             }
@@ -2965,30 +3256,54 @@ STRICT RULES:
                     if (found.isNotEmpty()) openAiCompatibleModelCache[cacheKey] = found
                 }
             buildList {
-                if (provider == AiProvider.CLOUDFLARE) {
-                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
-                    discovered.forEach { if (it !in this) add(it) }
-                } else {
-                    discovered.forEach { if (it !in this) add(it) }
-                    if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
-                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
-                }
+                if (explicitOverride != null) add(explicitOverride)
+                discovered.forEach { if (it !in this) add(it) }
+                fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
             }
         } else {
             listOf(explicitOverride ?: provider.defaultModelId)
         }
 
         val systemText = "You are a precise conversational speaker diarization engine. Identify how many distinct speakers talk (usually 1 or 2, up to 4) and tag every cue index with its speaker ID (1, 2, ...). Switch speakers when tone/topic shifts, a question is answered, or a new voice reacts after a pause. Keep consecutive words from the same speaker on the same ID. Return ONLY valid JSON: {\"speakers\":[[index,speakerId],...]}"
-        val userText = buildDiarizationUserPrompt(cues, analysis)
-
-        for (candidateModel in candidates.take(3)) {
-            val parsed = executeDiarizationRequest(provider, baseUrl, apiKey, candidateModel, systemText, userText, includeJsonMode = true, cues = cues)
-                ?: executeDiarizationRequest(provider, baseUrl, apiKey, candidateModel, systemText, userText, includeJsonMode = false, cues = cues)
-
-            if (parsed != null) return parsed
-            delay(350L)
+        val chunks = cues.chunked(120)
+        val merged = mutableListOf<AiCaptionPlan>()
+        var offset = 0
+        for (chunk in chunks) {
+            val userText = buildDiarizationUserPrompt(chunk, analysis, indexOffset = offset)
+            var chunkResult: List<AiCaptionPlan>? = null
+            for (candidateModel in candidates.take(4)) {
+                chunkResult = executeDiarizationRequest(
+                    provider = provider,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    candidateModel = candidateModel,
+                    systemText = systemText,
+                    userText = userText,
+                    includeJsonMode = true,
+                    cues = chunk,
+                    indexOffset = offset
+                ) ?: executeDiarizationRequest(
+                    provider = provider,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    candidateModel = candidateModel,
+                    systemText = systemText,
+                    userText = userText,
+                    includeJsonMode = false,
+                    cues = chunk,
+                    indexOffset = offset
+                )
+                if (chunkResult != null) break
+                delay(350L)
+            }
+            if (chunkResult == null) {
+                merged.addAll(chunk)
+            } else {
+                merged.addAll(chunkResult)
+            }
+            offset += chunk.size
         }
-        return null
+        return merged.takeIf { it.map { c -> c.speaker }.distinct().size > 1 }
     }
 
     private fun executeDiarizationRequest(
@@ -2999,7 +3314,8 @@ STRICT RULES:
         systemText: String,
         userText: String,
         includeJsonMode: Boolean,
-        cues: List<AiCaptionPlan>
+        cues: List<AiCaptionPlan>,
+        indexOffset: Int = 0
     ): List<AiCaptionPlan>? {
         val payload = buildJsonObject {
             put("model", candidateModel)
@@ -3039,7 +3355,7 @@ STRICT RULES:
                 if (!resp.isSuccessful) return@use null
                 trackResponseUsage(provider, resp.headers, body)
                 val content = extractOpenAiContentText(body) ?: return@use null
-                parseSpeakerAssignmentsJson(content, cues)
+                parseSpeakerAssignmentsJson(content, cues, indexOffset = indexOffset)
             }
         }.getOrNull()
     }

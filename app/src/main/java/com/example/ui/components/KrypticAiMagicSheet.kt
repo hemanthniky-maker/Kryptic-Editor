@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -39,10 +40,13 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +54,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -61,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,14 +94,41 @@ import java.util.Locale
 private val StatusGreen = Color(0xFF22C55E)
 private val StatusAmber = Color(0xFFFFB74D)
 
+private fun rateLimitDashboardUrlFor(provider: AiProvider): String = when (provider) {
+    AiProvider.GEMINI -> "https://aistudio.google.com/rate-limit"
+    AiProvider.CLOUDFLARE -> "https://dash.cloudflare.com"
+    AiProvider.GROQ -> "https://console.groq.com/settings/limits"
+    AiProvider.OPENAI -> "https://platform.openai.com/usage"
+    AiProvider.CLAUDE -> "https://console.anthropic.com/settings/limits"
+    AiProvider.HUGGINGFACE -> "https://huggingface.co/settings/billing"
+    AiProvider.VERCEL_AI -> "https://vercel.com/dashboard/ai-gateway"
+    AiProvider.OPENROUTER -> "https://openrouter.ai/activity"
+    else -> provider.keyPortalUrl
+}
+
+private fun presetModelsForProvider(provider: AiProvider): List<String> = when (provider) {
+    AiProvider.GEMINI -> listOf("auto", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro")
+    AiProvider.OPENAI -> listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o")
+    AiProvider.CLAUDE -> listOf("claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet-latest")
+    AiProvider.GROQ -> listOf("auto", "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b")
+    AiProvider.CLOUDFLARE -> listOf("auto", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast", "@cf/qwen/qwen2.5-14b-instruct")
+    AiProvider.HUGGINGFACE -> listOf("auto", "meta-llama/Llama-3.3-70B-Instruct", "Qwen/Qwen2.5-72B-Instruct")
+    AiProvider.VERCEL_AI -> listOf("auto", "openai/gpt-4o-mini", "google/gemini-2.5-flash")
+    AiProvider.OPENROUTER -> listOf("google/gemini-2.5-flash-lite", "openai/gpt-4o-mini", "anthropic/claude-haiku-4.5")
+    AiProvider.OPENCODE -> listOf("opencode/big-pickle", "gpt-4o-mini")
+    AiProvider.CUSTOM -> listOf(provider.defaultModelId)
+}
+
 @Composable
 private fun AiUsagePercentCard(
     provider: AiProvider,
     usage: AiProviderUsageSnapshot?,
-    compact: Boolean = false
+    compact: Boolean = false,
+    onResetUsage: (() -> Unit)? = null
 ) {
     val pct = usage?.displayUsedPercent
     val isLive = usage?.isLivePercent == true
+    val uriHandler = LocalUriHandler.current
     val barColor = when {
         pct == null -> MaterialTheme.colorScheme.primary
         pct >= 85 -> MaterialTheme.colorScheme.error
@@ -106,9 +139,9 @@ private fun AiUsagePercentCard(
     if (compact) {
         val label = when {
             pct != null && isLive -> "$pct% used"
-            pct != null -> "~$pct% est."
-            (usage?.todayRequests ?: 0) > 0 -> "${usage!!.todayRequests} calls"
-            else -> "Usage"
+            pct != null -> "~$pct% app"
+            (usage?.todayRequests ?: 0) > 0 -> "${usage!!.todayRequests} app calls"
+            else -> "App usage"
         }
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -162,7 +195,7 @@ private fun AiUsagePercentCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isLive) "${usage?.liveWindowLabel ?: "Rate window"} (live)" else "Today's usage",
+                    text = if (isLive) "${usage?.liveWindowLabel ?: "Rate window"} (live)" else "Tracked in app today",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
@@ -211,18 +244,49 @@ private fun AiUsagePercentCard(
                 text = if (metaParts.isNotEmpty()) {
                     metaParts.joinToString(" · ")
                 } else {
-                    provider.freeTierSummary ?: "Usage updates automatically after your first call."
+                    provider.freeTierSummary ?: "Counts only API calls made inside Kryptic today."
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (!isLive && usage?.estimatedDailyBasis != null) {
+            if (!isLive) {
+                val extra = usage?.estimatedDailyBasis?.let { " · $it" }.orEmpty()
                 Text(
-                    text = "Provider doesn't return exact account balance · ${usage.estimatedDailyBasis}",
+                    text = "Counts only API calls made inside Kryptic today$extra",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
                 )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { runCatching { uriHandler.openUri(rateLimitDashboardUrlFor(provider)) } },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ai_usage_check_limits_button")
+                ) {
+                    Text("Check limits", style = MaterialTheme.typography.labelMedium)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(13.dp))
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (onResetUsage != null && usage?.hasAnyData == true) {
+                    TextButton(
+                        onClick = onResetUsage,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ai_usage_reset_button")
+                    ) {
+                        Text("Reset", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
     }
@@ -304,12 +368,22 @@ fun KrypticAiApiKeyDialog(
     settings: AiProviderSettings,
     verificationState: AiKeyVerificationState = AiKeyVerificationState.Idle,
     usageMap: Map<AiProvider, AiProviderUsageSnapshot> = emptyMap(),
+    discoveredModelsMap: Map<AiProvider, List<String>> = emptyMap(),
     onVerifyAndSaveConfig: (provider: AiProvider, rawKey: String?, modelId: String, customBaseUrl: String?) -> Unit,
+    onSwitchProvider: (provider: AiProvider, modelId: String, customBaseUrl: String?) -> Unit = { _, _, _ -> },
+    onRefreshModels: (provider: AiProvider, rawKeyOverride: String?, customBaseUrlOverride: String?) -> Unit = { _, _, _ -> },
+    onCancelVerification: () -> Unit = {},
+    onResetUsage: (AiProvider) -> Unit = {},
     onClearKey: (AiProvider) -> Unit,
     onResetVerification: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isTesting = verificationState is AiKeyVerificationState.Testing
+    val latestIsTesting by rememberUpdatedState(isTesting)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !latestIsTesting }
+    )
     val uriHandler = LocalUriHandler.current
     val clipboardManager = LocalClipboardManager.current
 
@@ -325,11 +399,14 @@ fun KrypticAiApiKeyDialog(
             }
         )
     }
+    var selectedModelInput by remember(selectedProvider, settings) {
+        mutableStateOf(settings.modelIdFor(selectedProvider))
+    }
+    var showModelDropdown by remember { mutableStateOf(false) }
     var showKeyText by remember { mutableStateOf(false) }
 
     val hasKeyForSelected = settings.hasKeyFor(selectedProvider)
     val hintForSelected = settings.hintFor(selectedProvider)
-    val isTesting = verificationState is AiKeyVerificationState.Testing
     val cloudflareIdParsed = if (selectedProvider == AiProvider.CLOUDFLARE) {
         AiProvider.extractCloudflareAccountId(customBaseUrlInput)
     } else null
@@ -338,6 +415,26 @@ fun KrypticAiApiKeyDialog(
             customBaseUrlInput.trim().startsWith("https://")
         AiProvider.CLOUDFLARE -> cloudflareIdParsed != null
         else -> true
+    }
+    val effectiveModelInput = selectedModelInput.trim().ifEmpty { selectedProvider.defaultModelId }
+    val isModelUnchanged = effectiveModelInput == settings.modelIdFor(selectedProvider)
+    val isUrlUnchanged = when (selectedProvider) {
+        AiProvider.CUSTOM -> customBaseUrlInput.trim().trimEnd('/') == settings.baseUrlFor(AiProvider.CUSTOM)
+        AiProvider.CLOUDFLARE -> (cloudflareIdParsed ?: customBaseUrlInput.trim()) == settings.accountIdFor(AiProvider.CLOUDFLARE).orEmpty()
+        else -> true
+    }
+    val isActiveConnectedUnchanged = selectedProvider == settings.selectedProvider &&
+        hasKeyForSelected && keyInput.isBlank() && isUrlUnchanged && isModelUnchanged
+    val effectiveBaseUrl = when (selectedProvider) {
+        AiProvider.CUSTOM -> customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
+        AiProvider.CLOUDFLARE -> cloudflareIdParsed ?: customBaseUrlInput.trim()
+        else -> null
+    }
+    val modelChoices = remember(selectedProvider, discoveredModelsMap[selectedProvider]) {
+        buildList {
+            discoveredModelsMap[selectedProvider].orEmpty().forEach { if (it !in this) add(it) }
+            presetModelsForProvider(selectedProvider).forEach { if (it !in this) add(it) }
+        }
     }
     val canVerifyAndSave = !isTesting && (keyInput.isNotBlank() || hasKeyForSelected) && isCustomValid
 
@@ -352,6 +449,7 @@ fun KrypticAiApiKeyDialog(
     ModalBottomSheet(
         onDismissRequest = { if (!isTesting) onDismiss() },
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isTesting),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
@@ -395,6 +493,7 @@ fun KrypticAiApiKeyDialog(
                     )
                 }
                 IconButton(
+                    enabled = !isTesting,
                     onClick = { if (!isTesting) onDismiss() },
                     modifier = Modifier.testTag("ai_keys_close_button")
                 ) {
@@ -654,6 +753,88 @@ fun KrypticAiApiKeyDialog(
                             .testTag("gemini_api_key_input")
                     )
 
+                    // Per-provider AI Model selector + editable model ID + live refresh
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = selectedModelInput,
+                                onValueChange = {
+                                    selectedModelInput = it
+                                    onResetVerification()
+                                },
+                                enabled = !isTesting,
+                                label = { Text("Model (${selectedProvider.displayName.substringBefore(" (")})") },
+                                placeholder = { Text(selectedProvider.defaultModelId) },
+                                singleLine = true,
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                trailingIcon = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if ((hasKeyForSelected || keyInput.isNotBlank()) && !isTesting) {
+                                            IconButton(
+                                                onClick = {
+                                                    onRefreshModels(
+                                                        selectedProvider,
+                                                        keyInput.trim().ifEmpty { null },
+                                                        effectiveBaseUrl
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("ai_model_refresh_button")
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Refresh,
+                                                    contentDescription = "Refresh available models",
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            enabled = !isTesting,
+                                            onClick = { showModelDropdown = true },
+                                            modifier = Modifier.testTag("ai_model_dropdown_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.ArrowDropDown,
+                                                contentDescription = "Choose model",
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_model_input")
+                            )
+                            DropdownMenu(
+                                expanded = showModelDropdown,
+                                onDismissRequest = { showModelDropdown = false }
+                            ) {
+                                modelChoices.forEach { choice ->
+                                    val isCurrent = choice == selectedModelInput.trim()
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (choice.equals("auto", ignoreCase = true)) {
+                                                    "auto (Best available)"
+                                                } else choice,
+                                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedModelInput = choice
+                                            showModelDropdown = false
+                                            onResetVerification()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -707,7 +888,8 @@ fun KrypticAiApiKeyDialog(
             AiUsagePercentCard(
                 provider = selectedProvider,
                 usage = usageMap[selectedProvider],
-                compact = false
+                compact = false,
+                onResetUsage = { onResetUsage(selectedProvider) }
             )
 
             // Verification status banner
@@ -781,35 +963,117 @@ fun KrypticAiApiKeyDialog(
                 }
             }
 
-            Button(
-                enabled = canVerifyAndSave,
-                onClick = {
-                    val effectiveKey = keyInput.trim().ifEmpty { null }
-                    val effectiveBaseUrl = when (selectedProvider) {
-                        AiProvider.CUSTOM -> customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
-                        AiProvider.CLOUDFLARE -> cloudflareIdParsed ?: customBaseUrlInput.trim()
-                        else -> null
-                    }
-                    onVerifyAndSaveConfig(selectedProvider, effectiveKey, "", effectiveBaseUrl)
-                },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("gemini_api_key_save_button")
-            ) {
-                if (isTesting) {
+            if (isTesting) {
+                Button(
+                    enabled = false,
+                    onClick = {},
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("gemini_api_key_save_button")
+                ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Verifying…",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
                 }
-                Text(
-                    text = if (isTesting) "Verifying…" else if (hasKeyForSelected && keyInput.isBlank()) "Re-verify & Set Active" else "Verify & Connect",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                )
+                OutlinedButton(
+                    onClick = onCancelVerification,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("ai_key_cancel_verification_button")
+                ) {
+                    Text("Cancel verification", fontWeight = FontWeight.SemiBold)
+                }
+            } else if (isActiveConnectedUnchanged) {
+                Button(
+                    enabled = false,
+                    onClick = {},
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("gemini_api_key_save_button")
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Connected & Active",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        onVerifyAndSaveConfig(selectedProvider, null, effectiveModelInput, effectiveBaseUrl)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("ai_key_retest_button")
+                ) {
+                    Text("Re-test connection", fontWeight = FontWeight.SemiBold)
+                }
+            } else if (hasKeyForSelected && keyInput.isBlank() && isCustomValid) {
+                Button(
+                    enabled = true,
+                    onClick = {
+                        onSwitchProvider(selectedProvider, effectiveModelInput, effectiveBaseUrl)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("gemini_api_key_save_button")
+                ) {
+                    Text(
+                        text = if (selectedProvider == settings.selectedProvider) {
+                            "Save Model Settings"
+                        } else {
+                            "Switch to ${selectedProvider.displayName.substringBefore(" (")}"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        onVerifyAndSaveConfig(selectedProvider, null, effectiveModelInput, effectiveBaseUrl)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("ai_key_retest_button")
+                ) {
+                    Text("Re-test & Save", fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                Button(
+                    enabled = canVerifyAndSave,
+                    onClick = {
+                        val effectiveKey = keyInput.trim().ifEmpty { null }
+                        onVerifyAndSaveConfig(selectedProvider, effectiveKey, effectiveModelInput, effectiveBaseUrl)
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("gemini_api_key_save_button")
+                ) {
+                    Text(
+                        text = "Verify & Connect",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
             }
         }
     }
@@ -835,16 +1099,21 @@ fun KrypticAiMagicBottomSheet(
     onCancelMagicEdit: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var promptText by remember { mutableStateOf(AiMagicPreset.VIRAL_REEL.prompt) }
     var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(AiMagicPreset.VIRAL_REEL) }
     val isRunning = editState is AiMagicEditState.Running
+    val latestIsRunning by rememberUpdatedState(isRunning)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !latestIsRunning }
+    )
     val activeProvider = providerSettings.selectedProvider
     val usage = usageMap[activeProvider]
 
     ModalBottomSheet(
         onDismissRequest = { if (!isRunning) onDismiss() },
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isRunning),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
@@ -890,6 +1159,7 @@ fun KrypticAiMagicBottomSheet(
                     )
                 }
                 IconButton(
+                    enabled = !isRunning,
                     onClick = { if (!isRunning) onDismiss() },
                     modifier = Modifier.testTag("ai_magic_close_button")
                 ) {
@@ -1145,14 +1415,19 @@ fun KrypticAiSubtitlesBottomSheet(
     onCancel: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isRunning = subtitlesState is AiSubtitlesState.Running
+    val latestIsRunning by rememberUpdatedState(isRunning)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !latestIsRunning }
+    )
     val activeProvider = providerSettings.selectedProvider
     val usage = usageMap[activeProvider]
 
     ModalBottomSheet(
         onDismissRequest = { if (!isRunning) onDismiss() },
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isRunning),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
@@ -1198,6 +1473,7 @@ fun KrypticAiSubtitlesBottomSheet(
                     )
                 }
                 IconButton(
+                    enabled = !isRunning,
                     onClick = { if (!isRunning) onDismiss() },
                     modifier = Modifier.testTag("ai_subtitles_close_button")
                 ) {

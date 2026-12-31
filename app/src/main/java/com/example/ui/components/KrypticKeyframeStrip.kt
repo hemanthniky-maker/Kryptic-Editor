@@ -179,7 +179,7 @@ fun KrypticKeyframeToolbar(
                         color = if (isExpanded || target.totalCount > 0) KeyframeAmberActive else onSurfaceVariant
                     )
                     Icon(
-                        imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                        imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                         contentDescription = null,
                         tint = if (isExpanded) primary else onSurfaceVariant,
                         modifier = Modifier.size(14.dp)

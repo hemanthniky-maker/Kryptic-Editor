@@ -1047,4 +1047,29 @@ class EditorViewModelRobolectricTest {
             com.example.data.ApiKeyManager.setCipherForTesting(null)
         }
     }
+
+    @Test
+    fun `resetActiveAudioVolume resets to 1_0f and safe zone cycling updates state`() {
+        val vm = openTestProject(baseProject())
+        vm.selectAudioClip("aud1")
+        vm.updateAudioTrack("aud1", true) { it.copy(volume = 0.35f) }
+        assertEquals(0.35f, vm.uiState.value.project!!.audioTracks.first { it.id == "aud1" }.volume, 0.001f)
+
+        vm.resetActiveAudioVolume()
+        assertEquals(1.0f, vm.uiState.value.project!!.audioTracks.first { it.id == "aud1" }.volume, 0.001f)
+
+        vm.selectClip("clip1")
+        vm.setClipVolume(0.40f, recordUndo = true)
+        assertEquals(0.40f, vm.uiState.value.project!!.clips.first { it.id == "clip1" }.volume, 0.001f)
+        vm.resetActiveClipAudio()
+        assertEquals(1.0f, vm.uiState.value.project!!.clips.first { it.id == "clip1" }.volume, 0.001f)
+
+        assertEquals(com.example.model.SafeZonePreset.OFF, vm.uiState.value.safeZonePreset)
+        vm.cycleSafeZonePreset()
+        assertEquals(com.example.model.SafeZonePreset.UNIVERSAL, vm.uiState.value.safeZonePreset)
+        vm.setScrubbing(true)
+        assertTrue(vm.uiState.value.isScrubbing)
+        vm.setScrubbing(false)
+        assertFalse(vm.uiState.value.isScrubbing)
+    }
 }

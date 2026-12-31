@@ -52,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -242,14 +243,22 @@ fun KrypticSubtitleStudio(
                 contentAlignment = Alignment.Center
             ) {
                 if (previewPlayer != null) {
+                    var studioPlayerView by remember { mutableStateOf<PlayerView?>(null) }
+                    DisposableEffect(previewPlayer) {
+                        onDispose {
+                            studioPlayerView?.player = null
+                        }
+                    }
                     AndroidView(
                         factory = { ctx ->
                             (LayoutInflater.from(ctx).inflate(R.layout.editor_player_view, null, false) as PlayerView).apply {
                                 useController = false
                                 player = previewPlayer
+                                studioPlayerView = this
                             }
                         },
                         update = { view ->
+                            studioPlayerView = view
                             if (view.player != previewPlayer) view.player = previewPlayer
                         },
                         modifier = Modifier.fillMaxSize()

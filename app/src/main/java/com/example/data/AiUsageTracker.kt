@@ -239,6 +239,19 @@ object AiUsageTracker {
         }
     }
 
+    suspend fun resetProviderUsage(context: Context, provider: AiProvider) {
+        _liveSnapshots.value = _liveSnapshots.value - provider
+        runCatching {
+            context.aiUsageDataStore.edit { prefs ->
+                prefs.remove(datePref(provider))
+                prefs.remove(reqPref(provider))
+                prefs.remove(tokPref(provider))
+                prefs.remove(audioPref(provider))
+                prefs.remove(cachePref(provider))
+            }
+        }
+    }
+
     fun observeUsageMap(context: Context): Flow<Map<AiProvider, AiProviderUsageSnapshot>> {
         val persistedFlow = context.aiUsageDataStore.data.map { prefs ->
             val today = todayUtcKey()

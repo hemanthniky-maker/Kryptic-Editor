@@ -13,10 +13,16 @@ enum class AspectRatioPreset(val label: String, val ratio: Float?) {
     R_4_3("4:3", 4f / 3f)
 }
 
-enum class PreviewQuality(val label: String, val shortLabel: String, val maxImageSidePx: Int, val maxTailSidePx: Int) {
-    FAST("Fast (540p)", "540p", 640, 480),
-    BALANCED("Balanced (720p)", "720p", 960, 720),
-    FULL("Full", "Full", 1280, 960);
+enum class PreviewQuality(
+    val label: String,
+    val shortLabel: String,
+    val maxImageSidePx: Int,
+    val maxTailSidePx: Int,
+    val targetShortSidePx: Int?
+) {
+    FAST("Fast (540p)", "540p", 640, 480, 540),
+    BALANCED("Balanced (720p)", "720p", 960, 720, 720),
+    FULL("Full", "Full", 1280, 960, null);
 
     fun next(): PreviewQuality = when (this) {
         FAST -> BALANCED
@@ -332,6 +338,19 @@ data class EditorClip(
     }
 }
 
+enum class TextAnimationStyle(val id: String, val label: String) {
+    NONE("none", "None"),
+    POP("pop", "Pop"),
+    SLIDE_UP("slide_up", "Slide Up"),
+    FADE("fade", "Fade");
+
+    companion object {
+        fun fromId(id: String?): TextAnimationStyle = entries.firstOrNull {
+            it.id.equals(id?.trim(), ignoreCase = true)
+        } ?: NONE
+    }
+}
+
 data class EditorTextOverlay(
     val id: String = UUID.randomUUID().toString(),
     val trackId: String = DEFAULT_TEXT_TRACK_ID,
@@ -356,6 +375,7 @@ data class EditorTextOverlay(
     val opacity: Float = 1f,
     val highlightedWordIndices: Set<Int> = emptySet(),
     val highlightColorHex: Long = 0xFFFFD54FL,
+    val animationStyle: TextAnimationStyle = TextAnimationStyle.NONE,
     val keyframes: Map<AnimatableProperty, List<Keyframe>> = emptyMap()
 ) {
     val durationMs: Long
@@ -415,7 +435,7 @@ data class EditorAudioTrack(
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = durationMs,
     val startOffsetMs: Long = 0L,
-    val volume: Float = 0.85f,
+    val volume: Float = 1.0f,
     val muted: Boolean = false,
     val fadeInMs: Long = 0L,
     val fadeOutMs: Long = 0L,
@@ -440,7 +460,7 @@ data class EditorAudioTrack(
 
     val isSpeedModified: Boolean get() = abs(speed - 1f) > 0.01f
     val isVolumeModified: Boolean
-        get() = muted || duckUnderSpeech || abs(volume - 0.85f) > 0.01f ||
+        get() = muted || duckUnderSpeech || abs(volume - 1.0f) > 0.01f ||
             keyframes[AnimatableProperty.AUDIO_VOLUME]?.isNotEmpty() == true
     val isFadesModified: Boolean get() = fadeInMs > 0L || fadeOutMs > 0L
     val isTrimModified: Boolean get() = trimStartMs > 0L || trimEndMs < durationMs
@@ -886,8 +906,13 @@ data class EditorUiState(
     val fourKTranscodeState: FourKTranscodeState = FourKTranscodeState.Idle,
     val previewQuality: PreviewQuality = PreviewQuality.FULL,
     val safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
-    val isScrubbing: Boolean = false
+    val isScrubbing: Boolean = false,
+    val previewProxyPaths: Map<String, String> = emptyMap(),
+    val discoveredModelsMap: Map<AiProvider, List<String>> = emptyMap()
 ) {
+    val isAiBusy: Boolean
+        get() = aiMagicState is AiMagicEditState.Running || aiSubtitlesState is AiSubtitlesState.Running
+
     val activeClip: EditorClip?
         get() = if (activeClipId != null) project?.clips?.firstOrNull { it.id == activeClipId } else null
 

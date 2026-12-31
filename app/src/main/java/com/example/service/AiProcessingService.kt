@@ -75,7 +75,8 @@ data class AiServiceRequest(
     val forceRetranscribe: Boolean = false,
     val existingProjectSubtitles: List<AiCaptionPlan> = emptyList(),
     val mode: AiServiceMode = AiServiceMode.MAGIC_EDIT,
-    val detectMultiSpeaker: Boolean = true
+    val detectMultiSpeaker: Boolean = true,
+    val safeZonePresetLabel: String? = null
 )
 
 class AiProcessingService : Service() {
@@ -157,11 +158,17 @@ class AiProcessingService : Service() {
                         )
                     }
                     val spkCount = cachedCaptions.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
+                    val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
                     _jobState.value = AiServiceJobState.SubtitlesCompleted(
                         captions = cachedCaptions,
                         speakerCount = spkCount,
                         usedCachedSrt = true,
                         targetClipId = request.targetClipId
+                    )
+                    postResultNotification(
+                        title = "AI Subtitles ready",
+                        message = "Loaded ${cachedCaptions.size} subtitle cues$spkNote from saved SRT.",
+                        isError = false
                     )
                     finishForeground()
                     return@launch
@@ -187,7 +194,8 @@ class AiProcessingService : Service() {
                         beatTimestampsSec = cachedFeatures.beatTimestampsSec,
                         faceSamples = cachedFeatures.faceSamples,
                         fineSpeechWindows = cachedFeatures.fineSpeechWindows,
-                        detectedSpeakerCount = faceSpeakers
+                        detectedSpeakerCount = faceSpeakers,
+                        safeZonePresetLabel = request.safeZonePresetLabel
                     )
                 } else {
                     AiVideoAnalyzer.analyze(
@@ -208,7 +216,7 @@ class AiProcessingService : Service() {
                         if (!hasMusic) {
                             AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
                         }
-                    }
+                    }.copy(safeZonePresetLabel = request.safeZonePresetLabel)
                 }
 
                 if (request.mode == AiServiceMode.SUBTITLES_ONLY) {
@@ -223,20 +231,32 @@ class AiProcessingService : Service() {
                         onStageProgress = { pct, stage -> updateProgress(pct, stage) }
                     )
                     val (captions, spkCount) = subResult.getOrElse { err ->
+                        val errMsg = err.message ?: "Unable to generate subtitles."
                         _jobState.value = AiServiceJobState.Failed(
-                            message = err.message ?: "Unable to generate subtitles.",
+                            message = errMsg,
                             mode = AiServiceMode.SUBTITLES_ONLY
+                        )
+                        postResultNotification(
+                            title = "AI Subtitles failed",
+                            message = errMsg,
+                            isError = true
                         )
                         finishForeground()
                         return@launch
                     }
                     AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
                     updateProgress(0.96f, "Adding ${captions.size} subtitles…")
+                    val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
                     _jobState.value = AiServiceJobState.SubtitlesCompleted(
                         captions = captions,
                         speakerCount = spkCount,
                         usedCachedSrt = false,
                         targetClipId = request.targetClipId
+                    )
+                    postResultNotification(
+                        title = "AI Subtitles ready",
+                        message = "Generated ${captions.size} subtitle cues$spkNote.",
+                        isError = false
                     )
                     finishForeground()
                     return@launch
@@ -281,9 +301,15 @@ class AiProcessingService : Service() {
                 )
 
                 val plan = planResult.getOrElse { err ->
+                    val errMsg = err.message ?: "Unable to generate AI edit plan."
                     _jobState.value = AiServiceJobState.Failed(
-                        message = err.message ?: "Unable to generate AI edit plan.",
+                        message = errMsg,
                         mode = AiServiceMode.MAGIC_EDIT
+                    )
+                    postResultNotification(
+                        title = "AI Magic Edit failed",
+                        message = errMsg,
+                        isError = true
                     )
                     finishForeground()
                     return@launch
@@ -296,19 +322,30 @@ class AiProcessingService : Service() {
                 updateProgress(0.96f, "Applying timeline edits…")
                 _jobState.value = AiServiceJobState.Completed(
                     plan = plan,
-                    analysis = analysis.copy(audioMp3Base64 = null, audioMp3Bytes = null),
+                    analysis = analysis.copy(audioMp3Base64 = null, audioMp3Bytes = null, rawPcmBytes = null),
                     targetClipId = request.targetClipId,
                     musicCachePath = request.musicCachePath,
                     musicUriString = request.musicUriString,
                     musicDisplayName = request.musicDisplayName,
                     musicDurationMs = request.musicDurationMs
                 )
+                postResultNotification(
+                    title = "AI Magic Edit complete",
+                    message = "Applied ${plan.clips.size} cuts and ${plan.captions.size} captions (${plan.aspectRatio}).",
+                    isError = false
+                )
             } catch (_: CancellationException) {
                 _jobState.value = AiServiceJobState.Idle
             } catch (t: Throwable) {
+                val errMsg = t.message ?: "AI processing encountered an unexpected error."
                 _jobState.value = AiServiceJobState.Failed(
-                    message = t.message ?: "AI processing encountered an unexpected error.",
+                    message = errMsg,
                     mode = activeMode
+                )
+                postResultNotification(
+                    title = if (activeMode == AiServiceMode.SUBTITLES_ONLY) "AI Subtitles failed" else "AI Magic Edit failed",
+                    message = errMsg,
+                    isError = true
                 )
             } finally {
                 activeFfmpegSessionId = null
@@ -380,7 +417,44 @@ class AiProcessingService : Service() {
                 description = "Keeps AI video analysis running smoothly when switching apps."
                 setShowBadge(false)
             }
+            val alertChannel = NotificationChannel(
+                RESULT_CHANNEL_ID,
+                "AI Job Completion & Errors",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Alerts you when AI Magic Edit or AI Subtitles finish or fail."
+                enableVibration(true)
+                setShowBadge(true)
+            }
             nm.createNotificationChannel(channel)
+            nm.createNotificationChannel(alertChannel)
+        }
+    }
+
+    private fun postResultNotification(title: String, message: String, isError: Boolean) {
+        ensureNotificationChannel()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            2,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, RESULT_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setPriority(if (isError) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(if (isError) NotificationCompat.CATEGORY_ERROR else NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .build()
+        runCatching {
+            nm.notify(RESULT_NOTIFICATION_ID, notification)
         }
     }
 
@@ -405,9 +479,15 @@ class AiProcessingService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (activeMode == AiServiceMode.SUBTITLES_ONLY) {
+            "Kryptic Editor · AI Subtitles"
+        } else {
+            "Kryptic Editor · AI Magic Edit"
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Kryptic Editor · AI Magic Edit")
+            .setContentTitle(title)
             .setContentText(stage)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -419,7 +499,9 @@ class AiProcessingService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "kryptic_ai_processing"
+        private const val RESULT_CHANNEL_ID = "kryptic_ai_alerts"
         private const val NOTIFICATION_ID = 4207
+        private const val RESULT_NOTIFICATION_ID = 4208
         const val ACTION_CANCEL = "com.example.action.CANCEL_AI_EDIT"
     }
 }

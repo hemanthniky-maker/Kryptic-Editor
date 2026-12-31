@@ -259,6 +259,79 @@ class SubtitleStudioAndUsageUnitTest {
         val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(captions, listOf(clip))
         assertEquals(1, overlays.size)
         assertEquals(setOf(1), overlays[0].highlightedWordIndices)
-        assertEquals(0.72f, overlays[0].normalizedY, 0.001f)
+        assertEquals(0.65f, overlays[0].normalizedY, 0.001f)
+    }
+
+    @Test
+    fun director_repairTruncatedJson_andIsModelUnavailable_handle410And422() {
+        val truncated = """{"clips":[{"startSec":0.0,"endSec":2.5,"speed":1.2},{"startSec":3.0"""
+        val repaired = AiDirectorService.repairTruncatedJson(truncated)
+        val parsed = AiDirectorService.parseAndSanitizePlan(
+            rawPlanJson = repaired,
+            videoDurationSec = 10.0,
+            hasBackgroundMusic = false,
+            allowCaptions = false
+        )
+        assertEquals(1, parsed.clips.size)
+        assertEquals(2.5, parsed.clips[0].endSec, 0.001)
+
+        assertTrue(AiDirectorService.isModelUnavailableError(410, "model gone"))
+        assertTrue(AiDirectorService.isModelUnavailableError(422, "unprocessable entity"))
+    }
+
+    @Test
+    fun diarization_indexOffset_andAcousticVoiceClustering_detectMultipleSpeakers() {
+        val cues = listOf(
+            AiCaptionPlan(startSec = 0.0, endSec = 0.9, text = "Low voice one", speaker = 1),
+            AiCaptionPlan(startSec = 1.0, endSec = 1.9, text = "High voice two", speaker = 1),
+            AiCaptionPlan(startSec = 2.0, endSec = 2.9, text = "Low voice again", speaker = 1),
+            AiCaptionPlan(startSec = 3.0, endSec = 3.9, text = "High voice again", speaker = 1)
+        )
+        val batchParsed = AiDirectorService.parseSpeakerAssignmentsJson(
+            rawJson = """{"speakers":[[1,2],[2,1]]}""",
+            originalCues = cues.subList(1, 3),
+            indexOffset = 1
+        )
+        assertNotNull(batchParsed)
+        assertEquals(listOf(2, 1), batchParsed!!.map { it.speaker })
+
+        // Synthesize 16kHz 16-bit PCM: 120Hz (low voice) on 0..1s and 2..3s, 270Hz (high voice) on 1..2s and 3..4s
+        val sr = 16_000
+        val totalSamples = sr * 4
+        val pcm = java.nio.ByteBuffer.allocate(totalSamples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalSamples) {
+            val t = i.toDouble() / sr
+            val freq = if ((t >= 1.0 && t < 2.0) || t >= 3.0) 270.0 else 120.0
+            val v = (kotlin.math.sin(2.0 * kotlin.math.PI * freq * t) * 20000.0).toInt().toShort()
+            pcm.putShort(v)
+        }
+        val clustered = com.example.data.AiVideoAnalyzer.clusterSpeakersByVoice(
+            cues = cues,
+            pcmBytes = pcm.array(),
+            sampleRateHz = sr
+        )
+        assertEquals(clustered[0].speaker, clustered[2].speaker)
+        assertEquals(clustered[1].speaker, clustered[3].speaker)
+        assertTrue(
+            "Expected distinct speaker for 270Hz vs 120Hz, got ${clustered.map { it.speaker }}",
+            clustered[1].speaker != clustered[0].speaker
+        )
+    }
+
+    @Test
+    fun previewProxyManager_buildProxyArgs_usesShortGopLgplHardwareEncoder() {
+        val args = com.example.data.PreviewProxyManager.buildProxyArgs(
+            inputPath = "/tmp/4k.mp4",
+            outputPath = "/tmp/proxy.mp4",
+            srcWidth = 3840,
+            srcHeight = 2160,
+            targetShortSide = 540,
+            hasAudio = true
+        ).joinToString(" ")
+        assertTrue(args.contains("-g 12"))
+        assertTrue(args.contains("-bf 0"))
+        assertTrue(args.contains("-c:v h264_mediacodec"))
+        assertTrue(!args.contains("libx264"))
+        assertTrue(!args.contains("eq="))
     }
 }

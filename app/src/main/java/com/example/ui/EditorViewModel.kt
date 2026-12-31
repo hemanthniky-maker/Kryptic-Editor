@@ -29,6 +29,7 @@ import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
 import com.example.data.EditorStorage
 import com.example.data.MediaProcessor
+import com.example.data.PreviewProxyManager
 import com.example.data.SrtCue
 import com.example.data.SrtParser
 import com.example.model.AiCaptionPlan
@@ -67,6 +68,7 @@ import com.example.model.PreviewQuality
 import com.example.model.evaluateProperty
 import com.example.model.timelineItemKey
 import com.example.util.FileHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,6 +115,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private var exportJob: Job? = null
     private var activeExportSessionId: Long? = null
+    private var verifyJob: Job? = null
+    private var proxyJob: Job? = null
     private var pending4kDecision: CompletableDeferred<Pair<FourKDownscaleOption, Boolean>>? = null
     private var active4kSessionId: Long? = null
 
@@ -160,6 +164,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun cyclePreviewQuality() {
         _uiState.update { it.copy(previewQuality = it.previewQuality.next()) }
+        scheduleLazyPreviewProxyGeneration()
     }
 
     fun cycleSafeZonePreset() {
@@ -169,6 +174,64 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun setScrubbing(scrubbing: Boolean) {
         if (_uiState.value.isScrubbing != scrubbing) {
             _uiState.update { it.copy(isScrubbing = scrubbing) }
+            if (scrubbing) {
+                cancelLazyPreviewProxyGeneration()
+            } else {
+                scheduleLazyPreviewProxyGeneration()
+            }
+        }
+    }
+
+    private fun cancelLazyPreviewProxyGeneration() {
+        proxyJob?.cancel()
+        proxyJob = null
+        PreviewProxyManager.cancelActiveProxy()
+    }
+
+    private fun scheduleLazyPreviewProxyGeneration() {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val quality = state.previewQuality
+        if (quality == PreviewQuality.FULL ||
+            state.isPlaying ||
+            state.isScrubbing ||
+            state.isAiBusy ||
+            state.exportState is EditorExportState.Rendering
+        ) {
+            if (state.isPlaying || state.isScrubbing || state.isAiBusy || state.exportState is EditorExportState.Rendering) {
+                cancelLazyPreviewProxyGeneration()
+            }
+            return
+        }
+        val targetSide = quality.targetShortSidePx ?: return
+        val candidates = project.clips
+            .filter { !it.isImage && PreviewProxyManager.shouldGenerateProxy(it.width, it.height, quality) }
+            .distinctBy { it.effectivePlaybackPath }
+        if (candidates.isEmpty()) return
+
+        proxyJob?.cancel()
+        proxyJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            for (clip in candidates) {
+                val cur = _uiState.value
+                if (cur.isPlaying || cur.isScrubbing || cur.isAiBusy ||
+                    cur.exportState is EditorExportState.Rendering ||
+                    cur.previewQuality != quality
+                ) {
+                    break
+                }
+                val srcPath = clip.effectivePlaybackPath
+                val cacheKey = PreviewProxyManager.cacheKey(srcPath, targetSide)
+                val existingMapped = cur.previewProxyPaths[cacheKey]
+                if (!existingMapped.isNullOrBlank() && File(existingMapped).exists()) continue
+
+                val proxyPath = PreviewProxyManager.getOrCreateProxy(app, clip, quality)
+                if (!proxyPath.isNullOrBlank()) {
+                    _uiState.update { st ->
+                        st.copy(previewProxyPaths = st.previewProxyPaths + (cacheKey to proxyPath))
+                    }
+                }
+            }
         }
     }
 
@@ -213,7 +276,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         uris: List<Uri>,
         targetTrackId: String? = null
     ) {
-        if (uris.isEmpty()) return
+        if (uris.isEmpty() || _uiState.value.isAiBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMedia = true) }
             val app = getApplication<Application>()
@@ -541,6 +604,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openDraft(draftId: String) {
+        if (_uiState.value.isAiBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMedia = true) }
             val loaded = EditorStorage.loadDraft(getApplication(), draftId)
@@ -585,6 +649,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             sanitized.clips.forEach { loadClipVisuals(it) }
             sanitized.audioTracks.forEach { loadAudioWaveform(it.id, it.effectivePlaybackPath, it.durationMs) }
+            scheduleLazyPreviewProxyGeneration()
         }
     }
 
@@ -603,6 +668,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteDraft(draftId: String) {
+        if (_uiState.value.isAiBusy) return
         viewModelScope.launch {
             val active = _uiState.value.project
             EditorStorage.deleteDraft(getApplication(), draftId, activeProject = active)
@@ -613,6 +679,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveAndCloseProject() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val project = _uiState.value.project
         if (project != null && project.clips.isNotEmpty()) {
@@ -625,6 +692,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun discardAndCloseProject() {
+        if (_uiState.value.isAiBusy) return
         continuousEditBaseline = null
         resetWorkspaceState()
         viewModelScope.launch {
@@ -665,6 +733,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undo() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val current = _uiState.value.project ?: return
         val prev = undoStack.removeLastOrNull() ?: return
@@ -722,6 +791,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun redo() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val current = _uiState.value.project ?: return
         val next = redoStack.removeLastOrNull() ?: return
@@ -1255,15 +1325,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setPlaying(playing: Boolean) {
+        if (playing && _uiState.value.isAiBusy) return
         _uiState.update { it.copy(isPlaying = playing) }
+        if (playing) cancelLazyPreviewProxyGeneration() else scheduleLazyPreviewProxyGeneration()
     }
 
     fun togglePlaying() {
         val state = _uiState.value
+        if (state.isAiBusy) return
         val maxMs = state.project?.totalDurationMs ?: 0L
         if (maxMs <= 0L) return
         val resetPos = if (!state.isPlaying && state.playheadMs >= maxMs - 150L) 0L else state.playheadMs
-        _uiState.update { it.copy(isPlaying = !it.isPlaying, playheadMs = resetPos) }
+        val nextPlaying = !state.isPlaying
+        _uiState.update { it.copy(isPlaying = nextPlaying, playheadMs = resetPos) }
+        if (nextPlaying) cancelLazyPreviewProxyGeneration() else scheduleLazyPreviewProxyGeneration()
     }
 
     fun togglePreviewMuted() {
@@ -1460,6 +1535,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         requestedStartMs: Long,
         recordUndo: Boolean
     ) {
+        if (_uiState.value.isAiBusy) return
         val project = _uiState.value.project ?: return
         val clip = project.clips.firstOrNull { it.id == clipId } ?: return
         if (project.isTrackLocked(clip.trackId) || project.isTrackLocked(targetTrackId)) return
@@ -1525,6 +1601,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      * or across two VIDEO tracks, keeping linked audio clips synchronized when unlocked.
      */
     fun swapClips(sourceClipId: String, targetClipId: String) {
+        if (_uiState.value.isAiBusy) return
         if (sourceClipId == targetClipId) return
         val project = _uiState.value.project ?: return
         val src = project.clips.firstOrNull { it.id == sourceClipId } ?: return
@@ -1625,6 +1702,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun splitAtPlayhead() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val state = _uiState.value
         val project = state.project ?: return
@@ -1746,6 +1824,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun splitAudioAtPlayhead() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val state = _uiState.value
         val project = state.project ?: return
@@ -1815,6 +1894,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun splitTextAtPlayhead() {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val state = _uiState.value
         val project = state.project ?: return
@@ -1899,6 +1979,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         durationMs: Long,
         applyToAll: Boolean = false
     ) {
+        if (_uiState.value.isAiBusy) return
         val project = _uiState.value.project ?: return
         val target = project.clips.firstOrNull { it.id == clipId } ?: return
         if (project.isTrackLocked(target.trackId)) return
@@ -1939,6 +2020,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         gapEndMs: Long,
         rippleAllTracks: Boolean = false
     ) {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val project = _uiState.value.project ?: return
         val gapMs = (gapEndMs - gapStartMs).coerceAtLeast(0L)
@@ -2069,6 +2151,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeAllGaps(trackId: String) {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val project = _uiState.value.project ?: return
         val track = project.tracks.firstOrNull { it.id == trackId } ?: return
@@ -2195,6 +2278,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun duplicateClipById(clipId: String) {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val project = _uiState.value.project ?: return
         val active = project.clips.firstOrNull { it.id == clipId } ?: return
@@ -2259,11 +2343,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteActiveClip() {
+        if (_uiState.value.isAiBusy) return
         val active = _uiState.value.activeClip ?: return
         deleteClipById(active.id)
     }
 
     fun deleteClipById(clipId: String) {
+        if (_uiState.value.isAiBusy) return
         flushContinuousEditIfNeeded()
         val project = _uiState.value.project ?: return
         val active = project.clips.firstOrNull { it.id == clipId } ?: return
@@ -2720,7 +2806,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun resetActiveAudioVolume() {
         val active = _uiState.value.activeAudioClip ?: return
         updateAudioTrack(active.id, recordUndo = true) {
-            it.copy(volume = 0.85f, muted = false, duckUnderSpeech = false, keyframes = it.keyframes - AnimatableProperty.AUDIO_VOLUME)
+            it.copy(volume = 1.0f, muted = false, duckUnderSpeech = false, keyframes = it.keyframes - AnimatableProperty.AUDIO_VOLUME)
         }
     }
 
@@ -3944,11 +4030,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val track = project.audioTracks.firstOrNull { it.id == id } ?: return
         if (project.isTrackLocked(track.trackId)) return
         val nextMuted = !track.muted
-        val restoredVol = if (!nextMuted && track.volume <= 0.01f) 0.85f else track.volume
+        val restoredVol = if (!nextMuted && track.volume <= 0.01f) 1.0f else track.volume
         updateAudioTrack(id, recordUndo = true) { it.copy(muted = nextMuted, volume = restoredVol) }
     }
 
     fun deleteAudioTrack(id: String) {
+        if (_uiState.value.isAiBusy) return
         val project = _uiState.value.project ?: return
         val target = project.audioTracks.firstOrNull { it.id == id } ?: return
         if (project.isTrackLocked(target.trackId)) return
@@ -3970,6 +4057,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addTrack(type: EditorTrackType) {
+        if (_uiState.value.isAiBusy) return
         val project = _uiState.value.project ?: return
         val existingOfType = project.tracks.filter { it.type == type }
         val nonSubText = if (type == EditorTrackType.TEXT) {
@@ -4010,6 +4098,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun removeTrack(trackId: String) {
+        if (_uiState.value.isAiBusy) return
         val project = _uiState.value.project ?: return
         val target = project.tracks.firstOrNull { it.id == trackId } ?: return
         val sameType = project.tracks.filter { it.type == target.type }
@@ -4077,6 +4166,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startExport() {
+        if (_uiState.value.isAiBusy) return
+        cancelLazyPreviewProxyGeneration()
         val project = _uiState.value.project ?: return
         val settings = _uiState.value.exportSettings
         if (exportJob?.isActive == true) return
@@ -4649,6 +4740,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        verifyJob?.cancel()
+        cancelLazyPreviewProxyGeneration()
         aiServiceObserverJob?.cancel()
         if (aiServiceBound) {
             runCatching { getApplication<Application>().unbindService(aiServiceConnection) }
@@ -4667,6 +4760,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissApiKeyDialog() {
+        verifyJob?.cancel()
+        verifyJob = null
         val currentState = _uiState.value
         val hasValidKey = currentState.aiKeyVerificationState is AiKeyVerificationState.Verified ||
             currentState.aiProviderSettings.hasActiveKey
@@ -4685,9 +4780,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resetAiKeyVerification() {
+        verifyJob?.cancel()
+        verifyJob = null
         if (_uiState.value.aiKeyVerificationState != AiKeyVerificationState.Idle) {
             _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Idle) }
         }
+    }
+
+    fun cancelAiKeyVerification() {
+        verifyJob?.cancel()
+        verifyJob = null
+        _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Idle) }
     }
 
     fun verifyAndSaveAiProviderConfig(
@@ -4696,88 +4799,177 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         modelId: String,
         customBaseUrl: String?
     ) {
-        if (_uiState.value.aiKeyVerificationState is AiKeyVerificationState.Testing) return
-        viewModelScope.launch {
-            val app = getApplication<Application>()
-            val cleanedRaw = rawKey?.trim().orEmpty()
-            val resolvedKey = cleanedRaw.ifEmpty {
-                ApiKeyManager.getApiKey(app, provider).orEmpty()
-            }
-            if (resolvedKey.isBlank()) {
-                _uiState.update {
-                    it.copy(
-                        aiKeyVerificationState = AiKeyVerificationState.Failed(
-                            "Please paste your ${provider.displayName} API key."
-                        )
-                    )
+        verifyJob?.cancel()
+        verifyJob = viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val cleanedRaw = rawKey?.trim().orEmpty()
+                val resolvedKey = cleanedRaw.ifEmpty {
+                    ApiKeyManager.getApiKey(app, provider).orEmpty()
                 }
-                return@launch
-            }
-
-            if (provider == AiProvider.CUSTOM && customBaseUrl.isNullOrBlank()) {
-                _uiState.update {
-                    it.copy(
-                        aiKeyVerificationState = AiKeyVerificationState.Failed(
-                            "Enter the Base URL for your custom OpenAI-compatible endpoint."
+                if (resolvedKey.isBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            aiKeyVerificationState = AiKeyVerificationState.Failed(
+                                "Please paste your ${provider.displayName} API key."
+                            )
                         )
-                    )
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            if (provider == AiProvider.CLOUDFLARE &&
-                AiProvider.extractCloudflareAccountId(customBaseUrl) == null
-            ) {
-                _uiState.update {
-                    it.copy(
-                        aiKeyVerificationState = AiKeyVerificationState.Failed(
-                            "Enter your Cloudflare Account ID to connect Workers AI."
+
+                if (provider == AiProvider.CUSTOM && customBaseUrl.isNullOrBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            aiKeyVerificationState = AiKeyVerificationState.Failed(
+                                "Enter the Base URL for your custom OpenAI-compatible endpoint."
+                            )
                         )
-                    )
+                    }
+                    return@launch
                 }
-                return@launch
-            }
+                if (provider == AiProvider.CLOUDFLARE &&
+                    AiProvider.extractCloudflareAccountId(customBaseUrl) == null
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            aiKeyVerificationState = AiKeyVerificationState.Failed(
+                                "Enter your Cloudflare Account ID to connect Workers AI."
+                            )
+                        )
+                    }
+                    return@launch
+                }
 
-            _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Testing) }
+                _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Testing) }
 
-            val effectiveModel = modelId.trim().ifEmpty { provider.defaultModelId }
-            val result = AiDirectorService.verifyProviderKey(
-                provider = provider,
-                apiKey = resolvedKey,
-                modelId = effectiveModel,
-                customBaseUrl = customBaseUrl
-            )
-
-            result.onSuccess { message ->
-                ApiKeyManager.saveProviderConfig(
-                    context = app,
+                val effectiveModel = modelId.trim().ifEmpty { provider.defaultModelId }
+                val result = AiDirectorService.verifyProviderKey(
                     provider = provider,
-                    rawKey = cleanedRaw.ifEmpty { null },
+                    apiKey = resolvedKey,
                     modelId = effectiveModel,
                     customBaseUrl = customBaseUrl
                 )
-                _uiState.update {
-                    it.copy(
-                        aiKeyVerificationState = AiKeyVerificationState.Verified(
-                            provider = provider,
-                            message = message
-                        ),
-                        aiMagicState = if (it.aiMagicState is AiMagicEditState.Failed) {
-                            AiMagicEditState.Idle
-                        } else {
-                            it.aiMagicState
-                        }
+
+                result.onSuccess { message ->
+                    ApiKeyManager.saveProviderConfig(
+                        context = app,
+                        provider = provider,
+                        rawKey = cleanedRaw.ifEmpty { null },
+                        modelId = effectiveModel,
+                        customBaseUrl = customBaseUrl
                     )
+                    val discovered = AiDirectorService.fetchAvailableModels(
+                        provider = provider,
+                        apiKey = resolvedKey,
+                        customBaseUrl = customBaseUrl
+                    ).getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            aiKeyVerificationState = AiKeyVerificationState.Verified(
+                                provider = provider,
+                                message = message
+                            ),
+                            discoveredModelsMap = if (discovered.isNotEmpty()) {
+                                it.discoveredModelsMap + (provider to discovered)
+                            } else {
+                                it.discoveredModelsMap
+                            },
+                            aiMagicState = if (it.aiMagicState is AiMagicEditState.Failed) {
+                                AiMagicEditState.Idle
+                            } else {
+                                it.aiMagicState
+                            }
+                        )
+                    }
+                    emit(EditorEvent.ShowMessage("${provider.displayName} verified & saved securely on-device."))
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            aiKeyVerificationState = AiKeyVerificationState.Failed(
+                                err.message ?: "Verification failed for ${provider.displayName}."
+                            )
+                        )
+                    }
                 }
-                emit(EditorEvent.ShowMessage("${provider.displayName} verified & saved securely on-device."))
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    if (it.aiKeyVerificationState is AiKeyVerificationState.Testing) {
+                        it.copy(aiKeyVerificationState = AiKeyVerificationState.Idle)
+                    } else it
+                }
+                throw ce
+            }
+        }
+    }
+
+    fun switchActiveAiProvider(
+        provider: AiProvider,
+        modelId: String,
+        customBaseUrl: String?
+    ) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val existingKey = ApiKeyManager.getApiKey(app, provider).orEmpty()
+            if (existingKey.isBlank()) {
                 _uiState.update {
                     it.copy(
                         aiKeyVerificationState = AiKeyVerificationState.Failed(
-                            err.message ?: "Verification failed for ${provider.displayName}."
+                            "Paste an API key for ${provider.displayName} first."
                         )
                     )
                 }
+                return@launch
             }
+            val effectiveModel = modelId.trim().ifEmpty { provider.defaultModelId }
+            ApiKeyManager.saveProviderConfig(
+                context = app,
+                provider = provider,
+                rawKey = null,
+                modelId = effectiveModel,
+                customBaseUrl = customBaseUrl
+            )
+            _uiState.update {
+                it.copy(
+                    aiKeyVerificationState = AiKeyVerificationState.Verified(
+                        provider = provider,
+                        message = "Active provider & model updated."
+                    )
+                )
+            }
+            emit(EditorEvent.ShowMessage("Switched active AI to ${provider.displayName}."))
+            refreshDiscoveredModels(provider, rawKeyOverride = existingKey, customBaseUrlOverride = customBaseUrl)
+        }
+    }
+
+    fun refreshDiscoveredModels(
+        provider: AiProvider,
+        rawKeyOverride: String? = null,
+        customBaseUrlOverride: String? = null
+    ) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val resolvedKey = rawKeyOverride?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ApiKeyManager.getApiKey(app, provider).orEmpty()
+            if (resolvedKey.isBlank()) return@launch
+            val effectiveUrl = customBaseUrlOverride ?: _uiState.value.aiProviderSettings.entryFor(provider).customBaseUrl
+            val fetched = AiDirectorService.fetchAvailableModels(
+                provider = provider,
+                apiKey = resolvedKey,
+                customBaseUrl = effectiveUrl
+            ).getOrDefault(emptyList())
+            if (fetched.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(discoveredModelsMap = it.discoveredModelsMap + (provider to fetched))
+                }
+            }
+        }
+    }
+
+    fun resetAiProviderUsage(provider: AiProvider) {
+        viewModelScope.launch {
+            AiUsageTracker.resetProviderUsage(getApplication(), provider)
+            emit(EditorEvent.ShowMessage("Cleared today's tracked usage for ${provider.displayName}."))
         }
     }
 
@@ -4923,6 +5115,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
+            cancelLazyPreviewProxyGeneration()
             _uiState.update {
                 it.copy(
                     isPlaying = false,
@@ -4980,7 +5173,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicDisplayName = musicName,
                 musicDurationMs = musicDurMs,
                 forceRetranscribe = forceRetranscribe,
-                existingProjectSubtitles = existingSubs
+                existingProjectSubtitles = existingSubs,
+                safeZonePresetLabel = state.safeZonePreset.label
             )
 
             val svc = aiService
@@ -5137,6 +5331,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 emit(EditorEvent.ShowMessage("Connect an AI provider key first."))
                 return@launch
             }
+            cancelLazyPreviewProxyGeneration()
             _uiState.update {
                 it.copy(
                     isPlaying = false,
@@ -5161,7 +5356,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicDurationMs = 0L,
                 forceRetranscribe = state.aiForceRetranscribe,
                 mode = AiServiceMode.SUBTITLES_ONLY,
-                detectMultiSpeaker = state.aiSubtitlesMultiSpeaker
+                detectMultiSpeaker = state.aiSubtitlesMultiSpeaker,
+                safeZonePresetLabel = state.safeZonePreset.label
             )
             val svc = aiService
             if (svc != null && aiServiceBound) {
@@ -5205,7 +5401,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 showAiSubtitlesSheet = false,
-                showSubtitleStudio = overlays.isNotEmpty(),
+                showSubtitleStudio = false,
                 aiForceRetranscribe = false,
                 aiSubtitlesState = AiSubtitlesState.Idle
             )

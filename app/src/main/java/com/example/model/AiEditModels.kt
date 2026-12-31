@@ -257,30 +257,34 @@ sealed interface AiKeyVerificationState {
 
 @Serializable
 data class AiKeyframePlan(
-    val property: String,
-    val timeOffsetSec: Double,
-    val value: Double,
+    val property: String = "",
+    val timeOffsetSec: Double = 0.0,
+    val value: Double = 0.0,
     val easing: String = "ease_in_out"
 )
 
 @Serializable
 data class AiClipPlan(
-    val startSec: Double,
-    val endSec: Double,
+    val startSec: Double = 0.0,
+    val endSec: Double = 0.0,
     val cropCenterX: Double = 0.5,
     val speed: Double = 1.0,
     val startZoom: Double = 1.0,
     val endZoom: Double = 1.0,
     val fadeInSec: Double = 0.0,
     val fadeOutSec: Double = 0.0,
+    val transitionIn: String = "none",
+    val transitionDurationSec: Double = 0.0,
+    val motionPreset: String = "none",
+    val shakeIntensity: Double = 0.0,
     val keyframes: List<AiKeyframePlan> = emptyList()
 )
 
 @Serializable
 data class AiCaptionPlan(
-    val startSec: Double,
-    val endSec: Double,
-    val text: String,
+    val startSec: Double = 0.0,
+    val endSec: Double = 0.0,
+    val text: String = "",
     val speaker: Int = 1,
     val highlightWords: List<String> = emptyList()
 )
@@ -296,7 +300,10 @@ data class AiEditPlan(
     val saturation: Double = 1.0,
     val warmth: Double = 0.0,
     val voiceGain: Double = 1.0,
-    val musicVolume: Double = 0.25
+    val musicVolume: Double = 0.25,
+    val captionAnimation: String = "none",
+    val captionFont: String = "nunito_sans",
+    val targetDurationSec: Double? = null
 )
 
 @Serializable
@@ -340,7 +347,10 @@ data class AiMediaAnalysis(
     val spokenTranscript: String? = null,
     val fineSpeechWindows: List<TimeRangeSec> = emptyList(),
     val detectedSpeakerCount: Int = 1,
-    val usedCachedSrt: Boolean = false
+    val usedCachedSrt: Boolean = false,
+    val safeZonePresetLabel: String? = null,
+    val rawPcmBytes: ByteArray? = null,
+    val pcmSampleRateHz: Int = 16_000
 )
 
 enum class AiMagicPreset(

@@ -144,6 +144,7 @@ fun KrypticEditorExpandedToolSheet(
     onToggleKeyframe: (AnimatableProperty) -> Unit = {},
     onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
     onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
+    onOpenKeyframes: () -> Unit = onDone,
     modifier: Modifier = Modifier
 ) {
     val sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
@@ -380,8 +381,60 @@ fun KrypticEditorExpandedToolSheet(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val supportsKeyframeShortcut = sheet in setOf(
+                        EditorSheetType.TRANSFORM,
+                        EditorSheetType.COLOR,
+                        EditorSheetType.AUDIO,
+                        EditorSheetType.TEXT_TRANSFORM
+                    )
+                    if (supportsKeyframeShortcut) {
+                        val shortcutProp = when (sheet) {
+                            EditorSheetType.COLOR -> AnimatableProperty.COLOR_BRIGHTNESS
+                            EditorSheetType.AUDIO -> AnimatableProperty.AUDIO_VOLUME
+                            else -> AnimatableProperty.SCALE
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFFFB74D).copy(alpha = 0.16f))
+                                .border(1.dp, Color(0xFFFFB74D).copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                                .clickable {
+                                    val kfs = when (sheet) {
+                                        EditorSheetType.AUDIO -> resolvedAudio?.keyframes ?: activeClip?.keyframes
+                                        EditorSheetType.TEXT_TRANSFORM -> activeText?.keyframes
+                                        else -> activeClip?.keyframes
+                                    }
+                                    if (kfs.isNullOrEmpty()) {
+                                        onToggleKeyframe(shortcutProp)
+                                    }
+                                    onOpenKeyframes()
+                                }
+                                .padding(horizontal = 9.dp)
+                                .testTag("editor_sheet_keyframes_shortcut"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .rotate(45f)
+                                        .background(Color(0xFFFFB74D), RoundedCornerShape(1.5.dp))
+                                )
+                                Text(
+                                    text = "Keyframes",
+                                    style = KrypticMonoStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                    color = Color(0xFFFFB74D)
+                                )
+                            }
+                        }
+                    }
                     if (canResetCurrentSheet != null && sheet != EditorSheetType.TRANSFORM && sheet != EditorSheetType.TEXT_TRANSFORM) {
                         Row(
                             modifier = Modifier

@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -82,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -98,8 +100,10 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import android.util.Log
 import com.example.R
+import com.example.data.PreviewProxyManager
 import com.example.model.AiProvider
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
@@ -276,6 +280,10 @@ fun EditorScreen(
     onOpenApiKeyDialog: () -> Unit = {},
     onDismissApiKeyDialog: () -> Unit = {},
     onVerifyAndSaveAiProviderConfig: (AiProvider, String?, String, String?) -> Unit = { _, _, _, _ -> },
+    onSwitchActiveAiProvider: (AiProvider, String, String?) -> Unit = { _, _, _ -> },
+    onResetAiProviderUsage: (AiProvider) -> Unit = {},
+    onRefreshDiscoveredModels: (AiProvider, String?, String?) -> Unit = { _, _, _ -> },
+    onCancelAiKeyVerification: () -> Unit = {},
     onClearAiProviderKey: (AiProvider) -> Unit = {},
     onResetAiKeyVerification: () -> Unit = {},
     onPickAiBackgroundMusic: () -> Unit = {},
@@ -325,7 +333,12 @@ fun EditorScreen(
                 settings = uiState.aiProviderSettings,
                 verificationState = uiState.aiKeyVerificationState,
                 usageMap = uiState.aiUsageMap,
+                discoveredModelsMap = uiState.discoveredModelsMap,
                 onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
+                onSwitchProvider = onSwitchActiveAiProvider,
+                onRefreshModels = onRefreshDiscoveredModels,
+                onCancelVerification = onCancelAiKeyVerification,
+                onResetUsage = onResetAiProviderUsage,
                 onClearKey = onClearAiProviderKey,
                 onResetVerification = onResetAiKeyVerification,
                 onDismiss = onDismissApiKeyDialog
@@ -357,6 +370,7 @@ fun EditorScreen(
     }
 
     BackHandler {
+        if (uiState.isAiBusy) return@BackHandler
         if (uiState.isToolSheetExpanded) {
             onSetToolSheetExpanded(false)
         } else {
@@ -367,6 +381,8 @@ fun EditorScreen(
     val context = LocalContext.current
     // Pool ExoPlayer decoders only for video tracks that currently hold at least one non-image video clip
     val trackPlayers = remember { mutableStateMapOf<String, ExoPlayer>() }
+    val trackSelectors = remember { mutableMapOf<String, DefaultTrackSelector>() }
+    val awaitingFirstFramePerTrack = remember { mutableStateMapOf<String, Boolean>() }
     val loadedClipKeyPerTrack = remember { mutableMapOf<String, String>() }
     val lastAppliedSpeedPerTrack = remember { mutableMapOf<String, Float>() }
     val lastSeekAtPerTrack = remember { mutableMapOf<String, Long>() }
@@ -383,6 +399,8 @@ fun EditorScreen(
         onDispose {
             trackPlayers.values.forEach { runCatching { it.release() } }
             trackPlayers.clear()
+            trackSelectors.clear()
+            awaitingFirstFramePerTrack.clear()
             loadedClipKeyPerTrack.clear()
             lastAppliedSpeedPerTrack.clear()
             lastSeekAtPerTrack.clear()
@@ -443,6 +461,19 @@ fun EditorScreen(
             }
         }
     }
+    LaunchedEffect(uiState.previewQuality) {
+        val maxDim = uiState.previewQuality.targetShortSidePx
+        trackSelectors.values.forEach { selector ->
+            val builder = selector.buildUponParameters()
+            if (maxDim != null) {
+                builder.setMaxVideoSize(maxDim, maxDim)
+            } else {
+                builder.clearVideoSizeConstraints()
+            }
+            selector.setParameters(builder.build())
+        }
+    }
+
     LaunchedEffect(activeVideoTrackIdsKey) {
         val currentIds = activeVideoTrackIdsKey
             .split(',')
@@ -451,6 +482,8 @@ fun EditorScreen(
         val staleIds = trackPlayers.keys - currentIds
         staleIds.forEach { trackId ->
             runCatching { trackPlayers.remove(trackId)?.release() }
+            trackSelectors.remove(trackId)
+            awaitingFirstFramePerTrack.remove(trackId)
             loadedClipKeyPerTrack.remove(trackId)
             lastAppliedSpeedPerTrack.remove(trackId)
             lastSeekAtPerTrack.remove(trackId)
@@ -459,6 +492,16 @@ fun EditorScreen(
         currentIds.forEach { trackId ->
             if (!trackPlayers.containsKey(trackId)) {
                 runCatching {
+                    val maxDim = uiState.previewQuality.targetShortSidePx
+                    val trackSelector = DefaultTrackSelector(context).apply {
+                        val builder = buildUponParameters()
+                        if (maxDim != null) {
+                            builder.setMaxVideoSize(maxDim, maxDim)
+                        } else {
+                            builder.clearVideoSizeConstraints()
+                        }
+                        setParameters(builder.build())
+                    }
                     val loadControl = DefaultLoadControl.Builder()
                         .setBufferDurationsMs(
                             /* minBufferMs = */ 1_500,
@@ -469,20 +512,28 @@ fun EditorScreen(
                         // Retain decoded buffer behind playhead for instant backward scrubbing
                         .setBackBuffer(10_000, true)
                         .build()
-                    ExoPlayer.Builder(context)
+                    val ep = ExoPlayer.Builder(context)
+                        .setTrackSelector(trackSelector)
                         .setLoadControl(loadControl)
                         .build()
                         .apply {
                             repeatMode = Player.REPEAT_MODE_OFF
                             setSeekParameters(SeekParameters.EXACT)
                             addListener(object : Player.Listener {
+                                override fun onRenderedFirstFrame() {
+                                    awaitingFirstFramePerTrack[trackId] = false
+                                }
+
                                 override fun onPlayerError(error: PlaybackException) {
                                     Log.w("EditorScreen", "Video track $trackId playback error: ${error.errorCodeName}")
+                                    awaitingFirstFramePerTrack[trackId] = false
                                     playWhenReady = false
                                 }
                             })
                         }
-                }.onSuccess { ep ->
+                    trackSelector to ep
+                }.onSuccess { (selector, ep) ->
+                    trackSelectors[trackId] = selector
                     trackPlayers[trackId] = ep
                 }.onFailure { err ->
                     Log.w("EditorScreen", "Unable to allocate video decoder for $trackId: ${err.message}")
@@ -554,6 +605,16 @@ fun EditorScreen(
     val latestPlaying by rememberUpdatedState(uiState.isPlaying)
     val latestPlayhead by rememberUpdatedState(uiState.playheadMs)
     val latestPreviewMuted by rememberUpdatedState(uiState.isPreviewMuted)
+    val latestPreviewQuality by rememberUpdatedState(uiState.previewQuality)
+    val latestPreviewProxyPaths by rememberUpdatedState(uiState.previewProxyPaths)
+    val latestIsScrubbing by rememberUpdatedState(uiState.isScrubbing)
+
+    fun resolvedClipPlaybackPath(clip: EditorClip): String {
+        val raw = clip.effectivePlaybackPath
+        val targetShortSide = latestPreviewQuality.targetShortSidePx ?: return raw
+        val proxy = latestPreviewProxyPaths[PreviewProxyManager.cacheKey(raw, targetShortSide)]
+        return if (!proxy.isNullOrBlank() && File(proxy).exists()) proxy else raw
+    }
 
     fun syncTrackPlayersAt(
         proj: EditorProject,
@@ -573,10 +634,11 @@ fun EditorScreen(
         proj.videoTracks.forEach { track ->
             val ep = trackPlayers[track.id] ?: return@forEach
             val clip = activeByTrack[track.id]
-            val playbackPath = clip?.effectivePlaybackPath
+            val playbackPath = clip?.let { resolvedClipPlaybackPath(it) }
             if (clip == null || clip.isImage || playbackPath.isNullOrBlank() || !File(playbackPath).exists()) {
                 if (ep.playWhenReady) ep.playWhenReady = false
                 lastSeekAtPerTrack.remove(track.id)
+                awaitingFirstFramePerTrack.remove(track.id)
                 return@forEach
             }
 
@@ -588,6 +650,7 @@ fun EditorScreen(
                 lastAppliedSpeedPerTrack.remove(track.id)
                 lastSeekAtPerTrack.remove(track.id)
                 lastSeekTargetPerTrack.remove(track.id)
+                awaitingFirstFramePerTrack.remove(track.id)
                 ep.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(playbackPath))))
                 ep.prepare()
             }
@@ -602,7 +665,7 @@ fun EditorScreen(
             val targetSrcMs = (clip.trimStartMs + (localTimelineMs * spd).toLong())
                 .coerceIn(clip.trimStartMs, clip.trimEndMs)
 
-            val desiredSeekParams = if (uiState.isScrubbing && !playing) {
+            val desiredSeekParams = if (latestIsScrubbing && !playing) {
                 SeekParameters.CLOSEST_SYNC
             } else {
                 SeekParameters.EXACT
@@ -613,23 +676,31 @@ fun EditorScreen(
 
             val lastSeekAt = lastSeekAtPerTrack[track.id] ?: 0L
             val lastTarget = lastSeekTargetPerTrack[track.id] ?: Long.MIN_VALUE
+            val awaitingFrame = awaitingFirstFramePerTrack[track.id] == true
             val isMaster = playing && track.id == masterTrackId
             val shouldSeek = if (newlyLoaded) {
                 true
             } else if (playing) {
                 if (isMaster) {
                     // Always honor exact start position on Play transition (fixes scrub-to-0 jump to stale 4-5s frame)
-                    (lastSeekAt == 0L && abs(ep.currentPosition - targetSrcMs) > 120L)
+                    (lastSeekAt == 0L && abs(ep.currentPosition - targetSrcMs) > 60L)
                 } else {
                     (nowElapsed - lastSeekAt > 950L) &&
                         ep.playbackState == Player.STATE_READY &&
                         abs(ep.currentPosition - targetSrcMs) > 450L
                 }
+            } else if (latestIsScrubbing) {
+                (abs(targetSrcMs - lastTarget) > 35L && (!awaitingFrame || nowElapsed - lastSeekAt > 140L)) ||
+                    (atMs <= 30L && abs(ep.currentPosition - targetSrcMs) > 40L && nowElapsed - lastSeekAt > 90L)
             } else {
-                (abs(targetSrcMs - lastTarget) > 25L && nowElapsed - lastSeekAt > (if (uiState.isScrubbing) 45L else 80L)) ||
-                    (nowElapsed - lastSeekAt > 180L && abs(ep.currentPosition - targetSrcMs) > 100L)
+                (abs(targetSrcMs - lastTarget) > 25L && nowElapsed - lastSeekAt > 70L) ||
+                    (nowElapsed - lastSeekAt > 160L && abs(ep.currentPosition - targetSrcMs) > 40L) ||
+                    (atMs <= 30L && abs(ep.currentPosition - targetSrcMs) > 40L)
             }
             if (shouldSeek) {
+                if (!playing) {
+                    awaitingFirstFramePerTrack[track.id] = true
+                }
                 ep.seekTo(targetSrcMs)
                 lastSeekAtPerTrack[track.id] = nowElapsed
                 lastSeekTargetPerTrack[track.id] = targetSrcMs
@@ -722,10 +793,31 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(uiState.playheadMs, uiState.isPlaying, project, uiState.isPreviewMuted, activeVideoTrackIdsKey) {
+    LaunchedEffect(
+        uiState.playheadMs,
+        uiState.isPlaying,
+        project,
+        uiState.isPreviewMuted,
+        activeVideoTrackIdsKey,
+        uiState.previewQuality,
+        uiState.previewProxyPaths
+    ) {
         if (!uiState.isPlaying) {
             syncTrackPlayersAt(project, uiState.playheadMs, playing = false, muted = uiState.isPreviewMuted)
         }
+    }
+
+    var wasScrubbing by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.isScrubbing) {
+        if (wasScrubbing && !uiState.isScrubbing && !uiState.isPlaying) {
+            syncTrackPlayersAt(
+                latestProject,
+                latestPlayhead,
+                playing = false,
+                muted = latestPreviewMuted
+            )
+        }
+        wasScrubbing = uiState.isScrubbing
     }
 
     LaunchedEffect(uiState.isPlaying) {
@@ -745,7 +837,7 @@ fun EditorScreen(
                 .filter { !it.isImage && proj.isTrackVisible(it.trackId) }
             for (clip in active) {
                 val ep = trackPlayers[clip.trackId] ?: continue
-                if (loadedClipKeyPerTrack[clip.trackId] == clip.effectivePlaybackPath) {
+                if (loadedClipKeyPerTrack[clip.trackId] == resolvedClipPlaybackPath(clip)) {
                     return clip to ep
                 }
             }
@@ -885,6 +977,9 @@ fun EditorScreen(
             onCommitContinuousEdit = onCommitContinuousEdit,
             previewQuality = uiState.previewQuality,
             safeZonePreset = uiState.safeZonePreset,
+            isScrubbing = uiState.isScrubbing,
+            isViewportSuspended = uiState.showSubtitleStudio,
+            filmstrips = filmstrips,
             onCyclePreviewQuality = onCyclePreviewQuality,
             onCycleSafeZonePreset = onCycleSafeZonePreset,
             modifier = stageMod
@@ -1040,6 +1135,7 @@ fun EditorScreen(
                 onToggleKeyframe = onToggleKeyframe,
                 onSetKeyframeEasing = onSetKeyframeEasing,
                 onJumpAdjacentKeyframe = onJumpAdjacentKeyframe,
+                onOpenKeyframes = { onSetToolSheetExpanded(false) },
                 modifier = sheetMod
             )
         }
@@ -1081,8 +1177,9 @@ fun EditorScreen(
         )
     }
 
+    Box(modifier = modifier.fillMaxSize()) {
     BoxWithConstraints(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
@@ -1183,6 +1280,39 @@ fun EditorScreen(
             }
         }
     }
+    if (uiState.isAiBusy) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .testTag("ai_busy_lock_overlay"),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(999.dp),
+                tonalElevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Text(
+                        text = "AI is working…",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+    }
 
     KrypticEditorTextInputDialogs(
         showAddTextDialog = showAddTextDialog,
@@ -1259,7 +1389,12 @@ fun EditorScreen(
             settings = uiState.aiProviderSettings,
             verificationState = uiState.aiKeyVerificationState,
             usageMap = uiState.aiUsageMap,
+            discoveredModelsMap = uiState.discoveredModelsMap,
             onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
+            onSwitchProvider = onSwitchActiveAiProvider,
+            onRefreshModels = onRefreshDiscoveredModels,
+            onCancelVerification = onCancelAiKeyVerification,
+            onResetUsage = onResetAiProviderUsage,
             onClearKey = onClearAiProviderKey,
             onResetVerification = onResetAiKeyVerification,
             onDismiss = onDismissApiKeyDialog

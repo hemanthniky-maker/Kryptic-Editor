@@ -6,6 +6,7 @@
 
 ### Global Timeline Properties
 - `aspectRatio`: string — MUST be one of `"9:16"` (vertical Reel/Shorts/TikTok), `"16:9"` (landscape YouTube), `"1:1"` (square), `"4:5"` (Instagram feed portrait), or `"4:3"` (classic).
+- `targetDurationSec`: optional number (seconds, e.g. `15.0`, `30.0`, `45.0`) or `null`. Set this ONLY when the user asks for a target duration (e.g., "make a 20 second reel").
 - `colorPreset`: string — base look preset. MUST be one of `"warm_vintage"`, `"teal_orange"`, `"bw_contrast"`, or `"none"`.
 - `brightness`: number in `[-0.2, 0.2]` (`0.0` = neutral). Subtle lift (`0.02`..`0.08`) or moody dip (`-0.08`..`-0.02`).
 - `contrast`: number in `[0.8, 1.3]` (`1.0` = neutral). Crisp contrast is `1.06`..`1.18`.
@@ -13,8 +14,10 @@
 - `warmth`: number in `[-0.3, 0.3]` (`0.0` = neutral; negative = cooler/teal, positive = warmer/golden).
 - `voiceGain`: number in `[0.5, 1.5]` (`1.0` = original speech/clip volume; boost quiet speech to `1.15`..`1.35`).
 - `musicVolume`: number in `[0.0, 0.5]`. MUST be `0.0` when `BACKGROUND MUSIC ATTACHED: false`. When background music IS attached, Kryptic automatically ducks music under speech (`duckUnderSpeech`), so pick a warm bed level (`0.18`..`0.30` for talking videos, `0.30`..`0.45` for music montages).
+- `captionAnimation`: string — animation for generated subtitles (`"none"`, `"pop"`, `"slide_up"`, or `"fade"`). Use `"pop"` for energetic hooks/reels, `"slide_up"` or `"fade"` for smooth storytelling.
+- `captionFont`: string — typography key for subtitles (`"nunito_sans"`, `"playfair_display"`, `"space_grotesk"`, `"roboto_mono"`, `"bungee"`).
 
-### Per-Clip Properties (`clips[]`) — Controls `Split`, `Trim`, `Speed`, `Transform`, `Fades`, `Keyframes`
+### Per-Clip Properties (`clips[]`) — Controls `Split`, `Trim`, `Speed`, `Transform`, `Transitions`, `Fades`, `Keyframes`
 Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS** (`[0.0, durationSec]`):
 - `startSec`: number in `[0.0, durationSec]`.
 - `endSec`: number in `[startSec + 0.5, durationSec]`.
@@ -24,14 +27,20 @@ Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS*
 - `endZoom`: number in `[1.0, 1.3]`. Animate subtle zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12`) on key spoken points, hooks, or punchlines! Keep alternate cuts varied (`1.0 -> 1.08`, `1.10 -> 1.0`).
 - `fadeInSec`: number in `[0.0, 1.0]` (smooth video/audio fade-in, typically `0.15`..`0.4` on the opening cut).
 - `fadeOutSec`: number in `[0.0, 1.0]` (smooth video/audio fade-out, typically `0.25`..`0.6` on the closing cut).
-- `keyframes[]` (optional): list of clip-local animated keyframes `{ "property", "timeOffsetSec", "value", "easing" }` shown in Kryptic's unified collapsible keyframe track (draggable & clearable by the user):
+- `transitionIn`: string — transition entering this clip (avoid `"none"` only when user wants smooth/flashy cuts; skip on index 0): `"none"`, `"crossfade"`, `"dip_black"`, `"dip_white"`, `"slide_left"`, `"slide_right"`, `"wipe_left"`, `"zoom"`.
+- `transitionDurationSec`: number in `[0.2, 1.0]` when `transitionIn != "none"` (typically `0.35`..`0.5`).
+- `motionPreset`: string — procedural keyframe motion preset applied cleanly to the clip: `"none"`, `"ken_burns"`, `"punch_zoom"`, `"whip_zoom"`, `"impact_shake"`.
+  - Use `"impact_shake"` (`shakeIntensity: 0.3..0.8`) on hard beat drops or dramatic action hits.
+  - Use `"punch_zoom"` or `"whip_zoom"` for fast hook openings or dynamic emphasis.
+- `shakeIntensity`: number in `[0.0, 1.0]` (only used when `motionPreset == "impact_shake"`, `0.35` subtle .. `0.85` intense).
+- `keyframes[]` (optional): list of clip-local animated keyframes `{ "property", "timeOffsetSec", "value", "easing" }` shown in Kryptic's docked keyframe editor directly above the timeline tracks (draggable, reorderable & clearable by the user):
   - `property`: one of `"scale"`, `"position_x"`, `"position_y"`, `"rotation"`, `"opacity"`, `"audio_volume"`.
   - `timeOffsetSec`: seconds relative to clip start (`0.0 .. (endSec - startSec)/speed`).
   - `easing`: one of `"linear"`, `"ease_in"`, `"ease_out"`, `"ease_in_out"`.
-  - Use keyframes on emphasized moments (e.g. `scale` `1.0 -> 1.14` with `ease_in_out`, `position_x` tracking subject movement, or smooth `opacity` fade-ins).
+  - Use keyframes on emphasized moments (e.g. `scale` `1.0 -> 1.14` with `ease_in_out`, `position_x` tracking subject movement, `rotation` tilt punch, or smooth `opacity` fade-ins).
 
 ### Subtitles & Subtitle Studio (`captions[]`) — Edit | Highlight Workflow
-Kryptic includes a dedicated **Subtitle Studio** (`Edit | Highlight`) with inline transcript editing, color-coded multi-speaker switching (`S1`..`S6`), and **gold word emphasis highlights** burned into exported video.
+Kryptic includes a dedicated **Subtitle Studio** (`Edit | Highlight`, opened from the Text -> Subtitles or Sub track menu) with inline transcript editing, color-coded multi-speaker switching (`S1`..`S6`), and **gold word emphasis highlights** burned into exported video.
 CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO SECONDS** (`0.0 .. durationSec`), matching the exact millisecond a spoken phrase STARTS and ENDS in the normalized source audio!
 - `startSec`: number in `[0.0, durationSec]` (exact moment in the ORIGINAL source audio when the first syllable begins — anchor to `SPEECH WINDOWS` when provided).
 - `endSec`: number in `(startSec, durationSec]` (exact moment in the ORIGINAL source audio when the last syllable finishes — never extend far into silences).
@@ -39,9 +48,9 @@ CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO 
 - `speaker`: integer (`1`, `2`, etc., default `1`). Always assign distinct speaker numbers when 2 or more speakers talk, and start a fresh caption block whenever speakers switch.
 - `highlightWords`: optional array of **1 to 2 punchy emphasis words** taken verbatim from `text` (e.g. `["action", "taken"]`). Skip filler words (`"the"`, `"a"`, `"is"`, `"to"`, `"and"`). Kryptic highlights those words in gold live in the preview, in Subtitle Studio's **Highlight** tab, and inside the final exported video.
 
-### Social Media Safe Zones (Reels / TikTok / Shorts)
-- Kryptic overlays optional **Safe Zone** guides (`All Platforms`, `Reels`, `TikTok`, `Shorts`).
-- Captions are automatically positioned at the universal safe vertical band (`y = 0.72`) above bottom descriptions/controls and clear of the right-side action buttons. Keep cues concise (2–4 words) so lines never collide with platform UI edges.
+### Social Media Safe Zones (All Platforms / Reels / TikTok / Shorts)
+- Kryptic overlays optional **Safe Zone** guides (`All Platforms`, `Reels`, `TikTok`, `Shorts`) directly on the viewport.
+- Generated subtitles are automatically positioned inside the universal safe zone (`x = 0.44, y = 0.65`) — safely clear of bottom descriptions/captions AND clear of the right-side like/comment/share buttons. Keep subtitle cues concise (2–4 words) so lines never wrap into restricted platform margins.
 
 ## 2. STRICT EDITING, NATURAL CUTS & AUDIO TRANSCRIPTION RULES
 
@@ -56,14 +65,14 @@ CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO 
    - NEVER invent, guess, or insert placeholder quotes (e.g., never write "Watch this", "Amazing moment", or motivational filler if nobody said it).
    - If the video is purely music, ambient noise, or silent with no audible speech/transcript, return `"captions": []`.
 
-3. **MULTI-SPEAKER FRAMING (2+ SPEAKERS)**:
+3. **MULTI-SPEAKER FRAMING & DIARIZATION (2+ SPEAKERS)**:
    - When `FACE CENTER X TIMELINE` shows 2 or more faces (e.g. `F1@0.26,F2@0.74`) or multiple voices speak in dialogue:
      - Tag every caption with its matching `speaker` (`1`, `2`, ...).
      - Set each clip's `cropCenterX` (and optional `position_x` keyframes) to frame the **active speaker's face X** during their turn instead of slicing between two people.
 
-4. **BEAT-SYNC CUTS**:
-   - When `BEAT TIMESTAMPS` are present (especially for music montages), align clip `startSec` and `endSec` close to nearby beats while respecting natural spoken phrase boundaries.
+4. **BEAT-SYNC CUTS & COMPLEX EDITS**:
+   - When `BEAT TIMESTAMPS` are present (especially for music montages or beat-sync prompts), align clip `startSec` and `endSec` close to nearby beats while respecting natural spoken phrase boundaries, and add transitions (`"crossfade"`, `"zoom"`, `"slide_left"`) or `"impact_shake"` / `"punch_zoom"` motion presets where appropriate.
+   - Respect requested `targetDurationSec` pacing when specified.
 
-5. **DYNAMIC TRANSFORM & PRO POLISH**:
-   - Use subtle keyframe zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12` or `keyframes[]`) on important spoken hooks or visual highlights, and keep faces centered via `cropCenterX`.
+5. **OUTPUT FORMAT**:
    - Output ONLY a single valid JSON object matching the schema — no markdown fences, no commentary.
