@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
 import com.example.data.AiTimelineBuilder
+import com.example.data.AiToolExecutor
 import com.example.data.AiTranscriptCache
 import com.example.data.AiUsageTracker
 import com.example.data.AiVideoAnalyzer
@@ -5156,6 +5157,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 emptyList()
             }
 
+            val timelineSnapshot = AiToolExecutor.buildTimelineSnapshotSummary(
+                project = project,
+                safeZonePreset = state.safeZonePreset
+            )
+            val isEditedTimeline = project.clips.size > 1 ||
+                project.textOverlays.any { !it.isSubtitle } ||
+                project.audioTracks.size > 1 ||
+                project.clips.any {
+                    it.isColorModified ||
+                        !it.isTransformDefault ||
+                        it.isSpeedModified ||
+                        it.isFadesModified ||
+                        it.transitionInType != EditorTransitionType.NONE ||
+                        it.isTrimModified
+                }
+
             val req = AiServiceRequest(
                 provider = provider,
                 apiKey = apiKey,
@@ -5174,7 +5191,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicDurationMs = musicDurMs,
                 forceRetranscribe = forceRetranscribe,
                 existingProjectSubtitles = existingSubs,
-                safeZonePresetLabel = state.safeZonePreset.label
+                safeZonePresetLabel = state.safeZonePreset.label,
+                timelineSnapshotSummary = timelineSnapshot,
+                isTimelineEdited = isEditedTimeline
             )
 
             val svc = aiService
@@ -5197,7 +5216,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         flushContinuousEditIfNeeded()
         pushUndoSnapshot(currentProject)
 
-        val updatedProject = AiTimelineBuilder.applyPlanToProject(
+        val usePatchMode = AiToolExecutor.shouldUsePatchMode(
+            plan = result.plan,
+            baseProject = currentProject,
+            analysisEditedFlag = result.analysis.isTimelineEdited
+        )
+        val patchExec = if (usePatchMode) {
+            AiToolExecutor.applyOperationsToProject(
+                baseProject = currentProject,
+                operations = result.plan.operations,
+                captionsFallback = result.plan.captions,
+                safeZonePreset = _uiState.value.safeZonePreset,
+                musicCachePath = result.musicCachePath,
+                musicUriString = result.musicUriString,
+                musicDisplayName = result.musicDisplayName,
+                musicDurationMs = result.musicDurationMs
+            )
+        } else {
+            null
+        }
+        val updatedProject = patchExec?.project ?: AiTimelineBuilder.applyPlanToProject(
             baseProject = currentProject,
             sourceClip = sourceClip,
             plan = result.plan,
@@ -5209,7 +5247,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             musicDurationMs = result.musicDurationMs
         )
 
-        val firstCutId = updatedProject.clips.firstOrNull()?.id
+        val firstCutId = if (usePatchMode) {
+            _uiState.value.activeClipId?.takeIf { id -> updatedProject.clips.any { it.id == id } }
+                ?: updatedProject.clips.firstOrNull()?.id
+        } else {
+            updatedProject.clips.firstOrNull()?.id
+        }
+        val nextPlayheadMs = if (usePatchMode) {
+            _uiState.value.playheadMs.coerceIn(0L, updatedProject.totalDurationMs.coerceAtLeast(0L))
+        } else {
+            0L
+        }
         _uiState.update {
             it.copy(
                 project = updatedProject,
@@ -5219,7 +5267,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 selectedTimelineKeys = firstCutId?.let { id ->
                     setOf(timelineItemKey(EditorTrackType.VIDEO, id))
                 } ?: emptySet(),
-                playheadMs = 0L,
+                playheadMs = nextPlayheadMs,
                 isPlaying = false,
                 hasUnsavedChanges = true,
                 canUndo = undoStack.isNotEmpty(),
@@ -5236,15 +5284,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             loadAudioWaveform(aud.id, aud.effectivePlaybackPath, aud.durationMs)
         }
 
-        val cutCount = updatedProject.clips.size
-        val subCount = updatedProject.textOverlays.size
-        val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
-        val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
-        emit(
-            EditorEvent.ShowMessage(
-                "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
-            )
-        )
+        val message = if (patchExec != null) {
+            val detail = patchExec.summaryNotes.take(3).joinToString(" · ")
+            if (detail.isNotBlank()) {
+                "Applied ${patchExec.appliedCount} AI tool edits: $detail."
+            } else {
+                "Applied ${patchExec.appliedCount} AI tool edits to timeline."
+            }
+        } else {
+            val cutCount = updatedProject.clips.size
+            val subCount = updatedProject.textOverlays.size
+            val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
+            val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
+            "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
+        }
+        emit(EditorEvent.ShowMessage(message))
     }
 
     fun openAiSubtitlesSheet() {

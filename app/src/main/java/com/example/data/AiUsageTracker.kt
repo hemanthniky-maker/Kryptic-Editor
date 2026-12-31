@@ -174,6 +174,12 @@ object AiUsageTracker {
                     pct to "est. of free daily quota"
                 } else null to null
             }
+            AiProvider.NVIDIA_NIM -> {
+                if (requests > 0) {
+                    val pct = ((requests.toDouble() / 200.0) * 100.0).roundToInt().coerceIn(0, 100)
+                    pct to "est. daily app calls"
+                } else null to null
+            }
             else -> null to null
         }
     }

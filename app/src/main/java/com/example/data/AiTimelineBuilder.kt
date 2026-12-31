@@ -551,16 +551,26 @@ object AiTimelineBuilder {
         val hasCustomContrast = abs(plan.contrast - 1.0) > 0.005
         val hasCustomSat = abs(plan.saturation - 1.0) > 0.005
         val hasCustomWarmth = abs(plan.warmth) > 0.005
+        val hasCustomTint = abs(plan.tint) > 0.005
+        val hasCustomHighlights = abs(plan.highlights) > 0.005
+        val hasCustomShadows = abs(plan.shadows) > 0.005
+        val hasCustomSharpen = abs(plan.sharpen) > 0.005
+        val hasCustomVignette = abs(plan.vignette) > 0.005
 
         return base.copy(
-            brightness = if (hasCustomBrightness) plan.brightness.toFloat().coerceIn(-0.2f, 0.2f) else base.brightness,
-            contrast = if (hasCustomContrast) plan.contrast.toFloat().coerceIn(0.8f, 1.3f) else base.contrast,
-            saturation = if (hasCustomSat) plan.saturation.toFloat().coerceIn(0.0f, 1.5f) else base.saturation,
-            warmth = if (hasCustomWarmth) plan.warmth.toFloat().coerceIn(-0.3f, 0.3f) else base.warmth
+            brightness = if (hasCustomBrightness) plan.brightness.toFloat().coerceIn(-0.5f, 0.5f) else base.brightness,
+            contrast = if (hasCustomContrast) plan.contrast.toFloat().coerceIn(0.5f, 1.8f) else base.contrast,
+            saturation = if (hasCustomSat) plan.saturation.toFloat().coerceIn(0.0f, 2.0f) else base.saturation,
+            warmth = if (hasCustomWarmth) plan.warmth.toFloat().coerceIn(-1.0f, 1.0f) else base.warmth,
+            tint = if (hasCustomTint) plan.tint.toFloat().coerceIn(-1.0f, 1.0f) else base.tint,
+            highlights = if (hasCustomHighlights) plan.highlights.toFloat().coerceIn(-1.0f, 1.0f) else base.highlights,
+            shadows = if (hasCustomShadows) plan.shadows.toFloat().coerceIn(-1.0f, 1.0f) else base.shadows,
+            sharpen = if (hasCustomSharpen) plan.sharpen.toFloat().coerceIn(0.0f, 1.0f) else base.sharpen,
+            vignette = if (hasCustomVignette) plan.vignette.toFloat().coerceIn(0.0f, 1.0f) else base.vignette
         )
     }
 
-    fun mapColorPresetToGrade(colorPreset: String): EditorColorGrade = when (colorPreset.lowercase()) {
+    fun mapColorPresetToGrade(colorPreset: String): EditorColorGrade = when (colorPreset.trim().lowercase(Locale.US)) {
         "warm_vintage" -> EditorColorGrade(
             brightness = 0.02f,
             contrast = 1.08f,
@@ -584,11 +594,23 @@ object AiTimelineBuilder {
             vignette = 0.20f,
             presetName = "B&W Contrast"
         )
+        "crisp" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Crisp" }
+            ?: EditorColorGrade(brightness = 0.03f, contrast = 1.15f, saturation = 1.12f, sharpen = 0.25f, presetName = "Crisp")
+        "noir" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Noir" }
+            ?: EditorColorGrade(brightness = -0.02f, contrast = 1.24f, saturation = 0.0f, vignette = 0.35f, presetName = "Noir")
+        "amber" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Amber" }
+            ?: EditorColorGrade(brightness = 0.01f, contrast = 1.18f, saturation = 1.08f, warmth = 0.28f, vignette = 0.25f, presetName = "Amber")
+        "slate" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Slate" }
+            ?: EditorColorGrade(brightness = 0.02f, contrast = 1.12f, saturation = 0.88f, warmth = -0.25f, vignette = 0.2f, presetName = "Slate")
+        "vivid" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Vivid" }
+            ?: EditorColorGrade(brightness = 0.04f, contrast = 1.08f, saturation = 1.32f, warmth = 0.1f, presetName = "Vivid")
+        "film" -> com.example.model.EditorColorPresets.all.firstOrNull { it.presetName == "Film" }
+            ?: EditorColorGrade(brightness = -0.03f, contrast = 0.94f, saturation = 0.78f, warmth = 0.18f, vignette = 0.45f, presetName = "Film")
         else -> EditorColorGrade(presetName = "Original")
     }
 
-    private fun mapTransitionType(raw: String): EditorTransitionType = when (raw.trim().lowercase(Locale.US)) {
-        "crossfade", "fade", "dissolve" -> EditorTransitionType.CROSSFADE
+    internal fun mapTransitionType(raw: String): EditorTransitionType = when (raw.trim().lowercase(Locale.US)) {
+        "crossfade", "cross_dissolve", "fade", "dissolve" -> EditorTransitionType.CROSSFADE
         "dip_black", "fade_black", "dip_to_black" -> EditorTransitionType.DIP_BLACK
         "dip_white", "flash", "dip_to_white" -> EditorTransitionType.DIP_WHITE
         "slide_left", "slide_l" -> EditorTransitionType.SLIDE_LEFT
@@ -598,15 +620,19 @@ object AiTimelineBuilder {
         else -> EditorTransitionType.NONE
     }
 
-    private fun mapCaptionFont(raw: String): String = when (raw.trim().lowercase(Locale.US)) {
-        "playfair_display", "playfair", "serif" -> "playfair_display"
-        "space_grotesk", "grotesk", "tech" -> "space_grotesk"
-        "roboto_mono", "mono", "code" -> "roboto_mono"
-        "bungee", "display", "bold" -> "bungee"
-        else -> "nunito_sans"
+    internal fun mapCaptionFont(raw: String): String {
+        val normalized = raw.trim().lowercase(Locale.US).replace('-', '_').replace(' ', '_')
+        val alias = when (normalized) {
+            "serif" -> "playfair_display"
+            "grotesk", "tech" -> "space_grotesk"
+            "mono", "code" -> "roboto_mono"
+            "display", "bold" -> "bungee"
+            else -> normalized
+        }
+        return com.example.model.EditorFonts.find(alias).key
     }
 
-    private fun applyMotionPresetKeyframes(
+    internal fun applyMotionPresetKeyframes(
         preset: String,
         shakeIntensity: Double,
         effDurSec: Double,

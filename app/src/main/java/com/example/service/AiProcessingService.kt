@@ -76,7 +76,9 @@ data class AiServiceRequest(
     val existingProjectSubtitles: List<AiCaptionPlan> = emptyList(),
     val mode: AiServiceMode = AiServiceMode.MAGIC_EDIT,
     val detectMultiSpeaker: Boolean = true,
-    val safeZonePresetLabel: String? = null
+    val safeZonePresetLabel: String? = null,
+    val timelineSnapshotSummary: String? = null,
+    val isTimelineEdited: Boolean = false
 )
 
 class AiProcessingService : Service() {
@@ -189,13 +191,16 @@ class AiProcessingService : Service() {
                         width = cachedFeatures.width,
                         height = cachedFeatures.height,
                         hasAudio = cachedFeatures.hasAudio,
+                        videoPath = request.videoPath,
                         silenceRanges = cachedFeatures.silenceRanges,
                         speechRanges = cachedFeatures.speechRanges,
                         beatTimestampsSec = cachedFeatures.beatTimestampsSec,
                         faceSamples = cachedFeatures.faceSamples,
                         fineSpeechWindows = cachedFeatures.fineSpeechWindows,
                         detectedSpeakerCount = faceSpeakers,
-                        safeZonePresetLabel = request.safeZonePresetLabel
+                        safeZonePresetLabel = request.safeZonePresetLabel,
+                        timelineSnapshotSummary = request.timelineSnapshotSummary,
+                        isTimelineEdited = request.isTimelineEdited
                     )
                 } else {
                     AiVideoAnalyzer.analyze(
@@ -216,7 +221,11 @@ class AiProcessingService : Service() {
                         if (!hasMusic) {
                             AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
                         }
-                    }.copy(safeZonePresetLabel = request.safeZonePresetLabel)
+                    }.copy(
+                        safeZonePresetLabel = request.safeZonePresetLabel,
+                        timelineSnapshotSummary = request.timelineSnapshotSummary,
+                        isTimelineEdited = request.isTimelineEdited
+                    )
                 }
 
                 if (request.mode == AiServiceMode.SUBTITLES_ONLY) {
@@ -315,7 +324,11 @@ class AiProcessingService : Service() {
                     return@launch
                 }
 
-                if (!transcriptSaved && cachedSrt == null && plan.captions.isNotEmpty()) {
+                if (!transcriptSaved &&
+                    cachedSrt == null &&
+                    !plan.mode.equals("patch", ignoreCase = true) &&
+                    plan.captions.isNotEmpty()
+                ) {
                     AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, plan.captions)
                 }
 
@@ -329,9 +342,14 @@ class AiProcessingService : Service() {
                     musicDisplayName = request.musicDisplayName,
                     musicDurationMs = request.musicDurationMs
                 )
+                val summaryMsg = if (plan.operations.isNotEmpty() && plan.clips.isEmpty()) {
+                    "Applied ${plan.operations.size} timeline tool edits (${plan.aspectRatio})."
+                } else {
+                    "Applied ${plan.clips.size} cuts and ${plan.captions.size} captions (${plan.aspectRatio})."
+                }
                 postResultNotification(
                     title = "AI Magic Edit complete",
-                    message = "Applied ${plan.clips.size} cuts and ${plan.captions.size} captions (${plan.aspectRatio}).",
+                    message = summaryMsg,
                     isError = false
                 )
             } catch (_: CancellationException) {

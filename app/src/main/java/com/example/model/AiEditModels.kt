@@ -102,6 +102,26 @@ enum class AiProvider(
         keyPlaceholder = "vck_…",
         supportsAudioUpload = true
     ),
+    NVIDIA_NIM(
+        id = "nvidia_nim",
+        displayName = "NVIDIA NIM",
+        baseUrl = "https://integrate.api.nvidia.com/v1",
+        defaultModelId = "auto",
+        keyPortalUrl = "https://build.nvidia.com/settings/api-keys",
+        keyPortalLabel = "Free credits · Get key at build.nvidia.com",
+        keyPlaceholder = "nvapi-…",
+        supportsAudioUpload = false
+    ),
+    REQUESTY(
+        id = "requesty",
+        displayName = "Requesty (300+ Models)",
+        baseUrl = "https://router.requesty.ai/v1",
+        defaultModelId = "auto",
+        keyPortalUrl = "https://app.requesty.ai/api-keys",
+        keyPortalLabel = "Get key at app.requesty.ai/api-keys",
+        keyPlaceholder = "rqsty-…",
+        supportsAudioUpload = false
+    ),
     CUSTOM(
         id = "custom",
         displayName = "Custom OpenAI-Compatible",
@@ -116,7 +136,7 @@ enum class AiProvider(
     val isOpenAiCompatible: Boolean
         get() = this == OPENAI || this == OPENCODE || this == OPENROUTER ||
             this == GROQ || this == CLOUDFLARE || this == HUGGINGFACE ||
-            this == VERCEL_AI || this == CUSTOM
+            this == VERCEL_AI || this == NVIDIA_NIM || this == REQUESTY || this == CUSTOM
 
     val usesWhisperTranscription: Boolean
         get() = this == OPENAI || this == GROQ || this == CLOUDFLARE ||
@@ -127,7 +147,7 @@ enum class AiProvider(
 
     val isFreeTierHighlighted: Boolean
         get() = this == GEMINI || this == GROQ || this == CLOUDFLARE ||
-            this == HUGGINGFACE || this == VERCEL_AI
+            this == HUGGINGFACE || this == VERCEL_AI || this == NVIDIA_NIM
 
     val freeTierSummary: String?
         get() = when (this) {
@@ -135,12 +155,13 @@ enum class AiProvider(
             CLOUDFLARE -> "Free ~214 min audio/day"
             HUGGINGFACE -> "Free monthly credits"
             VERCEL_AI -> "Free $5 credits/30d"
+            NVIDIA_NIM -> "Free developer credits"
             GEMINI -> "Free tier available"
             else -> null
         }
 
     val capabilityBadge: String
-        get() = if (supportsAudioUpload) "Audio + Edit" else "Text Only"
+        get() = if (supportsAudioUpload) "Audio + Tools" else "Director Tools"
 
     companion object {
         fun fromId(id: String?): AiProvider =
@@ -291,14 +312,21 @@ data class AiCaptionPlan(
 
 @Serializable
 data class AiEditPlan(
+    val mode: String = "auto",
     val clips: List<AiClipPlan> = emptyList(),
     val captions: List<AiCaptionPlan> = emptyList(),
+    val operations: List<AiEditOperation> = emptyList(),
     val aspectRatio: String = "9:16",
     val colorPreset: String = "none",
     val brightness: Double = 0.0,
     val contrast: Double = 1.0,
     val saturation: Double = 1.0,
     val warmth: Double = 0.0,
+    val tint: Double = 0.0,
+    val highlights: Double = 0.0,
+    val shadows: Double = 0.0,
+    val sharpen: Double = 0.0,
+    val vignette: Double = 0.0,
     val voiceGain: Double = 1.0,
     val musicVolume: Double = 0.25,
     val captionAnimation: String = "none",
@@ -350,7 +378,10 @@ data class AiMediaAnalysis(
     val usedCachedSrt: Boolean = false,
     val safeZonePresetLabel: String? = null,
     val rawPcmBytes: ByteArray? = null,
-    val pcmSampleRateHz: Int = 16_000
+    val pcmSampleRateHz: Int = 16_000,
+    val videoPath: String? = null,
+    val timelineSnapshotSummary: String? = null,
+    val isTimelineEdited: Boolean = false
 )
 
 enum class AiMagicPreset(

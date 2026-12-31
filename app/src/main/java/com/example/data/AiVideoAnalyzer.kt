@@ -53,22 +53,69 @@ object AiVideoAnalyzer {
     fun buildMp3ExtractionArgs(
         inputVideoPath: String,
         outputMp3Path: String,
-        maxDurationSec: Int = MAX_PCM_SECONDS
-    ): Array<String> = arrayOf(
-        "-hide_banner",
-        "-nostats",
-        "-y",
-        "-fflags", "+genpts",
-        "-avoid_negative_ts", "make_zero",
-        "-i", inputVideoPath,
-        "-t", maxDurationSec.coerceIn(1, MAX_PCM_SECONDS).toString(),
-        "-vn",
-        "-af", "aresample=async=1:first_pts=0",
-        "-ac", "1",
-        "-ar", PCM_SAMPLE_RATE.toString(),
-        "-b:a", "48k",
-        outputMp3Path
-    )
+        maxDurationSec: Int = MAX_PCM_SECONDS,
+        startSec: Double = 0.0
+    ): Array<String> = buildList {
+        add("-hide_banner")
+        add("-nostats")
+        add("-y")
+        add("-fflags")
+        add("+genpts")
+        add("-avoid_negative_ts")
+        add("make_zero")
+        if (startSec > 0.01) {
+            add("-ss")
+            add(String.format(Locale.US, "%.2f", startSec))
+        }
+        add("-i")
+        add(inputVideoPath)
+        add("-t")
+        add(maxDurationSec.coerceIn(1, MAX_PCM_SECONDS).toString())
+        add("-vn")
+        add("-af")
+        add("aresample=async=1:first_pts=0")
+        add("-ac")
+        add("1")
+        add("-ar")
+        add(PCM_SAMPLE_RATE.toString())
+        add("-b:a")
+        add("48k")
+        add(outputMp3Path)
+    }.toTypedArray()
+
+    suspend fun extractMp3SliceBase64(
+        context: Context,
+        videoPath: String,
+        startSec: Double,
+        durationSec: Double,
+        onSessionCreated: (Long) -> Unit = {}
+    ): String? = withContext(Dispatchers.IO) {
+        val tempDir = File(context.cacheDir, "ai_slice_${UUID.randomUUID().toString().take(8)}")
+        tempDir.mkdirs()
+        try {
+            val mp3File = File(tempDir, "slice.mp3")
+            val windowSec = ceil(durationSec.coerceIn(1.0, MAX_PCM_SECONDS.toDouble())).toInt()
+            val args = buildMp3ExtractionArgs(
+                inputVideoPath = videoPath,
+                outputMp3Path = mp3File.absolutePath,
+                maxDurationSec = windowSec,
+                startSec = startSec.coerceAtLeast(0.0)
+            )
+            val run = MediaProcessor.executeCommand(
+                arguments = args,
+                expectedDurationMs = (windowSec * 1000L),
+                onSessionCreated = onSessionCreated
+            )
+            if (run.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
+            if (run.succeeded && mp3File.exists() && mp3File.length() in 1L..MAX_AUDIO_MP3_BYTES.toLong()) {
+                Base64.encodeToString(mp3File.readBytes(), Base64.NO_WRAP)
+            } else {
+                null
+            }
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
 
     /**
      * Extracts speech vs. silence ranges, compact MP3/transcript audio context,
@@ -252,7 +299,8 @@ object AiVideoAnalyzer {
                 fineSpeechWindows = fineSpeechWindows,
                 detectedSpeakerCount = maxVisibleFaces,
                 rawPcmBytes = videoPcmBytes,
-                pcmSampleRateHz = PCM_SAMPLE_RATE
+                pcmSampleRateHz = PCM_SAMPLE_RATE,
+                videoPath = videoPath
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }

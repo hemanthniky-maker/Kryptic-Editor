@@ -3,6 +3,7 @@ package com.example
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
 import com.example.data.AiTimelineBuilder
+import com.example.data.AiToolExecutor
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
@@ -11,16 +12,23 @@ import com.example.data.SrtCue
 import com.example.data.SrtParser
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
+import com.example.model.AiEditOperation
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
 import com.example.model.DetectedFace
 import com.example.model.EditorClip
+import com.example.model.EditorColorPresets
+import com.example.model.EditorFonts
 import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrackType
+import com.example.model.EditorTransitionType
 import com.example.model.FaceSample
+import com.example.model.SafeZonePreset
+import com.example.model.TextAnimationStyle
 import com.example.model.TimeRangeSec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -652,9 +660,12 @@ class AiMagicEditUnitTest {
     }
 
     @Test
-    fun tenProviderBuilders_andFreeWhisperProviders_workCleanly() {
-        assertEquals(10, AiProvider.entries.size)
+    fun twelveProviderBuilders_andFreeWhisperProviders_workCleanly() {
+        assertEquals(12, AiProvider.entries.size)
         assertEquals("auto", AiProvider.GROQ.defaultModelId)
+        assertTrue(AiProvider.NVIDIA_NIM.isOpenAiCompatible)
+        assertTrue(AiProvider.NVIDIA_NIM.isFreeTierHighlighted)
+        assertTrue(AiProvider.REQUESTY.isOpenAiCompatible)
         assertTrue(AiProvider.CLOUDFLARE.usesWhisperTranscription)
         assertTrue(AiProvider.HUGGINGFACE.usesWhisperTranscription)
         assertTrue(AiProvider.VERCEL_AI.usesWhisperTranscription)
@@ -674,6 +685,36 @@ class AiMagicEditUnitTest {
         )
         assertEquals("Bearer sk-or-test", openRouterReq.header("Authorization"))
         assertEquals("Kryptic Editor", openRouterReq.header("X-Title"))
+
+        val nimReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.NVIDIA_NIM,
+            baseUrl = AiProvider.NVIDIA_NIM.baseUrl,
+            apiKey = "nvapi-test"
+        )
+        assertEquals("https://integrate.api.nvidia.com/v1/models", nimReq.url.toString())
+        assertEquals("Bearer nvapi-test", nimReq.header("Authorization"))
+
+        val requestyReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.REQUESTY,
+            baseUrl = AiProvider.REQUESTY.baseUrl,
+            apiKey = "rqsty-test"
+        )
+        assertEquals("https://router.requesty.ai/v1/models", requestyReq.url.toString())
+        assertEquals("Bearer rqsty-test", requestyReq.header("Authorization"))
+        assertEquals("Kryptic Editor", requestyReq.header("X-Title"))
+
+        val nimModelsJson = """
+            {
+              "data": [
+                {"id": "nvidia/nv-embedqa-e5-v5"},
+                {"id": "meta/llama-3.3-70b-instruct"},
+                {"id": "qwen/qwen2.5-72b-instruct"}
+              ]
+            }
+        """.trimIndent()
+        val rankedNim = AiDirectorService.rankOpenAiCompatibleChatModels(AiProvider.NVIDIA_NIM, nimModelsJson)
+        assertFalse(rankedNim.any { it.contains("embed") })
+        assertTrue(rankedNim.contains("meta/llama-3.3-70b-instruct"))
 
         val customReq = AiDirectorService.buildVerificationModelsRequest(
             provider = AiProvider.CUSTOM,
@@ -1021,5 +1062,196 @@ class AiMagicEditUnitTest {
         assertEquals(1, overlays[0].speakerId)
         assertEquals(2, overlays[1].speakerId)
         assertEquals(SrtParser.speakerColorFor(2), overlays[1].colorHex)
+    }
+
+    @Test
+    fun geminiAudioRanking_thinkingStrip_andContinuationMerge_fixPartialSubtitles() {
+        // Text-only or unversioned codenames like gemini-helium must rank behind real multimodal 2.5-flash
+        val audioPriority = AiDirectorService.prioritizeAudioCandidatesForGemini(
+            listOf("gemini-helium", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash-lite")
+        )
+        assertEquals("gemini-2.5-flash", audioPriority.first())
+        assertEquals("gemini-helium", audioPriority.last())
+
+        // extractCandidateText must skip thought: true parts and keep the real JSON payload
+        val thinkingBody = """
+            {
+              "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {
+                  "parts": [
+                    { "thought": true, "text": "Let me think step by step about the audio..." },
+                    { "text": "{\"speakerCount\":1,\"cues\":[{\"startSec\":0.2,\"endSec\":1.1,\"text\":\"Hello there\",\"speaker\":1}]}" }
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+        val extracted = AiDirectorService.extractCandidateText(thinkingBody)
+        assertTrue(extracted != null && !extracted.contains("Let me think"))
+        assertTrue(extracted!!.contains("Hello there"))
+
+        val mockAnalysis = AiMediaAnalysis(
+            durationSec = 60.0,
+            width = 1080,
+            height = 1920,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = listOf(TimeRangeSec(1.0, 58.0)),
+            beatTimestampsSec = emptyList(),
+            faceSamples = emptyList(),
+            audioMp3Base64 = "ZmFrZQ=="
+        )
+        // buildGeminiTranscribeRequestJson disables thinking when supported and honors continuation offset
+        val transcribeReq = AiDirectorService.buildGeminiTranscribeRequestJson(
+            analysis = mockAnalysis,
+            includeThinkingBudgetZero = true,
+            chunkStartOffsetSec = 25.5
+        ).toString()
+        assertTrue(transcribeReq.contains("\"thinkingBudget\":0"))
+        assertTrue(transcribeReq.contains("CONTINUATION SLICE"))
+        assertTrue(transcribeReq.contains("25.50s"))
+
+        // Truncated captions ending at 15s when expected speech ends at 58s must trigger continuation
+        val partialCues = listOf(
+            AiCaptionPlan(startSec = 1.0, endSec = 5.0, text = "First line"),
+            AiCaptionPlan(startSec = 10.0, endSec = 15.0, text = "Stopped early")
+        )
+        assertTrue(
+            AiDirectorService.needsGeminiContinuation(
+                cues = partialCues,
+                analysis = mockAnalysis,
+                finishReason = "MAX_TOKENS"
+            )
+        )
+        val merged = AiDirectorService.mergeContinuationCues(
+            existing = partialCues,
+            incoming = listOf(
+                AiCaptionPlan(startSec = 0.0, endSec = 0.3, text = "Duplicate tail"),
+                AiCaptionPlan(startSec = 0.5, endSec = 5.0, text = "Continued line")
+            ),
+            chunkOffsetSec = 14.8
+        )
+        assertEquals(3, merged.size)
+        assertEquals("Continued line", merged.last().text)
+        assertEquals(15.3, merged.last().startSec, 0.01)
+    }
+
+    @Test
+    fun aiToolExecutor_executesPatchOperationsAndSafeZonesAndPatchSchema() {
+        val baseClip = EditorClip(
+            id = "clip-1",
+            sourceUriString = "file:///in.mp4",
+            cachePath = "/tmp/in.mp4",
+            displayName = "in.mp4",
+            sourceDurationMs = 10_000L,
+            trimStartMs = 0L,
+            trimEndMs = 10_000L,
+            timelineStartMs = 0L,
+            speed = 1f,
+            hasAudio = true
+        )
+        val baseProject = EditorProject(
+            title = "Test",
+            clips = listOf(baseClip),
+            aspectRatio = AspectRatioPreset.R_9_16
+        ).ensureTracksAndClamp()
+
+        val snapshot = AiToolExecutor.buildTimelineSnapshotSummary(baseProject, SafeZonePreset.REELS)
+        assertTrue(snapshot.contains("CURRENT TIMELINE SNAPSHOT:"))
+        assertTrue(snapshot.contains("id=clip-1"))
+        assertTrue(snapshot.contains("activeSafeZone=Reels"))
+
+        val ops = listOf(
+            AiEditOperation(op = "split_clip", clipId = "clip-1", atTimelineSec = 4.0),
+            AiEditOperation(op = "set_transition", clipIndex = 1, transitionIn = "dip_white", transitionDurationSec = 0.45),
+            AiEditOperation(
+                op = "set_color",
+                colorPreset = "amber",
+                vignette = 0.35,
+                tint = -0.15,
+                hslBandIndex = 1,
+                hslSaturation = 0.25
+            ),
+            AiEditOperation(
+                op = "add_text",
+                text = "WATCH THIS",
+                startSec = 0.0,
+                endSec = 2.5,
+                fontKey = "bungee",
+                animationStyle = "pop",
+                normalizedY = 0.95
+            ),
+            AiEditOperation(
+                op = "style_subtitles",
+                fontKey = "archivo_black",
+                fontSizeSp = 34.0,
+                animationStyle = "slide_up",
+                normalizedY = 0.88
+            ),
+            AiEditOperation(
+                op = "add_keyframe",
+                clipIndex = 0,
+                property = "scale",
+                timeOffsetSec = 1.5,
+                value = 1.25,
+                easing = "ease_in_out"
+            ),
+            AiEditOperation(op = "set_audio", volume = 0.8, duckUnderSpeech = true)
+        )
+
+        val exec = AiToolExecutor.applyOperationsToProject(
+            baseProject = baseProject,
+            operations = ops,
+            captionsFallback = listOf(AiCaptionPlan(0.2, 1.8, "Clean audio sub")),
+            safeZonePreset = SafeZonePreset.REELS
+        )
+        assertTrue(exec.appliedCount >= 7)
+        assertEquals(2, exec.project.clips.size)
+        assertEquals(EditorTransitionType.DIP_WHITE, exec.project.clips[1].transitionInType)
+        assertEquals(450L, exec.project.clips[1].transitionInDurationMs)
+        assertEquals(0.35f, exec.project.clips[0].colorGrade.vignette, 0.01f)
+        assertEquals(-0.15f, exec.project.clips[0].colorGrade.tint, 0.01f)
+        assertEquals(0.25f, exec.project.clips[0].colorGrade.hslBands[1].saturation, 0.01f)
+        assertTrue(exec.project.clips[0].keyframes[AnimatableProperty.SCALE]?.isNotEmpty() == true)
+
+        val addedTitle = exec.project.textOverlays.first { !it.isSubtitle }
+        assertEquals("bungee", addedTitle.fontKey)
+        assertEquals(TextAnimationStyle.POP, addedTitle.animationStyle)
+        // Clamped inside REELS safe zone (<= 0.72f instead of 0.95f)
+        assertTrue(addedTitle.normalizedY <= 0.72f)
+
+        val styledSub = exec.project.textOverlays.first { it.isSubtitle }
+        assertEquals("archivo_black", styledSub.fontKey)
+        assertEquals(TextAnimationStyle.SLIDE_UP, styledSub.animationStyle)
+        assertTrue(styledSub.normalizedY <= 0.72f)
+
+        // Check aligned AI JSON parsing for patch mode + newly aligned enums/fonts
+        val patchJson = """
+            {
+              "mode": "patch",
+              "clips": [],
+              "captions": [],
+              "aspectRatio": "9:16",
+              "colorPreset": "teal_orange",
+              "operations": [
+                { "op": "set_transition", "clipIndex": 1, "transitionIn": "wipe_left", "transitionDurationSec": 0.4 },
+                { "op": "add_text", "text": "Hook", "startSec": 0.0, "endSec": 1.5, "fontKey": "archivo_black" }
+              ]
+            }
+        """.trimIndent()
+        val parsedPatch = AiDirectorService.parseAndSanitizePlan(
+            rawPlanJson = patchJson,
+            videoDurationSec = 10.0,
+            hasBackgroundMusic = false,
+            allowCaptions = true
+        )
+        assertEquals("patch", parsedPatch.mode)
+        assertTrue(parsedPatch.clips.isEmpty())
+        assertEquals(2, parsedPatch.operations.size)
+        assertTrue(AiToolExecutor.shouldUsePatchMode(parsedPatch, exec.project, analysisEditedFlag = true))
+        assertEquals("teal_orange", parsedPatch.colorPreset)
+        assertEquals(EditorColorPresets.all.first { it.presetName == "Crisp" }.sharpen, 0.25f, 0.01f)
+        assertTrue(EditorFonts.ALL.any { it.key == "bungee" })
     }
 }

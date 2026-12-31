@@ -103,6 +103,8 @@ private fun rateLimitDashboardUrlFor(provider: AiProvider): String = when (provi
     AiProvider.HUGGINGFACE -> "https://huggingface.co/settings/billing"
     AiProvider.VERCEL_AI -> "https://vercel.com/dashboard/ai-gateway"
     AiProvider.OPENROUTER -> "https://openrouter.ai/activity"
+    AiProvider.NVIDIA_NIM -> "https://build.nvidia.com/settings/api-keys"
+    AiProvider.REQUESTY -> "https://app.requesty.ai/usage"
     else -> provider.keyPortalUrl
 }
 
@@ -116,6 +118,8 @@ private fun presetModelsForProvider(provider: AiProvider): List<String> = when (
     AiProvider.VERCEL_AI -> listOf("auto", "openai/gpt-4o-mini", "google/gemini-2.5-flash")
     AiProvider.OPENROUTER -> listOf("google/gemini-2.5-flash-lite", "openai/gpt-4o-mini", "anthropic/claude-haiku-4.5")
     AiProvider.OPENCODE -> listOf("opencode/big-pickle", "gpt-4o-mini")
+    AiProvider.NVIDIA_NIM -> listOf("auto", "meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct", "nvidia/llama-3.1-nemotron-70b-instruct")
+    AiProvider.REQUESTY -> listOf("auto", "google/gemini-2.5-flash", "openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5")
     AiProvider.CUSTOM -> listOf(provider.defaultModelId)
 }
 

@@ -72,6 +72,18 @@ object AiDirectorService {
         "google/gemini-2.5-flash",
         "anthropic/claude-3-5-haiku-latest"
     )
+    private val FALLBACK_NVIDIA_NIM_CHAT_MODELS = listOf(
+        "meta/llama-3.3-70b-instruct",
+        "qwen/qwen2.5-72b-instruct",
+        "nvidia/llama-3.1-nemotron-70b-instruct",
+        "meta/llama-3.1-8b-instruct"
+    )
+    private val FALLBACK_REQUESTY_CHAT_MODELS = listOf(
+        "google/gemini-2.5-flash",
+        "openai/gpt-4o-mini",
+        "anthropic/claude-sonnet-4-5",
+        "deepseek/deepseek-chat"
+    )
     private val geminiModelCache = ConcurrentHashMap<Int, List<String>>()
     private val openAiCompatibleModelCache = ConcurrentHashMap<String, List<String>>()
     private val versionRegex = Regex("""(?:gemini|helium)[-_]?(\d+)(?:\.(\d+))?""", RegexOption.IGNORE_CASE)
@@ -80,7 +92,10 @@ object AiDirectorService {
     private val mp3MediaType = "audio/mpeg".toMediaType()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
     private val validAspectRatios = setOf("9:16", "16:9", "1:1", "4:5", "4:3")
-    private val validColorPresets = setOf("warm_vintage", "teal_orange", "bw_contrast", "none")
+    private val validColorPresets = setOf(
+        "original", "none", "crisp", "noir", "amber", "slate", "vivid", "film",
+        "warm_vintage", "teal_orange", "bw_contrast"
+    )
 
     private val jsonCodec = Json {
         ignoreUnknownKeys = true
@@ -173,14 +188,12 @@ object AiDirectorService {
     private const val FALLBACK_EDITOR_MANUAL = """You are the AI Video Editor Director for Kryptic Editor.
 Return ONLY a valid JSON object matching the schema.
 Rules:
-1. Both clips[] and captions[] timestamps MUST be in ORIGINAL SOURCE AUDIO SECONDS [0.0, durationSec]. Kryptic remaps and speed-scales captions automatically onto edited timeline clips.
-2. Aspect ratios: 9:16, 16:9, 1:1, 4:5, 4:3.
-3. Natural Cuts: NEVER cut mid-word or mid-sentence. Keep cohesive cuts >= 2.0s whenever source permits. Use speed = 1.0 during speech.
-4. Transform & Keyframes: cropCenterX in [0.0, 1.0] from face tracking; startZoom and endZoom in [1.0, 1.3]; optional keyframes[] for scale, position_x, position_y, rotation, opacity, audio_volume with easing (linear, ease_in, ease_out, ease_in_out).
-5. Fades: fadeInSec and fadeOutSec in [0.0, 1.0].
-6. Color: colorPreset in (warm_vintage, teal_orange, bw_contrast, none), brightness in [-0.2, 0.2], contrast in [0.8, 1.3], saturation in [0.0, 1.5], warmth in [-0.3, 0.3].
-7. Audio: voiceGain in [0.5, 1.5], musicVolume in [0.0, 0.5] (0.0 if no music attached; auto-ducked under speech).
-8. Subtitle Studio (Edit | Highlight): split spoken speech into punchy 2-4 word blocks with speaker IDs (1..4) and optional highlightWords (1-2 key verbatim words per cue rendered in gold in preview and export). Keep captions safe for Reels/TikTok/Shorts UI edges. Transcribe ONLY real spoken words verbatim; return [] if no speech."""
+1. Two modes: When CURRENT TIMELINE SNAPSHOT is present and the user wants targeted edits/titles/color/subtitle tweaks without losing existing cuts, set "mode":"patch", "clips":[], and put tool actions in "operations":[] (split_clip, trim_clip, delete_clip, reorder_clip, set_clip_speed, set_transform, add_keyframe, apply_motion_preset, set_transition, set_fades, set_color, add_text, update_text, delete_text, style_subtitles, edit_subtitle, set_aspect_ratio, set_audio). For a full rough cut from scratch, use "mode":"rebuild" with "clips":[].
+2. Source-second boundaries: In rebuild mode, clips[] and captions[] timestamps MUST be in ORIGINAL SOURCE SECONDS [0.0, durationSec]. Keep cohesive clips >= 2.0s and speed=1.0 during speech.
+3. Aspect ratios: 9:16, 16:9, 1:1, 4:5, 4:3.
+4. Transitions: none, crossfade, dip_black, dip_white, slide_left, slide_right, wipe_left, zoom.
+5. Color: presets (original, crisp, noir, amber, slate, vivid, film, warm_vintage, teal_orange, bw_contrast) plus brightness, contrast, saturation, warmth, tint, highlights, shadows, sharpen, vignette, and HSL bands.
+6. Text & Subtitles: animations (none, pop, slide_up, fade), bundled fonts (nunito_sans, montserrat, poppins, space_grotesk, bebas_neue, oswald, archivo_black, bungee, playfair_display, caveat, jetbrains_mono, roboto_mono). Keep captions 2-4 words verbatim with speaker IDs (1..4) and gold highlightWords inside safe zones X:[0.10,0.78] Y:[0.16,0.72]."""
 
     fun loadEditorManual(context: Context?): String {
         cachedManualText?.let { return it }
@@ -342,7 +355,9 @@ Rules:
         AiProvider.GROQ,
         AiProvider.HUGGINGFACE,
         AiProvider.VERCEL_AI,
-        AiProvider.CLOUDFLARE -> {
+        AiProvider.CLOUDFLARE,
+        AiProvider.NVIDIA_NIM,
+        AiProvider.REQUESTY -> {
             val ranked = rankOpenAiCompatibleChatModels(provider, body)
             if (ranked.isNotEmpty()) openAiCompatibleModelCache[modelCacheKey(provider, cleanedKey, baseUrl)] = ranked
             ranked
@@ -482,7 +497,7 @@ Rules:
                 .url("$cleanBase/models")
                 .header("Authorization", "Bearer $apiKey")
                 .apply {
-                    if (provider == AiProvider.OPENROUTER) {
+                    if (provider == AiProvider.OPENROUTER || provider == AiProvider.REQUESTY) {
                         header("HTTP-Referer", "https://krypticeditor.app")
                         header("X-Title", "Kryptic Editor")
                     }
@@ -628,6 +643,8 @@ Rules:
             AiProvider.HUGGINGFACE,
             AiProvider.VERCEL_AI,
             AiProvider.OPENROUTER,
+            AiProvider.NVIDIA_NIM,
+            AiProvider.REQUESTY,
             AiProvider.CUSTOM -> generateWithOpenAiCompatibleProvider(
                 provider = provider,
                 baseUrl = resolvedBaseUrl,
@@ -813,24 +830,189 @@ Rules:
         )
     }
 
+    internal fun prioritizeAudioCandidatesForGemini(
+        candidates: List<String>,
+        explicitOverride: String? = null
+    ): List<String> {
+        val cleanedOverride = explicitOverride?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+        val nonHelium = candidates
+            .filterNot { it.contains("helium", ignoreCase = true) }
+            .sortedByDescending { scoreGeminiCandidate(it) }
+        val heliumOnly = candidates
+            .filter { it.contains("helium", ignoreCase = true) }
+            .sortedByDescending { scoreGeminiCandidate(it) }
+        return buildList {
+            if (cleanedOverride != null) add(cleanedOverride)
+            nonHelium.forEach { if (it !in this) add(it) }
+            heliumOnly.forEach { if (it !in this) add(it) }
+        }
+    }
+
+    internal fun expectedSpeechEndSec(analysis: AiMediaAnalysis): Double {
+        val maxRange = analysis.speechRanges.maxOfOrNull { it.endSec } ?: 0.0
+        val maxFine = analysis.fineSpeechWindows.maxOfOrNull { it.endSec } ?: 0.0
+        return maxOf(maxRange, maxFine).coerceAtMost(analysis.durationSec)
+    }
+
+    internal fun needsGeminiContinuation(
+        cues: List<AiCaptionPlan>,
+        analysis: AiMediaAnalysis,
+        finishReason: String? = null
+    ): Boolean {
+        val targetEnd = expectedSpeechEndSec(analysis)
+        if (targetEnd <= 10.0) return false
+        if (cues.isEmpty()) return false
+        val coveredEnd = cues.maxOfOrNull { it.endSec } ?: 0.0
+        val gap = targetEnd - coveredEnd
+        if (finishReason.equals("MAX_TOKENS", ignoreCase = true) && gap > 2.5) return true
+        return gap > maxOf(6.0, targetEnd * 0.22)
+    }
+
+    internal fun mergeContinuationCues(
+        existing: List<AiCaptionPlan>,
+        incoming: List<AiCaptionPlan>,
+        chunkOffsetSec: Double
+    ): List<AiCaptionPlan> {
+        val shifted = incoming.map { cue ->
+            cue.copy(
+                startSec = round2(cue.startSec + chunkOffsetSec),
+                endSec = round2(cue.endSec + chunkOffsetSec)
+            )
+        }
+        val prevEnd = existing.maxOfOrNull { it.endSec } ?: 0.0
+        val out = existing.toMutableList()
+        for (cue in shifted.sortedBy { it.startSec }) {
+            val isDuplicateOverlap = out.lastOrNull()?.let { last ->
+                cue.endSec <= last.endSec + 0.15 &&
+                    (cue.text.equals(last.text, ignoreCase = true) || cue.startSec < last.endSec - 0.35)
+            } == true
+            if (isDuplicateOverlap) continue
+            val adjustedStart = if (cue.startSec < prevEnd && prevEnd - cue.startSec <= 0.35) prevEnd else cue.startSec
+            if (cue.endSec - adjustedStart >= 0.12) {
+                out += cue.copy(startSec = round2(adjustedStart))
+            }
+        }
+        return out
+    }
+
+    private fun supportsThinkingBudgetConfig(modelId: String): Boolean {
+        val lower = modelId.lowercase(Locale.US)
+        return lower.contains("2.5") || lower.contains("gemini-3") || lower.contains("gemini-4")
+    }
+
     private suspend fun transcribeAudioWithGemini(
         candidates: List<String>,
         apiKey: String,
         analysis: AiMediaAnalysis
     ): Pair<List<AiCaptionPlan>, Int>? {
-        val payload = buildGeminiTranscribeRequestJson(analysis).toString()
+        val orderedCandidates = prioritizeAudioCandidatesForGemini(candidates)
+        val speechEndTarget = expectedSpeechEndSec(analysis)
         var timeoutCount = 0
         var lastErrorMessage: String? = null
-        for (modelId in candidates.take(8)) {
+        var bestPartial: Pair<List<AiCaptionPlan>, Int>? = null
+        var bestCoveredSec = 0.0
+
+        for (modelId in orderedCandidates.take(8)) {
             if (timeoutCount >= 2) break
+            var useThinkingZero = supportsThinkingBudgetConfig(modelId)
+            val payload = buildGeminiTranscribeRequestJson(
+                analysis = analysis,
+                includeThinkingBudgetZero = useThinkingZero
+            ).toString()
             var attempt = callGeminiGenerateContent(modelId, apiKey, payload)
+            if (!attempt.succeeded && attempt.httpCode == 400 && useThinkingZero &&
+                attempt.errorMessage.orEmpty().contains("thinking", ignoreCase = true)
+            ) {
+                useThinkingZero = false
+                val retryPayload = buildGeminiTranscribeRequestJson(
+                    analysis = analysis,
+                    includeThinkingBudgetZero = false
+                ).toString()
+                attempt = callGeminiGenerateContent(modelId, apiKey, retryPayload)
+            }
             if (!attempt.succeeded && attempt.httpCode == 429 && !attempt.isQuotaExhausted) {
                 delay(computeRetryDelayMs(attempt.retryAfterSec, attemptIndex = 0))
-                attempt = callGeminiGenerateContent(modelId, apiKey, payload)
+                val retryPayload = buildGeminiTranscribeRequestJson(
+                    analysis = analysis,
+                    includeThinkingBudgetZero = useThinkingZero
+                ).toString()
+                attempt = callGeminiGenerateContent(modelId, apiKey, retryPayload)
             }
             if (attempt.succeeded && !attempt.candidateText.isNullOrBlank()) {
                 val parsed = parseGeminiTranscriptJson(attempt.candidateText, analysis.durationSec)
-                if (parsed != null) return parsed
+                if (parsed != null && parsed.first.isNotEmpty()) {
+                    var combinedCues = parsed.first
+                    var maxSpeakers = parsed.second
+                    var finishReason = attempt.finishReason
+
+                    // Automatically continue from the last cue if Gemini stopped early on a longer clip
+                    val ctx = lastAppContext
+                    val videoPath = analysis.videoPath
+                    var hop = 0
+                    while (hop < 4 &&
+                        ctx != null &&
+                        !videoPath.isNullOrBlank() &&
+                        needsGeminiContinuation(combinedCues, analysis, finishReason)
+                    ) {
+                        val lastEnd = combinedCues.maxOfOrNull { it.endSec } ?: break
+                        val resumeSec = (lastEnd - 0.5).coerceAtLeast(0.0)
+                        val remainingSec = (analysis.durationSec - resumeSec).coerceAtLeast(0.0)
+                        if (remainingSec < 2.0) break
+                        val windowSec = minOf(32.0, remainingSec + 0.5)
+                        val sliceB64 = AiVideoAnalyzer.extractMp3SliceBase64(
+                            context = ctx,
+                            videoPath = videoPath,
+                            startSec = resumeSec,
+                            durationSec = windowSec
+                        ) ?: break
+
+                        delay(650L)
+                        val chunkAnalysis = analysis.copy(
+                            durationSec = windowSec,
+                            audioMp3Base64 = sliceB64,
+                            speechRanges = analysis.speechRanges.mapNotNull { r ->
+                                val s = (r.startSec - resumeSec).coerceIn(0.0, windowSec)
+                                val e = (r.endSec - resumeSec).coerceIn(0.0, windowSec)
+                                if (e > s + 0.1) com.example.model.TimeRangeSec(s, e) else null
+                            },
+                            fineSpeechWindows = analysis.fineSpeechWindows.mapNotNull { r ->
+                                val s = (r.startSec - resumeSec).coerceIn(0.0, windowSec)
+                                val e = (r.endSec - resumeSec).coerceIn(0.0, windowSec)
+                                if (e > s + 0.05) com.example.model.TimeRangeSec(s, e) else null
+                            }
+                        )
+                        val chunkPayload = buildGeminiTranscribeRequestJson(
+                            analysis = chunkAnalysis,
+                            includeThinkingBudgetZero = useThinkingZero,
+                            chunkStartOffsetSec = resumeSec
+                        ).toString()
+                        val chunkAttempt = callGeminiGenerateContent(modelId, apiKey, chunkPayload)
+                        if (!chunkAttempt.succeeded || chunkAttempt.candidateText.isNullOrBlank()) break
+                        val chunkParsed = parseGeminiTranscriptJson(chunkAttempt.candidateText, windowSec) ?: break
+                        if (chunkParsed.first.isEmpty()) break
+
+                        val beforeSize = combinedCues.size
+                        combinedCues = mergeContinuationCues(combinedCues, chunkParsed.first, resumeSec)
+                        maxSpeakers = maxOf(maxSpeakers, chunkParsed.second)
+                        finishReason = chunkAttempt.finishReason
+                        if (combinedCues.size <= beforeSize) break
+                        hop++
+                    }
+
+                    val coveredSec = combinedCues.maxOfOrNull { it.endSec } ?: 0.0
+                    if (coveredSec > bestCoveredSec) {
+                        bestCoveredSec = coveredSec
+                        bestPartial = combinedCues to maxSpeakers
+                    }
+                    // Accept immediately if speech coverage looks complete, otherwise try next non-helium candidate
+                    val minAcceptableSec = if (speechEndTarget > 16.0) speechEndTarget * 0.70 else 0.0
+                    if (coveredSec >= minAcceptableSec) {
+                        return combinedCues to maxSpeakers
+                    }
+                    lastErrorMessage = "Gemini stopped early at ${fmt2(coveredSec)}s of ${fmt2(speechEndTarget)}s speech."
+                    continue
+                }
             }
             if (attempt.httpCode == 401 || attempt.httpCode == 403) {
                 throw IOException(attempt.errorMessage ?: "Gemini API rejected request (HTTP ${attempt.httpCode}).")
@@ -841,6 +1023,11 @@ Rules:
             if (attempt.isTimeout) {
                 timeoutCount++
             }
+        }
+
+        // Only allow a partial fallback if it actually covered more than half the speech; otherwise error clearly so partial .srt isn't cached
+        if (bestPartial != null && (speechEndTarget <= 16.0 || bestCoveredSec >= speechEndTarget * 0.50)) {
+            return bestPartial
         }
         if (lastErrorMessage != null) {
             throw IOException(lastErrorMessage)
@@ -856,6 +1043,8 @@ Rules:
         AiProvider.CLOUDFLARE -> FALLBACK_CLOUDFLARE_CHAT_MODELS
         AiProvider.HUGGINGFACE -> FALLBACK_HUGGINGFACE_CHAT_MODELS
         AiProvider.VERCEL_AI -> FALLBACK_VERCEL_CHAT_MODELS
+        AiProvider.NVIDIA_NIM -> FALLBACK_NVIDIA_NIM_CHAT_MODELS
+        AiProvider.REQUESTY -> FALLBACK_REQUESTY_CHAT_MODELS
         else -> listOf(provider.defaultModelId).filter { it.isNotBlank() && !it.equals("auto", ignoreCase = true) }
     }
 
@@ -930,6 +1119,21 @@ Rules:
                 if (lower.contains("claude") && lower.contains("haiku")) score += 4500
                 if (lower.contains("gpt-4.1-mini")) score += 4400
                 if (lower.contains("flash") || lower.contains("mini")) score += 500
+            }
+            AiProvider.NVIDIA_NIM -> {
+                if (lower.contains("llama-3.3-70b")) score += 5000
+                if (lower.contains("qwen2.5-72b")) score += 4800
+                if (lower.contains("nemotron") && lower.contains("70b")) score += 4600
+                if (lower.contains("llama-3.1-70b")) score += 4400
+                if (lower.contains("llama-3.1-8b")) score += 3900
+                if (lower.contains("instruct")) score += 800
+            }
+            AiProvider.REQUESTY -> {
+                if (lower.contains("gemini-2.5-flash")) score += 5000
+                if (lower.contains("gpt-4o-mini")) score += 4900
+                if (lower.contains("claude") && (lower.contains("sonnet") || lower.contains("haiku"))) score += 4700
+                if (lower.contains("deepseek-chat")) score += 4300
+                if (lower.contains("llama-3.3-70b")) score += 4200
             }
             else -> Unit
         }
@@ -1066,7 +1270,9 @@ Rules:
         val shouldDiscover = provider == AiProvider.GROQ ||
             provider == AiProvider.CLOUDFLARE ||
             provider == AiProvider.HUGGINGFACE ||
-            provider == AiProvider.VERCEL_AI
+            provider == AiProvider.VERCEL_AI ||
+            provider == AiProvider.NVIDIA_NIM ||
+            provider == AiProvider.REQUESTY
         val candidates = if (shouldDiscover) {
             val cacheKey = modelCacheKey(provider, apiKey, baseUrl)
             val discovered = openAiCompatibleModelCache[cacheKey]?.takeIf { it.isNotEmpty() }
@@ -1988,7 +2194,12 @@ Rules:
                 trackResponseUsage(AiProvider.GEMINI, response.headers, bodyString)
                 val candidateText = extractCandidateText(bodyString)
                     ?: return GenerateAttempt(false, 200, errorMessage = "Gemini returned an empty edit plan.")
-                GenerateAttempt(true, 200, candidateText = candidateText)
+                val finishReason = runCatching {
+                    jsonCodec.parseToJsonElement(bodyString).jsonObject["candidates"]
+                        ?.jsonArray?.firstOrNull()?.jsonObject?.get("finishReason")
+                        ?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                GenerateAttempt(true, 200, candidateText = candidateText, finishReason = finishReason)
             }
         } catch (_: SocketTimeoutException) {
             GenerateAttempt(
@@ -2042,7 +2253,7 @@ Rules:
             .header("Content-Type", "application/json")
             .header("Authorization", "Bearer $apiKey")
             .apply {
-                if (provider == AiProvider.OPENROUTER) {
+                if (provider == AiProvider.OPENROUTER || provider == AiProvider.REQUESTY) {
                     header("HTTP-Referer", "https://krypticeditor.app")
                     header("X-Title", "Kryptic Editor")
                 }
@@ -2180,17 +2391,17 @@ Rules:
     private fun scoreGeminiCandidate(modelId: String): Long {
         val lower = modelId.lowercase(Locale.US)
         val match = versionRegex.find(lower)
-        val major = match?.groupValues?.getOrNull(1)?.toLongOrNull()
-            ?: if (lower.contains("helium")) 4L else 0L
+        val major = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
         val minor = match?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
         val genScore = major * 1_000_000L + minor * 10_000L
         val isPreviewOrExp = lower.contains("preview") || lower.contains("-exp") || lower.contains("experimental")
         val stabilityBonus = if (!isPreviewOrExp) 2_500_000L else 0L
         val tierBonus = when {
-            lower.contains("helium") -> 4_500L
+            lower.contains("helium") && lower.contains("flash") -> 4_500L
             lower.contains("flash-lite") -> 4_000L
             lower.contains("flash") -> 3_500L
             lower.contains("pro") -> 2_500L
+            lower.contains("helium") -> 500L
             else -> 1_000L
         }
         val latestPenalty = if (lower.endsWith("-latest")) -200L else 0L
@@ -2308,8 +2519,8 @@ Rules:
         includeJsonResponseFormat: Boolean = true
     ): JsonObject {
         val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
-            "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
-            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"cross_dissolve","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+            "Output ONLY raw JSON (no markdown fences). For modifying an existing edited timeline without wiping cuts, set \"mode\":\"patch\",\"clips\":[],\"operations\":[...]; for a brand-new cut from scratch set \"mode\":\"rebuild\",\"clips\":[...],\"operations\":[]:\n" +
+            """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2342,8 +2553,8 @@ Rules:
         manualText: String? = null
     ): JsonObject {
         val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
-            "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
-            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"cross_dissolve","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+            "Output ONLY raw JSON (no markdown fences) matching this exact structure (use \"mode\":\"patch\",\"clips\":[],\"operations\":[...] when tweaking an existing timeline):\n" +
+            """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2360,27 +2571,42 @@ Rules:
         }
     }
 
-    fun buildGeminiTranscribeRequestJson(analysis: AiMediaAnalysis): JsonObject {
-        val fineJson = analysis.fineSpeechWindows.take(240).joinToString(", ") {
+    fun buildGeminiTranscribeRequestJson(
+        analysis: AiMediaAnalysis,
+        includeThinkingBudgetZero: Boolean = false,
+        chunkStartOffsetSec: Double = 0.0
+    ): JsonObject {
+        val windows = analysis.fineSpeechWindows
+        val sampledWindows = if (windows.size <= 360) {
+            windows
+        } else {
+            val step = windows.size.toDouble() / 360.0
+            List(360) { i -> windows[(i * step).toInt().coerceIn(0, windows.lastIndex)] }
+        }
+        val fineJson = sampledWindows.joinToString(", ") {
             "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
         }
         val facesSummary = formatFacesTimeline(analysis).take(1200)
         val turnHints = buildPauseAndTurnHints(analysis).take(800)
         val systemText = """You are an ultra-accurate speech transcription and speaker diarization engine.
-Listen carefully to the attached audio (0.0s .. ${fmt2(analysis.durationSec)}s) and output ONLY valid JSON:
+Listen carefully to the ENTIRE attached audio from 0.0s through ${fmt2(analysis.durationSec)}s — DO NOT stop early — and output ONLY valid JSON:
 {"speakerCount": <int>, "cues": [{"startSec": <number>, "endSec": <number>, "speaker": <int 1..4>, "text": "<verbatim 2-4 words>", "highlightWords": ["<1-2 punchy verbatim words>"]}]}
 STRICT RULES:
-1. FAST SPEECH: Never drop, skip, or paraphrase rapid speech, short words ("I", "a", "the", "to", "and", "like", "just"), or trailing syllables. Split fast talking into crisp 2-4 word blocks with exact millisecond startSec/endSec anchored to speech onset/offset.
-2. MULTI-SPEAKER DIARIZATION (CRITICAL): Actively listen for voice timbre, pitch, gender, accent, and conversational turn shifts (question -> reply, interruption, agreement). Tag the first voice as 1, the second distinct voice as 2, etc. NEVER collapse two different speakers into speaker 1. Always start a fresh cue when the speaker changes.
-3. EMPHASIS HIGHLIGHTS (SUBTITLE STUDIO): Include highlightWords with 1-2 meaningful verbatim words from text (nouns, verbs, numbers, strong adjectives — skip filler like "the", "is", "to", "and") so Kryptic highlights them in gold.
-4. ZERO HALLUCINATION: Transcribe ONLY real spoken words actually heard in the audio; return cues: [] if silent/music-only."""
+1. FULL DURATION COVERAGE (CRITICAL): Transcribe EVERY spoken sentence from 0.0s all the way to ${fmt2(analysis.durationSec)}s. Never summarize or stop after the first few lines.
+2. FAST SPEECH: Never drop or paraphrase rapid speech, short words ("I", "a", "the", "to", "and", "like", "just"), or trailing syllables. Split fast talking into crisp 2-4 word blocks with exact startSec/endSec anchored to speech onset/offset.
+3. MULTI-SPEAKER DIARIZATION: Actively listen for voice timbre, pitch, gender, accent, and conversational turn shifts. Tag the first voice as 1, the second distinct voice as 2, etc.
+4. EMPHASIS HIGHLIGHTS: Include highlightWords with 1-2 meaningful verbatim words from text so Kryptic highlights them in gold.
+5. ZERO HALLUCINATION: Transcribe ONLY real spoken words heard in the audio; return cues: [] if silent/music-only."""
 
         val userText = buildString {
-            appendLine("SOURCE DURATION: ${fmt2(analysis.durationSec)}s")
+            appendLine("AUDIO CLIP DURATION: ${fmt2(analysis.durationSec)}s (timestamps MUST be 0.0 .. ${fmt2(analysis.durationSec)} relative to the start of this attached audio clip)")
+            if (chunkStartOffsetSec > 0.01) {
+                appendLine("CONTINUATION SLICE: Audio begins at +${fmt2(chunkStartOffsetSec)}s in the original video. Output timestamps relative to THIS slice [0.0, ${fmt2(analysis.durationSec)}].")
+            }
             if (fineJson.isNotBlank()) appendLine("HIGH-RES SPEECH WINDOWS (sec): [$fineJson]")
             if (facesSummary.isNotBlank()) appendLine("VISIBLE FACES TIMELINE: [$facesSummary]")
             if (turnHints.isNotBlank()) appendLine("POSSIBLE SPEAKER TURN GAPS (sec): $turnHints")
-            appendLine("Transcribe every single spoken word verbatim into 2-4 word cues in [0.0, ${fmt2(analysis.durationSec)}] with accurate speaker IDs (1, 2, ...).")
+            appendLine("Transcribe every single spoken word verbatim from 0.0s to ${fmt2(analysis.durationSec)}s into 2-4 word cues with accurate speaker IDs (1, 2, ...).")
         }
 
         return buildJsonObject {
@@ -2406,6 +2632,11 @@ STRICT RULES:
             putJsonObject("generationConfig") {
                 put("temperature", 0.0)
                 put("maxOutputTokens", 8192)
+                if (includeThinkingBudgetZero) {
+                    putJsonObject("thinkingConfig") {
+                        put("thinkingBudget", 0)
+                    }
+                }
                 put("responseMimeType", "application/json")
                 putJsonObject("responseSchema") {
                     put("type", "OBJECT")
@@ -2668,10 +2899,17 @@ STRICT RULES:
                 appendLine("MULTI-SPEAKER SCENE DETECTED: Tag captions[] with \"speaker\": 1, 2, ... and set each clip's cropCenterX (or position_x keyframes) to follow the active speaker's face X!")
             }
             if (analysis.fineSpeechWindows.isNotEmpty()) {
-                val fineJson = analysis.fineSpeechWindows.take(240).joinToString(", ") {
+                val fineJson = analysis.fineSpeechWindows.take(360).joinToString(", ") {
                     "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
                 }
                 appendLine("HIGH-RES SPEECH WINDOWS (sec — anchor caption onset/offset cleanly to these active voice windows): [$fineJson]")
+            }
+            analysis.timelineSnapshotSummary?.takeIf { it.isNotBlank() }?.let { snapshot ->
+                appendLine()
+                appendLine(snapshot)
+                if (analysis.isTimelineEdited) {
+                    appendLine("TIMELINE MODE HINT: This project already has cuts/layers. Unless the user explicitly asks to start over from scratch, prefer \"mode\":\"patch\" with \"clips\":[] and targeted actions in \"operations\":[]!")
+                }
             }
             if (!analysis.audioMp3Base64.isNullOrBlank()) {
                 appendLine(
@@ -2713,6 +2951,87 @@ STRICT RULES:
             )
         )
         putJsonObject("properties") {
+            putJsonObject("mode") {
+                put("type", "STRING")
+                put("enum", JsonArray(listOf("auto", "patch", "rebuild").map { JsonPrimitive(it) }))
+            }
+            putJsonObject("operations") {
+                put("type", "ARRAY")
+                putJsonObject("items") {
+                    put("type", "OBJECT")
+                    put("required", JsonArray(listOf("op").map { JsonPrimitive(it) }))
+                    putJsonObject("properties") {
+                        putJsonObject("op") { put("type", "STRING") }
+                        putJsonObject("clipId") { put("type", "STRING") }
+                        putJsonObject("clipIndex") { put("type", "INTEGER") }
+                        putJsonObject("toIndex") { put("type", "INTEGER") }
+                        putJsonObject("audioId") { put("type", "STRING") }
+                        putJsonObject("textId") { put("type", "STRING") }
+                        putJsonObject("textIndex") { put("type", "INTEGER") }
+                        putJsonObject("cueIndex") { put("type", "INTEGER") }
+                        putJsonObject("atTimelineSec") { put("type", "NUMBER") }
+                        putJsonObject("startSec") { put("type", "NUMBER") }
+                        putJsonObject("endSec") { put("type", "NUMBER") }
+                        putJsonObject("trimStartSec") { put("type", "NUMBER") }
+                        putJsonObject("trimEndSec") { put("type", "NUMBER") }
+                        putJsonObject("speed") { put("type", "NUMBER") }
+                        putJsonObject("aspectRatio") { put("type", "STRING") }
+                        putJsonObject("scale") { put("type", "NUMBER") }
+                        putJsonObject("endScale") { put("type", "NUMBER") }
+                        putJsonObject("offsetX") { put("type", "NUMBER") }
+                        putJsonObject("offsetY") { put("type", "NUMBER") }
+                        putJsonObject("rotationDeg") { put("type", "INTEGER") }
+                        putJsonObject("freeRotationDeg") { put("type", "NUMBER") }
+                        putJsonObject("flipH") { put("type", "BOOLEAN") }
+                        putJsonObject("flipV") { put("type", "BOOLEAN") }
+                        putJsonObject("opacity") { put("type", "NUMBER") }
+                        putJsonObject("fillAspectFrame") { put("type", "BOOLEAN") }
+                        putJsonObject("fadeInSec") { put("type", "NUMBER") }
+                        putJsonObject("fadeOutSec") { put("type", "NUMBER") }
+                        putJsonObject("transitionIn") { put("type", "STRING") }
+                        putJsonObject("transitionDurationSec") { put("type", "NUMBER") }
+                        putJsonObject("motionPreset") { put("type", "STRING") }
+                        putJsonObject("shakeIntensity") { put("type", "NUMBER") }
+                        putJsonObject("property") { put("type", "STRING") }
+                        putJsonObject("timeOffsetSec") { put("type", "NUMBER") }
+                        putJsonObject("value") { put("type", "NUMBER") }
+                        putJsonObject("easing") { put("type", "STRING") }
+                        putJsonObject("colorPreset") { put("type", "STRING") }
+                        putJsonObject("brightness") { put("type", "NUMBER") }
+                        putJsonObject("contrast") { put("type", "NUMBER") }
+                        putJsonObject("saturation") { put("type", "NUMBER") }
+                        putJsonObject("warmth") { put("type", "NUMBER") }
+                        putJsonObject("tint") { put("type", "NUMBER") }
+                        putJsonObject("highlights") { put("type", "NUMBER") }
+                        putJsonObject("shadows") { put("type", "NUMBER") }
+                        putJsonObject("sharpen") { put("type", "NUMBER") }
+                        putJsonObject("vignette") { put("type", "NUMBER") }
+                        putJsonObject("hslBandIndex") { put("type", "INTEGER") }
+                        putJsonObject("hslHue") { put("type", "NUMBER") }
+                        putJsonObject("hslSaturation") { put("type", "NUMBER") }
+                        putJsonObject("hslLuminance") { put("type", "NUMBER") }
+                        putJsonObject("text") { put("type", "STRING") }
+                        putJsonObject("normalizedX") { put("type", "NUMBER") }
+                        putJsonObject("normalizedY") { put("type", "NUMBER") }
+                        putJsonObject("fontKey") { put("type", "STRING") }
+                        putJsonObject("fontSizeSp") { put("type", "NUMBER") }
+                        putJsonObject("colorHex") { put("type", "STRING") }
+                        putJsonObject("hasBackgroundPill") { put("type", "BOOLEAN") }
+                        putJsonObject("pillColorHex") { put("type", "STRING") }
+                        putJsonObject("pillOpacity") { put("type", "NUMBER") }
+                        putJsonObject("animationStyle") { put("type", "STRING") }
+                        putJsonObject("speakerId") { put("type", "INTEGER") }
+                        putJsonObject("highlightWords") {
+                            put("type", "ARRAY")
+                            putJsonObject("items") { put("type", "STRING") }
+                        }
+                        putJsonObject("speakerColors") { put("type", "BOOLEAN") }
+                        putJsonObject("volume") { put("type", "NUMBER") }
+                        putJsonObject("muted") { put("type", "BOOLEAN") }
+                        putJsonObject("duckUnderSpeech") { put("type", "BOOLEAN") }
+                    }
+                }
+            }
             putJsonObject("clips") {
                 put("type", "ARRAY")
                 putJsonObject("items") {
@@ -2743,7 +3062,15 @@ STRICT RULES:
                         putJsonObject("fadeOutSec") { put("type", "NUMBER") }
                         putJsonObject("transitionIn") {
                             put("type", "STRING")
-                            put("enum", JsonArray(listOf("none", "cross_dissolve", "fade_black", "slide_left", "zoom_in").map { JsonPrimitive(it) }))
+                            put(
+                                "enum",
+                                JsonArray(
+                                    listOf(
+                                        "none", "crossfade", "dip_black", "dip_white",
+                                        "slide_left", "slide_right", "wipe_left", "zoom"
+                                    ).map { JsonPrimitive(it) }
+                                )
+                            )
                         }
                         putJsonObject("transitionDurationSec") { put("type", "NUMBER") }
                         putJsonObject("motionPreset") {
@@ -2805,22 +3132,32 @@ STRICT RULES:
             }
             putJsonObject("colorPreset") {
                 put("type", "STRING")
-                put("enum", JsonArray(listOf("warm_vintage", "teal_orange", "bw_contrast", "none").map { JsonPrimitive(it) }))
+                put(
+                    "enum",
+                    JsonArray(
+                        listOf(
+                            "none", "original", "crisp", "noir", "amber", "slate", "vivid", "film",
+                            "warm_vintage", "teal_orange", "bw_contrast"
+                        ).map { JsonPrimitive(it) }
+                    )
+                )
             }
             putJsonObject("brightness") { put("type", "NUMBER") }
             putJsonObject("contrast") { put("type", "NUMBER") }
             putJsonObject("saturation") { put("type", "NUMBER") }
             putJsonObject("warmth") { put("type", "NUMBER") }
+            putJsonObject("tint") { put("type", "NUMBER") }
+            putJsonObject("highlights") { put("type", "NUMBER") }
+            putJsonObject("shadows") { put("type", "NUMBER") }
+            putJsonObject("sharpen") { put("type", "NUMBER") }
+            putJsonObject("vignette") { put("type", "NUMBER") }
             putJsonObject("voiceGain") { put("type", "NUMBER") }
             putJsonObject("musicVolume") { put("type", "NUMBER") }
             putJsonObject("captionAnimation") {
                 put("type", "STRING")
-                put("enum", JsonArray(listOf("none", "pop", "bounce", "slide_up", "fade", "typewriter", "karaoke").map { JsonPrimitive(it) }))
+                put("enum", JsonArray(listOf("none", "pop", "slide_up", "fade").map { JsonPrimitive(it) }))
             }
-            putJsonObject("captionFont") {
-                put("type", "STRING")
-                put("enum", JsonArray(listOf("nunito_sans", "archivo_black", "bebas_neue", "oswald", "montserrat", "poppins", "playfair_display", "jetbrains_mono", "bangers", "caveat").map { JsonPrimitive(it) }))
-            }
+            putJsonObject("captionFont") { put("type", "STRING") }
             putJsonObject("targetDurationSec") { put("type", "NUMBER") }
         }
     }
@@ -2830,7 +3167,12 @@ STRICT RULES:
         val candidates = root["candidates"]?.jsonArray ?: return@runCatching null
         val first = candidates.firstOrNull()?.jsonObject ?: return@runCatching null
         val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return@runCatching null
-        val raw = parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull } ?: return@runCatching null
+        val raw = parts.firstNotNullOfOrNull { elem ->
+            val obj = elem.jsonObject
+            val isThought = obj["thought"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
+            if (isThought) null else obj["text"]?.jsonPrimitive?.contentOrNull
+        } ?: parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+            ?: return@runCatching null
         raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
             .takeIf { it.isNotEmpty() }
     }.getOrNull()
@@ -2871,76 +3213,85 @@ STRICT RULES:
 
         val decoded = jsonCodec.decodeFromString(AiEditPlan.serializer(), cleaned)
 
-        val validTransitions = setOf("none", "cross_dissolve", "fade_black", "slide_left", "zoom_in")
-        val validMotionPresets = setOf("none", "ken_burns", "punch_zoom", "whip_zoom", "impact_shake")
-        val validCaptionAnims = setOf("none", "pop", "bounce", "slide_up", "fade", "typewriter", "karaoke")
-        val validCaptionFonts = setOf(
-            "nunito_sans", "archivo_black", "bebas_neue", "oswald", "montserrat",
-            "poppins", "playfair_display", "jetbrains_mono", "bangers", "caveat"
+        val validTransitions = setOf(
+            "none", "crossfade", "cross_dissolve", "dip_black", "fade_black",
+            "dip_white", "slide_left", "slide_right", "wipe_left", "zoom", "zoom_in"
         )
+        val validMotionPresets = setOf("none", "ken_burns", "punch_zoom", "whip_zoom", "impact_shake")
+        val validCaptionAnims = setOf("none", "pop", "slide_up", "fade")
 
-        val sanitizedClips = decoded.clips
-            .mapNotNull { clip ->
-                if (clip.endSec <= clip.startSec) return@mapNotNull null
-                val start = clip.startSec.coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
-                val end = clip.endSec.coerceIn(start + 0.25, safeDur)
-                if (end - start < 0.25) return@mapNotNull null
-                val speed = round2(clip.speed.coerceIn(0.5, 2.0))
-                val maxEffSec = ((end - start) / speed).coerceAtLeast(0.25)
-                val maxFadeSec = maxEffSec * 0.45
-                val sanitizedTransition = clip.transitionIn.trim().lowercase(Locale.US)
-                    .takeIf { it in validTransitions } ?: "none"
-                val sanitizedTransitionDur = if (sanitizedTransition == "none") 0.0
-                else round2(clip.transitionDurationSec.coerceIn(0.15, minOf(1.5, maxEffSec * 0.4)))
-                val sanitizedMotion = clip.motionPreset.trim().lowercase(Locale.US)
-                    .takeIf { it in validMotionPresets } ?: "none"
-                val sanitizedShake = if (sanitizedMotion == "impact_shake") {
-                    round2(clip.shakeIntensity.takeIf { it > 0.0 }?.coerceIn(0.0, 1.0) ?: 0.55)
-                } else {
-                    round2(clip.shakeIntensity.coerceIn(0.0, 1.0))
-                }
-                val sanitizedKeyframes = clip.keyframes.mapNotNull { kf ->
-                    val propKey = kf.property.trim().lowercase(Locale.US)
-                    val animProp = AnimatableProperty.entries.firstOrNull { it.name.lowercase(Locale.US) == propKey }
-                        ?: return@mapNotNull null
-                    val clampedVal = animProp.clamp(kf.value.toFloat()).toDouble()
-                    val easingKey = kf.easing.trim().lowercase(Locale.US)
-                        .takeIf { it in setOf("linear", "ease_in", "ease_out", "ease_in_out") }
-                        ?: "ease_in_out"
-                    AiKeyframePlan(
-                        property = animProp.name.lowercase(Locale.US),
-                        timeOffsetSec = round2(kf.timeOffsetSec.coerceIn(0.0, maxEffSec)),
-                        value = round2(clampedVal),
-                        easing = easingKey
-                    )
-                }.take(24)
-                AiClipPlan(
-                    startSec = round2(start),
-                    endSec = round2(end),
-                    cropCenterX = round2(clip.cropCenterX.coerceIn(0.0, 1.0)),
-                    speed = speed,
-                    startZoom = round2(clip.startZoom.coerceIn(1.0, 1.3)),
-                    endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
-                    fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
-                    fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
-                    transitionIn = sanitizedTransition,
-                    transitionDurationSec = sanitizedTransitionDur,
-                    motionPreset = sanitizedMotion,
-                    shakeIntensity = sanitizedShake,
-                    keyframes = sanitizedKeyframes
-                )
-            }
-            .take(60)
-            .ifEmpty {
-                listOf(
+        val sanitizedMode = decoded.mode.trim().lowercase(Locale.US)
+            .takeIf { it in setOf("auto", "patch", "rebuild") } ?: "auto"
+        val sanitizedOps = decoded.operations
+            .filter { it.op.isNotBlank() }
+            .take(80)
+        val preferPatch = sanitizedMode == "patch" || (sanitizedMode == "auto" && sanitizedOps.isNotEmpty() && decoded.clips.isEmpty())
+
+        val sanitizedClips = if (preferPatch && decoded.clips.isEmpty()) {
+            emptyList()
+        } else {
+            decoded.clips
+                .mapNotNull { clip ->
+                    if (clip.endSec <= clip.startSec) return@mapNotNull null
+                    val start = clip.startSec.coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
+                    val end = clip.endSec.coerceIn(start + 0.25, safeDur)
+                    if (end - start < 0.25) return@mapNotNull null
+                    val speed = round2(clip.speed.coerceIn(0.5, 2.0))
+                    val maxEffSec = ((end - start) / speed).coerceAtLeast(0.25)
+                    val maxFadeSec = maxEffSec * 0.45
+                    val sanitizedTransition = clip.transitionIn.trim().lowercase(Locale.US)
+                        .takeIf { it in validTransitions } ?: "none"
+                    val sanitizedTransitionDur = if (sanitizedTransition == "none") 0.0
+                    else round2(clip.transitionDurationSec.coerceIn(0.15, minOf(1.5, maxEffSec * 0.4)))
+                    val sanitizedMotion = clip.motionPreset.trim().lowercase(Locale.US)
+                        .takeIf { it in validMotionPresets } ?: "none"
+                    val sanitizedShake = if (sanitizedMotion == "impact_shake") {
+                        round2(clip.shakeIntensity.takeIf { it > 0.0 }?.coerceIn(0.0, 1.0) ?: 0.55)
+                    } else {
+                        round2(clip.shakeIntensity.coerceIn(0.0, 1.0))
+                    }
+                    val sanitizedKeyframes = clip.keyframes.mapNotNull { kf ->
+                        val animProp = AnimatableProperty.fromId(kf.property.trim())
+                            ?: return@mapNotNull null
+                        val clampedVal = animProp.clamp(kf.value.toFloat()).toDouble()
+                        val easingKey = kf.easing.trim().lowercase(Locale.US)
+                            .takeIf { it in setOf("linear", "ease_in", "ease_out", "ease_in_out") }
+                            ?: "ease_in_out"
+                        AiKeyframePlan(
+                            property = animProp.id,
+                            timeOffsetSec = round2(kf.timeOffsetSec.coerceIn(0.0, maxEffSec)),
+                            value = round2(clampedVal),
+                            easing = easingKey
+                        )
+                    }.take(24)
                     AiClipPlan(
-                        startSec = 0.0,
-                        endSec = round2(safeDur),
-                        cropCenterX = 0.5,
-                        speed = 1.0
+                        startSec = round2(start),
+                        endSec = round2(end),
+                        cropCenterX = round2(clip.cropCenterX.coerceIn(0.0, 1.0)),
+                        speed = speed,
+                        startZoom = round2(clip.startZoom.coerceIn(1.0, 1.3)),
+                        endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
+                        fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                        fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                        transitionIn = sanitizedTransition,
+                        transitionDurationSec = sanitizedTransitionDur,
+                        motionPreset = sanitizedMotion,
+                        shakeIntensity = sanitizedShake,
+                        keyframes = sanitizedKeyframes
                     )
-                )
-            }
+                }
+                .take(60)
+                .ifEmpty {
+                    listOf(
+                        AiClipPlan(
+                            startSec = 0.0,
+                            endSec = round2(safeDur),
+                            cropCenterX = 0.5,
+                            speed = 1.0
+                        )
+                    )
+                }
+        }
 
         // Captions are specified in ORIGINAL SOURCE AUDIO SECONDS [0.0, safeDur]
         // and deterministically remapped onto edited V1 timeline clips in AiTimelineBuilder / AiFfmpegMapper.
@@ -2980,6 +3331,11 @@ STRICT RULES:
         val contrast = round2(decoded.contrast.coerceIn(0.8, 1.3))
         val saturation = round2(decoded.saturation.coerceIn(0.0, 1.5))
         val warmth = round2(decoded.warmth.coerceIn(-0.3, 0.3))
+        val tint = round2(decoded.tint.coerceIn(-1.0, 1.0))
+        val highlights = round2(decoded.highlights.coerceIn(-1.0, 1.0))
+        val shadows = round2(decoded.shadows.coerceIn(-1.0, 1.0))
+        val sharpen = round2(decoded.sharpen.coerceIn(0.0, 1.0))
+        val vignette = round2(decoded.vignette.coerceIn(0.0, 1.0))
         val voiceGain = round2(decoded.voiceGain.coerceIn(0.5, 1.5))
         val musicVol = if (hasBackgroundMusic) {
             round2(decoded.musicVolume.coerceIn(0.0, 0.5))
@@ -2988,20 +3344,26 @@ STRICT RULES:
         }
         val capAnim = decoded.captionAnimation.trim().lowercase(Locale.US)
             .takeIf { it in validCaptionAnims } ?: "none"
-        val capFont = decoded.captionFont.trim().lowercase(Locale.US)
-            .takeIf { it in validCaptionFonts } ?: "nunito_sans"
+        val capFont = AiTimelineBuilder.mapCaptionFont(decoded.captionFont)
         val targetDur = decoded.targetDurationSec?.takeIf { it.isFinite() && it >= 1.0 }
             ?.let { round2(it.coerceAtMost(safeDur)) }
 
         return AiEditPlan(
+            mode = if (preferPatch) "patch" else sanitizedMode,
             clips = sanitizedClips,
             captions = sanitizedCaptions,
+            operations = sanitizedOps,
             aspectRatio = aspect,
             colorPreset = preset,
             brightness = brightness,
             contrast = contrast,
             saturation = saturation,
             warmth = warmth,
+            tint = tint,
+            highlights = highlights,
+            shadows = shadows,
+            sharpen = sharpen,
+            vignette = vignette,
             voiceGain = voiceGain,
             musicVolume = musicVol,
             captionAnimation = capAnim,
@@ -3248,7 +3610,9 @@ STRICT RULES:
         val shouldDiscover = provider == AiProvider.GROQ ||
             provider == AiProvider.CLOUDFLARE ||
             provider == AiProvider.HUGGINGFACE ||
-            provider == AiProvider.VERCEL_AI
+            provider == AiProvider.VERCEL_AI ||
+            provider == AiProvider.NVIDIA_NIM ||
+            provider == AiProvider.REQUESTY
         val candidates = if (shouldDiscover) {
             val cacheKey = modelCacheKey(provider, apiKey, baseUrl)
             val discovered = openAiCompatibleModelCache[cacheKey]?.takeIf { it.isNotEmpty() }
