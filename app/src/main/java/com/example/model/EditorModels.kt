@@ -697,7 +697,7 @@ data class EditorProject(
                 endScale = temp.endScale?.coerceIn(0.20f, 4.0f),
                 freeRotationDeg = temp.freeRotationDeg.coerceIn(-180f, 180f),
                 fadeInMs = temp.fadeInMs.coerceIn(0L, maxFade),
-                fadeOutMs = temp.fadeOutMs.coerceIn(0L, maxFade),
+                fadeOutMs = temp.fadeOutMs.coerceIn(0L, (temp.effectiveDurationMs - temp.fadeInMs.coerceIn(0L, maxFade)).coerceIn(0L, maxFade)),
                 transitionInDurationMs = temp.transitionInDurationMs.coerceIn(200L, maxFade.coerceAtLeast(200L).coerceAtMost(1500L)),
                 colorGrade = safeGrade,
                 keyframes = clampedClipKeyframes
@@ -730,7 +730,7 @@ data class EditorProject(
                 speed = safeSpeed,
                 startOffsetMs = tr.startOffsetMs.coerceAtLeast(0L),
                 fadeInMs = tr.fadeInMs.coerceIn(0L, maxFade),
-                fadeOutMs = tr.fadeOutMs.coerceIn(0L, maxFade),
+                fadeOutMs = tr.fadeOutMs.coerceIn(0L, (eff - tr.fadeInMs.coerceIn(0L, maxFade)).coerceIn(0L, maxFade)),
                 keyframes = clampedAudioKfs
             )
         }
@@ -740,6 +740,23 @@ data class EditorProject(
             val start = ov.startMs.coerceAtLeast(0L)
             val end = ov.endMs.coerceAtLeast(start + minSpan)
             val safeTrack = if (ov.trackId in validTextIds) ov.trackId else defaultTextId
+            val maxTextSec = ((end - start) / 1000.0).coerceAtLeast(0.25)
+            val clampedTextKfs = ov.keyframes
+                .mapValues { (prop, list) ->
+                    list.map { kf ->
+                        val clampedVal = when (prop) {
+                            AnimatableProperty.POSITION_X,
+                            AnimatableProperty.POSITION_Y -> kf.value.coerceIn(0.08f, 0.92f)
+                            AnimatableProperty.SCALE -> kf.value.coerceIn(0.4f, 3.0f)
+                            else -> prop.clamp(kf.value)
+                        }
+                        kf.copy(
+                            timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, maxTextSec),
+                            value = clampedVal
+                        )
+                    }.sortedBy { it.timeOffsetSec }
+                }
+                .filterValues { it.isNotEmpty() }
             ov.copy(
                 trackId = safeTrack,
                 startMs = start,
@@ -752,7 +769,8 @@ data class EditorProject(
                 pillOpacity = ov.pillOpacity.coerceIn(0f, 1f),
                 pillCornerRadiusFactor = ov.pillCornerRadiusFactor.coerceIn(0f, 1.0f),
                 pillPaddingHFactor = ov.pillPaddingHFactor.coerceIn(0.1f, 1.6f),
-                pillPaddingVFactor = ov.pillPaddingVFactor.coerceIn(0.05f, 1.0f)
+                pillPaddingVFactor = ov.pillPaddingVFactor.coerceIn(0.05f, 1.0f),
+                keyframes = clampedTextKfs
             )
         }
 

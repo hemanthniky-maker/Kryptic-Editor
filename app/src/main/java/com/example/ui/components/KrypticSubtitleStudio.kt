@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.CloseFullscreen
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -51,6 +52,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -110,8 +113,6 @@ fun KrypticSubtitleStudio(
     onOpenStyleForCue: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    BackHandler { onDismiss() }
-
     val initialSubs = remember(project.id) {
         project.textOverlays
             .filter { it.isSubtitle }
@@ -120,31 +121,51 @@ fun KrypticSubtitleStudio(
     var draftSubs by remember(project.id) { mutableStateOf(initialSubs) }
     val localUndo = remember { mutableStateListOf<List<EditorTextOverlay>>() }
     val localRedo = remember { mutableStateListOf<List<EditorTextOverlay>>() }
+    val hasUnsavedEdits = remember(draftSubs, initialSubs) { draftSubs != initialSubs }
 
     var activeTab by remember { mutableStateOf(SubtitleStudioTab.EDIT) }
     var isPreviewExpanded by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    var pendingStyleCueId by remember { mutableStateOf<String?>(null) }
+    var lastTextUndoCueId by remember { mutableStateOf<String?>(null) }
+
+    val requestClose: () -> Unit = {
+        if (hasUnsavedEdits) {
+            showDiscardDialog = true
+        } else {
+            onDismiss()
+        }
+    }
+
+    BackHandler(onBack = requestClose)
 
     val primaryVideoTrackId = project.videoTracks.firstOrNull()?.id
     val previewPlayer = primaryVideoTrackId?.let { trackPlayers[it] }
 
+    // Exact active cue for preview overlay so captions clear during silent gaps
     val activeCue = remember(draftSubs, playheadMs) {
         draftSubs.firstOrNull { playheadMs >= it.startMs && playheadMs < it.endMs }
+    }
+    // Focused cue for list highlighting, scrolling, and styling even when playhead sits in a pause
+    val focusedCue = remember(draftSubs, playheadMs, activeCue) {
+        activeCue
             ?: draftSubs.lastOrNull { playheadMs >= it.startMs }
             ?: draftSubs.firstOrNull()
     }
-    val activeCueIndex = remember(draftSubs, activeCue?.id) {
-        draftSubs.indexOfFirst { it.id == activeCue?.id }.coerceAtLeast(0)
+    val focusedCueIndex = remember(draftSubs, focusedCue?.id) {
+        draftSubs.indexOfFirst { it.id == focusedCue?.id }.coerceAtLeast(0)
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(activeCueIndex, isPlaying) {
-        if (isPlaying && draftSubs.isNotEmpty() && activeCueIndex in draftSubs.indices) {
-            listState.animateScrollToItem((activeCueIndex - 1).coerceAtLeast(0))
+    LaunchedEffect(focusedCueIndex, isPlaying) {
+        if (isPlaying && draftSubs.isNotEmpty() && focusedCueIndex in draftSubs.indices) {
+            listState.animateScrollToItem((focusedCueIndex - 1).coerceAtLeast(0))
         }
     }
 
     fun mutateDraft(transform: (List<EditorTextOverlay>) -> List<EditorTextOverlay>) {
+        lastTextUndoCueId = null
         localUndo.add(draftSubs)
         if (localUndo.size > 40) localUndo.removeAt(0)
         localRedo.clear()
@@ -191,7 +212,7 @@ fun KrypticSubtitleStudio(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             IconButton(
-                onClick = onDismiss,
+                onClick = requestClose,
                 modifier = Modifier.testTag("subtitle_studio_close")
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Close without saving", tint = Color.White)
@@ -212,7 +233,7 @@ fun KrypticSubtitleStudio(
                 }
             }
             IconButton(
-                onClick = { onApplyChanges(draftSubs) },
+                onClick = { onApplyChanges(draftSubs.filter { it.text.isNotBlank() }) },
                 modifier = Modifier.testTag("subtitle_studio_save")
             ) {
                 Icon(Icons.Rounded.Check, contentDescription = "Save subtitle changes", tint = Color.White)
@@ -411,13 +432,19 @@ fun KrypticSubtitleStudio(
                             items = draftSubs,
                             key = { _, item -> item.id }
                         ) { index, cue ->
-                            val isActive = cue.id == activeCue?.id
+                            val isActive = cue.id == focusedCue?.id
                             if (activeTab == SubtitleStudioTab.EDIT) {
                                 TranscriptEditRow(
                                     cue = cue,
                                     isActive = isActive,
                                     onSeek = { onSeek(cue.startMs) },
                                     onTextChange = { newText ->
+                                        if (lastTextUndoCueId != cue.id) {
+                                            localUndo.add(draftSubs)
+                                            if (localUndo.size > 40) localUndo.removeAt(0)
+                                            localRedo.clear()
+                                            lastTextUndoCueId = cue.id
+                                        }
                                         draftSubs = draftSubs.toMutableList().apply {
                                             this[index] = cue.copy(text = newText)
                                         }
@@ -425,14 +452,16 @@ fun KrypticSubtitleStudio(
                                     onCycleSpeaker = {
                                         mutateDraft { list ->
                                             val nextSpeaker = if (cue.speakerId >= 4) 1 else cue.speakerId + 1
-                                            val updated = list.map { item ->
-                                                if (item.id == cue.id) item.copy(speakerId = nextSpeaker) else item
+                                            val hasOtherSpeakers = list.any { it.id != cue.id && it.speakerId != nextSpeaker }
+                                            val newColor = if (nextSpeaker > 1 || hasOtherSpeakers) {
+                                                SrtParser.speakerColorFor(nextSpeaker)
+                                            } else {
+                                                0xFFFFFFFFL
                                             }
-                                            val hasMulti = updated.map { it.speakerId }.distinct().size > 1
-                                            updated.map { item ->
-                                                item.copy(
-                                                    colorHex = if (hasMulti) SrtParser.speakerColorFor(item.speakerId) else 0xFFFFFFFFL
-                                                )
+                                            list.map { item ->
+                                                if (item.id == cue.id) {
+                                                    item.copy(speakerId = nextSpeaker, colorHex = newColor)
+                                                } else item
                                             }
                                         }
                                     },
@@ -477,17 +506,20 @@ fun KrypticSubtitleStudio(
                 ) {
                     IconButton(
                         onClick = {
-                            val id = activeCue?.id ?: return@IconButton
-                            onApplyChanges(draftSubs)
-                            onOpenStyleForCue(id)
+                            val id = focusedCue?.id ?: return@IconButton
+                            if (hasUnsavedEdits) {
+                                pendingStyleCueId = id
+                            } else {
+                                onOpenStyleForCue(id)
+                            }
                         },
-                        enabled = activeCue != null,
+                        enabled = focusedCue != null,
                         modifier = Modifier.testTag("subtitle_studio_style_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AutoFixHigh,
                             contentDescription = "Style active subtitle",
-                            tint = if (activeCue != null) Color.White else Color.White.copy(alpha = 0.3f)
+                            tint = if (focusedCue != null) Color.White else Color.White.copy(alpha = 0.3f)
                         )
                     }
 
@@ -574,6 +606,55 @@ fun KrypticSubtitleStudio(
             }
         }
     }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Discard subtitle edits?") },
+            text = { Text("You have unsaved subtitle changes. Closing now will discard them.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardDialog = false
+                        onDismiss()
+                    }
+                ) {
+                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text("Keep Editing")
+                }
+            }
+        )
+    }
+
+    pendingStyleCueId?.let { cueId ->
+        AlertDialog(
+            onDismissRequest = { pendingStyleCueId = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Save before styling?") },
+            text = { Text("Save your subtitle edits before opening the style panel for this cue?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingStyleCueId = null
+                        onApplyChanges(draftSubs.filter { it.text.isNotBlank() })
+                        onOpenStyleForCue(cueId)
+                    }
+                ) {
+                    Text("Save & Style")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingStyleCueId = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -616,6 +697,7 @@ private fun TranscriptEditRow(
                     shape = CircleShape,
                     border = BorderStroke(1.dp, spkColor.copy(alpha = 0.65f)),
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .heightIn(min = 32.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onCycleSpeaker)
@@ -711,6 +793,7 @@ private fun WordHighlightRow(
                         shape = CircleShape,
                         border = if (highlighted) BorderStroke(1.dp, StudioHighlightGold.copy(alpha = 0.75f)) else null,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .heightIn(min = 40.dp)
                             .clip(CircleShape)
                             .clickable { onToggleWord(ws.index) }

@@ -39,7 +39,7 @@ object WhisperAudioFrontend {
     const val HOP_LENGTH = 160
     const val N_MELS = 80
     const val N_FRAMES = 3000 // CHUNK_SAMPLES / HOP_LENGTH
-    const val N_FREQ_BINS = N_FFT / 2 + 1 // 201
+    const val N_FREQ_BINS = FFT_SIZE / 2 + 1 // 257 (matches FFT_SIZE=512)
 
     // OpenAI whisper-tiny.en exact special token IDs (from config.json / generation_config.json)
     const val TOKEN_EOT = 50256 // <|endoftext|>
@@ -58,7 +58,7 @@ object WhisperAudioFrontend {
     private val melFilterbank: Array<FloatArray> by lazy {
         buildWhisperMelFilterbank(
             sampleRate = SAMPLE_RATE,
-            nFft = N_FFT,
+            nFft = FFT_SIZE,
             nMels = N_MELS
         )
     }
@@ -317,7 +317,7 @@ object WhisperAudioFrontend {
                         rawSegments += Triple(curStart, ts, text)
                     }
                     curWords.clear()
-                    curStart = null
+                    curStart = ts
                 } else {
                     curStart = ts
                 }

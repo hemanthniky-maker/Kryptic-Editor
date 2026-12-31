@@ -259,7 +259,8 @@ class SubtitleStudioAndUsageUnitTest {
         val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(captions, listOf(clip))
         assertEquals(1, overlays.size)
         assertEquals(setOf(1), overlays[0].highlightedWordIndices)
-        assertEquals(0.65f, overlays[0].normalizedY, 0.001f)
+        assertEquals(0.78f, overlays[0].normalizedY, 0.001f)
+        assertEquals(0.50f, overlays[0].normalizedX, 0.001f)
     }
 
     @Test

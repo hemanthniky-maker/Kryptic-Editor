@@ -287,8 +287,9 @@ class Phase123AiUpgradeTest {
         )
 
         val p = exec.project
-        assertTrue("All 10 valid ops should apply (applied=${exec.appliedCount}, notes=${exec.summaryNotes})", exec.appliedCount >= 9)
-        assertEquals(0, exec.skippedCount)
+        assertTrue("All 9 valid non-IO ops should apply (applied=${exec.appliedCount}, notes=${exec.summaryNotes})", exec.appliedCount >= 9)
+        assertEquals(1, exec.skippedCount)
+        assertTrue("Missing video freeze_frame should be safely skipped", exec.summaryNotes.any { it.contains("skipped freeze frame") })
 
         val broll = p.clips.firstOrNull { it.id == "c2" }
         assertNotNull(broll)
@@ -301,7 +302,7 @@ class Phase123AiUpgradeTest {
         assertTrue("Normalized gain should lift -22dB toward -16dB", host.volume > 1.05f && host.volume <= 2.0f)
         assertTrue("Face pan should attach keyframes", host.keyframes.isNotEmpty())
 
-        assertTrue("Duplicate + freeze frame should add clips", p.clips.size >= 4)
+        assertTrue("Duplicate should add a clip even when freeze_frame is safely skipped", p.clips.size >= 3)
         assertTrue("Detach audio should add audio track", p.audioTracks.size >= 2)
         val sfx = p.audioTracks.first { it.id == "aud1" }
         assertTrue("SFX should move to A2 track", sfx.trackId != "a1")

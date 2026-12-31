@@ -39,7 +39,9 @@ object MediaProcessor {
                 ensureEngineInitialized()
                 val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-filters"))
                 val parsed = parseAvailableFilters(session.allLogsAsString.orEmpty())
-                cachedFilters = parsed
+                if (parsed.isNotEmpty()) {
+                    cachedFilters = parsed
+                }
                 parsed
             }.getOrDefault(emptySet())
         }
@@ -148,11 +150,11 @@ object MediaProcessor {
                 }
                 FFmpegKitConfig.getVersion()
                 engineInitFailure = null
+                engineInitDone = true
             } catch (t: Throwable) {
                 engineInitFailure = t
+                engineInitDone = false
                 throw t
-            } finally {
-                engineInitDone = true
             }
         }
     }
@@ -232,7 +234,6 @@ object MediaProcessor {
 
             continuation.invokeOnCancellation {
                 runCatching { FFmpegKit.cancel(sessionId) }
-                runCatching { FFmpegKitConfig.clearSessions() }
             }
         }
     }
@@ -267,7 +268,8 @@ object MediaProcessor {
         srcWidth: Int,
         srcHeight: Int,
         targetShortSide: Int,
-        hasAudio: Boolean
+        hasAudio: Boolean,
+        useSoftwareEncoder: Boolean = false
     ): Array<String> {
         val (outW, outH) = computeDownscaleDimensions(srcWidth, srcHeight, targetShortSide)
         val bitrate = if (targetShortSide >= 1080) "10M" else "6M"
@@ -276,11 +278,13 @@ object MediaProcessor {
             "-nostdin",
             "-y",
             "-i", inputPath,
-            "-vf", "scale=$outW:$outH:flags=lanczos,setsar=1",
-            "-c:v", "h264_mediacodec",
-            "-b:v", bitrate,
-            "-pix_fmt", "yuv420p"
+            "-vf", "scale=$outW:$outH:flags=lanczos,setsar=1"
         )
+        if (useSoftwareEncoder) {
+            args += listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p")
+        } else {
+            args += listOf("-c:v", "h264_mediacodec", "-b:v", bitrate, "-pix_fmt", "yuv420p")
+        }
         if (hasAudio) {
             args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000")
         } else {
@@ -301,16 +305,33 @@ object MediaProcessor {
         onSessionCreated: (Long) -> Unit = {},
         onProgress: (Float) -> Unit = {}
     ): FfmpegRunResult {
-        val args = buildDownscaleArgs(
+        val hwArgs = buildDownscaleArgs(
             inputPath = inputPath,
             outputPath = outputPath,
             srcWidth = srcWidth,
             srcHeight = srcHeight,
             targetShortSide = targetShortSide,
-            hasAudio = hasAudio
+            hasAudio = hasAudio,
+            useSoftwareEncoder = false
+        )
+        val first = executeCommand(
+            arguments = hwArgs,
+            expectedDurationMs = expectedDurationMs,
+            onSessionCreated = onSessionCreated,
+            onProgress = onProgress
+        )
+        if (first.succeeded || first.cancelled) return first
+        val swArgs = buildDownscaleArgs(
+            inputPath = inputPath,
+            outputPath = outputPath,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            targetShortSide = targetShortSide,
+            hasAudio = hasAudio,
+            useSoftwareEncoder = true
         )
         return executeCommand(
-            arguments = args,
+            arguments = swArgs,
             expectedDurationMs = expectedDurationMs,
             onSessionCreated = onSessionCreated,
             onProgress = onProgress

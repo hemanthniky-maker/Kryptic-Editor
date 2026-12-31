@@ -61,13 +61,16 @@ object AiTimelineBuilder {
             val prev = merged.lastOrNull()
             if (prev == null) {
                 merged += cut
-            } else if (cut.startSec <= prev.endSec + MERGE_GAP_SEC) {
+            } else if (cut.startSec <= prev.endSec + MERGE_GAP_SEC &&
+                abs(prev.cropCenterX - cut.cropCenterX) <= 0.15 &&
+                abs(prev.speed - cut.speed) <= 0.15 &&
+                (cut.transitionIn.isBlank() || cut.transitionIn.equals("none", ignoreCase = true))
+            ) {
                 val combinedEnd = maxOf(prev.endSec, cut.endSec)
-                val sameSpeed = abs(prev.speed - cut.speed) <= 0.15
                 merged[merged.lastIndex] = prev.copy(
                     endSec = round3(combinedEnd),
                     cropCenterX = round3((prev.cropCenterX + cut.cropCenterX) * 0.5),
-                    speed = if (sameSpeed) prev.speed else 1.0,
+                    speed = prev.speed,
                     endZoom = cut.endZoom,
                     fadeOutSec = cut.fadeOutSec
                 )
@@ -93,7 +96,7 @@ object AiTimelineBuilder {
         var timelineCursorSec = 0.0
 
         for (cut in cuts) {
-            val speed = cut.speed.coerceIn(0.5, 2.0)
+            val speed = cut.speed.coerceIn(0.25, 4.0)
             val cutOutDurSec = ((cut.endSec - cut.startSec).coerceAtLeast(0.25)) / speed
 
             for (cap in captions) {
@@ -204,8 +207,8 @@ object AiTimelineBuilder {
                     text = text,
                     startMs = safeStart,
                     endMs = safeEnd,
-                    normalizedX = 0.44f,
-                    normalizedY = 0.65f,
+                    normalizedX = 0.50f,
+                    normalizedY = 0.78f,
                     fontKey = captionFont,
                     animationStyle = captionAnimation,
                     colorHex = if (hasMultiSpeakers) SrtParser.speakerColorFor(speakerId) else 0xFFFFFFFFL,
@@ -331,7 +334,7 @@ object AiTimelineBuilder {
                 .coerceIn(0L, (sourceClip.sourceDurationMs - 250L).coerceAtLeast(0L))
             var trimEndMs = (cut.endSec * 1000.0).roundToLong()
                 .coerceIn(trimStartMs + 250L, sourceClip.sourceDurationMs.coerceAtLeast(trimStartMs + 250L))
-            val speed = cut.speed.toFloat().coerceIn(0.5f, 2.0f)
+            val speed = cut.speed.toFloat().coerceIn(0.25f, 4.0f)
 
             if (targetTotalMs != null) {
                 val remainingTimelineMs = (targetTotalMs - cursorMs).coerceAtLeast(0L)
@@ -342,8 +345,8 @@ object AiTimelineBuilder {
                 }
             }
 
-            val startScale = cut.startZoom.toFloat().coerceIn(1.0f, 1.3f)
-            val endZoomVal = cut.endZoom.toFloat().coerceIn(1.0f, 1.3f)
+            val startScale = cut.startZoom.toFloat().coerceIn(0.5f, 2.0f)
+            val endZoomVal = cut.endZoom.toFloat().coerceIn(0.5f, 2.0f)
             val resolvedEndScale = endZoomVal.takeIf {
                 abs(it - startScale) > 0.005f || abs(it - 1.0f) > 0.005f
             }

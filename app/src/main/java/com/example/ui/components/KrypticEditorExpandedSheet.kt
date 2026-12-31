@@ -421,6 +421,11 @@ fun KrypticEditorExpandedToolSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
+                                val hasShortcutKfs = when (sheet) {
+                                    EditorSheetType.AUDIO -> !(resolvedAudio?.keyframes ?: activeClip?.keyframes).isNullOrEmpty()
+                                    EditorSheetType.TEXT_TRANSFORM -> !activeText?.keyframes.isNullOrEmpty()
+                                    else -> !activeClip?.keyframes.isNullOrEmpty()
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
@@ -428,7 +433,7 @@ fun KrypticEditorExpandedToolSheet(
                                         .background(Color(0xFFFFB74D), RoundedCornerShape(1.5.dp))
                                 )
                                 Text(
-                                    text = "Keyframes",
+                                    text = if (hasShortcutKfs) "Keyframes" else "+ Keyframe",
                                     style = KrypticMonoStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
                                     color = Color(0xFFFFB74D)
                                 )
@@ -1783,14 +1788,20 @@ private fun ExpandedAudioContent(
         }
 
         else -> { // Fades
-            val maxFadeSec = (audio.trimmedDurationMs / 2000f).coerceAtLeast(0.5f)
+            val durMs = audio.trimmedDurationMs.coerceAtLeast(100L)
+            val maxFadeSec = (durMs / 2000f).coerceAtLeast(0.05f)
             KrypticSheetSlider(
                 label = "Fade In",
                 valueText = String.format(Locale.US, "%.1fs", audio.fadeInMs / 1000f),
                 value = (audio.fadeInMs / 1000f).coerceIn(0f, maxFadeSec),
                 range = 0f..maxFadeSec,
                 isCenterZero = false,
-                onValueChange = { v -> onUpdateAudioTrack(audio.id, false) { it.copy(fadeInMs = (v * 1000f).roundToLong()) } },
+                onValueChange = { v ->
+                    val maxAllowed = (durMs - audio.fadeOutMs).coerceAtLeast(0L)
+                    onUpdateAudioTrack(audio.id, false) {
+                        it.copy(fadeInMs = (v * 1000f).roundToLong().coerceIn(0L, maxAllowed))
+                    }
+                },
                 onValueChangeFinished = onCommitContinuousEdit,
                 onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(fadeInMs = 0L) } }
             )
@@ -1800,7 +1811,12 @@ private fun ExpandedAudioContent(
                 value = (audio.fadeOutMs / 1000f).coerceIn(0f, maxFadeSec),
                 range = 0f..maxFadeSec,
                 isCenterZero = false,
-                onValueChange = { v -> onUpdateAudioTrack(audio.id, false) { it.copy(fadeOutMs = (v * 1000f).roundToLong()) } },
+                onValueChange = { v ->
+                    val maxAllowed = (durMs - audio.fadeInMs).coerceAtLeast(0L)
+                    onUpdateAudioTrack(audio.id, false) {
+                        it.copy(fadeOutMs = (v * 1000f).roundToLong().coerceIn(0L, maxAllowed))
+                    }
+                },
                 onValueChangeFinished = onCommitContinuousEdit,
                 onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(fadeOutMs = 0L) } }
             )
@@ -1816,14 +1832,18 @@ private fun ExpandedFadeSliders(
     onSetFades: (Long, Long) -> Unit,
     onCommitContinuousEdit: () -> Unit
 ) {
-    val maxFadeSec = (maxDurationMs / 2000f).coerceAtLeast(0.5f)
+    val durMs = maxDurationMs.coerceAtLeast(100L)
+    val maxFadeSec = (durMs / 2000f).coerceAtLeast(0.05f)
     KrypticSheetSlider(
         label = "Fade In",
         valueText = String.format(Locale.US, "%.1fs", fadeInMs / 1000f),
         value = (fadeInMs / 1000f).coerceIn(0f, maxFadeSec),
         range = 0f..maxFadeSec,
         isCenterZero = false,
-        onValueChange = { v -> onSetFades((v * 1000f).roundToLong(), fadeOutMs) },
+        onValueChange = { v ->
+            val maxAllowed = (durMs - fadeOutMs).coerceAtLeast(0L)
+            onSetFades((v * 1000f).roundToLong().coerceIn(0L, maxAllowed), fadeOutMs)
+        },
         onValueChangeFinished = onCommitContinuousEdit,
         onReset = {
             onSetFades(0L, fadeOutMs)
@@ -1836,7 +1856,10 @@ private fun ExpandedFadeSliders(
         value = (fadeOutMs / 1000f).coerceIn(0f, maxFadeSec),
         range = 0f..maxFadeSec,
         isCenterZero = false,
-        onValueChange = { v -> onSetFades(fadeInMs, (v * 1000f).roundToLong()) },
+        onValueChange = { v ->
+            val maxAllowed = (durMs - fadeInMs).coerceAtLeast(0L)
+            onSetFades(fadeInMs, (v * 1000f).roundToLong().coerceIn(0L, maxAllowed))
+        },
         onValueChangeFinished = onCommitContinuousEdit,
         onReset = {
             onSetFades(fadeInMs, 0L)

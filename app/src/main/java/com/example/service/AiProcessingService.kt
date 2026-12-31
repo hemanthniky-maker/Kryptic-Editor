@@ -547,7 +547,7 @@ class AiProcessingService : Service() {
                     null
                 } else {
                     val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
-                    if (rmsDb < -46.0) {
+                    if (rmsDb < -54.0) {
                         AiTranscriptCache.markNonDialogueClip(applicationContext, sig, true)
                         skippedCount++
                         seenSignatures[sig] = null
@@ -562,7 +562,7 @@ class AiProcessingService : Service() {
                         )
                         whisperRes.getOrElse { err ->
                             lastError = err.message
-                            emptyList()
+                            null
                         }
                     }
                 }

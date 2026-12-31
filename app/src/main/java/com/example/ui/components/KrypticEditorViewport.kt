@@ -377,16 +377,30 @@ fun KrypticEditorViewport(
                             }
                             val outFreeRot = outgoingClip.freeRotationDeg
                             val outScale = outgoingClip.scale.coerceIn(0.20f, 4.0f)
-                            val outTx = outgoingClip.offsetXFraction * stageSize.width.toFloat()
-                            val outTy = outgoingClip.offsetYFraction * stageSize.height.toFloat()
+                            val outCoverBounds = outgoingClip.computeCoverAndPanBounds(
+                                stageW = stageSize.width.toFloat(),
+                                stageH = stageSize.height.toFloat(),
+                                userScale = outScale
+                            )
+                            val outCoverFactor = outCoverBounds.coverFactor
+                            val outRawOx = outgoingClip.offsetXFraction
+                            val outRawOy = outgoingClip.offsetYFraction
+                            val outClampedOx = if (outgoingClip.fillAspectFrame) {
+                                outRawOx.coerceIn(-outCoverBounds.maxOffsetX, outCoverBounds.maxOffsetX)
+                            } else outRawOx
+                            val outClampedOy = if (outgoingClip.fillAspectFrame) {
+                                outRawOy.coerceIn(-outCoverBounds.maxOffsetY, outCoverBounds.maxOffsetY)
+                            } else outRawOy
+                            val outTx = outClampedOx * stageSize.width.toFloat()
+                            val outTy = outClampedOy * stageSize.height.toFloat()
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
                                         translationX = outTx + outSlideX
                                         translationY = outTy
-                                        scaleX = outScale * (if (outgoingClip.flipH) -1f else 1f)
-                                        scaleY = outScale * (if (outgoingClip.flipV) -1f else 1f)
+                                        scaleX = outScale * outCoverFactor * (if (outgoingClip.flipH) -1f else 1f)
+                                        scaleY = outScale * outCoverFactor * (if (outgoingClip.flipV) -1f else 1f)
                                         rotationZ = outFreeRot
                                         alpha = outAlpha
                                     }
@@ -858,10 +872,12 @@ fun KrypticEditorViewport(
                                 when (t) {
                                     is StageHitTarget.TextTarget -> {
                                         val latest = latestProject.textOverlays.firstOrNull { it.id == t.overlay.id } ?: t.overlay
-                                        workScale = latest.scale
-                                        workX = latest.normalizedX
-                                        workY = latest.normalizedY
-                                        workRot = latest.rotationDeg
+                                        val textLocalSec = ((latestPlayheadMs - latest.startMs)
+                                            .coerceIn(0L, latest.durationMs)) / 1000.0
+                                        workScale = latest.effectiveScaleAt(textLocalSec)
+                                        workX = latest.effectivePositionXAt(textLocalSec)
+                                        workY = latest.effectivePositionYAt(textLocalSec)
+                                        workRot = latest.effectiveRotationAt(textLocalSec)
                                     }
                                     is StageHitTarget.ClipTarget -> {
                                         val latest = latestProject.clips.firstOrNull { it.id == t.clip.id } ?: t.clip
@@ -1102,93 +1118,92 @@ fun KrypticEditorViewport(
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
             }
-        }
-
-        // Compact non-intrusive Preview Quality & Safe Zone pills anchored outside the video frame
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(bottom = 2.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            horizontalAlignment = Alignment.End
-        ) {
-            Box(
+            // Compact non-intrusive Preview Quality & Safe Zone pills anchored cleanly inside the fitted video frame
+            Row(
                 modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(CircleShape)
-                    .background(
-                        if (safeZonePreset != SafeZonePreset.OFF) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
-                        }
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (safeZonePreset != SafeZonePreset.OFF) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                        },
-                        shape = CircleShape
-                    )
-                    .clickable(onClick = onCycleSafeZonePreset)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .testTag("viewport_safe_zone_toggle"),
-                contentAlignment = Alignment.Center
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 6.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .background(
+                            if (safeZonePreset != SafeZonePreset.OFF) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                            } else {
+                                Color.Black.copy(alpha = 0.56f)
+                            }
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (safeZonePreset != SafeZonePreset.OFF) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                            } else {
+                                Color.White.copy(alpha = 0.22f)
+                            },
+                            shape = CircleShape
+                        )
+                        .clickable(onClick = onCycleSafeZonePreset)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("viewport_safe_zone_toggle"),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CropFree,
-                        contentDescription = "Cycle social media safe zones",
-                        tint = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = safeZonePreset.shortLabel,
-                        style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
-                        color = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CropFree,
+                            contentDescription = "Cycle social media safe zones",
+                            tint = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = safeZonePreset.shortLabel,
+                            style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                            color = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.88f)
+                        )
+                    }
                 }
-            }
 
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f))
-                    .border(
-                        width = 1.dp,
-                        color = if (previewQuality != PreviewQuality.FULL) {
-                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                        },
-                        shape = CircleShape
-                    )
-                    .clickable(onClick = onCyclePreviewQuality)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .testTag("viewport_preview_quality_toggle"),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .border(
+                            width = 1.dp,
+                            color = if (previewQuality != PreviewQuality.FULL) {
+                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.75f)
+                            } else {
+                                Color.White.copy(alpha = 0.22f)
+                            },
+                            shape = CircleShape
+                        )
+                        .clickable(onClick = onCyclePreviewQuality)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("viewport_preview_quality_toggle"),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.HighQuality,
-                        contentDescription = "Cycle preview quality",
-                        tint = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = previewQuality.shortLabel,
-                        style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
-                        color = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.HighQuality,
+                            contentDescription = "Cycle preview quality",
+                            tint = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = previewQuality.shortLabel,
+                            style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                            color = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else Color.White.copy(alpha = 0.88f)
+                        )
+                    }
                 }
             }
         }
@@ -1292,14 +1307,15 @@ private fun hitTestStage(
     for (ov in visibleTexts.asReversed()) {
         val sz = textSizes[ov.id] ?: continue
         if (sz.width <= 0 || sz.height <= 0) continue
-        val cx = stageW * ov.normalizedX.coerceIn(0.08f, 0.92f)
-        val cy = stageH * ov.normalizedY.coerceIn(0.08f, 0.92f)
+        val textLocalSec = ((playheadMs - ov.startMs).coerceIn(0L, ov.durationMs)) / 1000.0
+        val cx = stageW * ov.effectivePositionXAt(textLocalSec).coerceIn(0.08f, 0.92f)
+        val cy = stageH * ov.effectivePositionYAt(textLocalSec).coerceIn(0.08f, 0.92f)
         val dx = point.x - cx
         val dy = point.y - cy
-        val rad = Math.toRadians((-ov.rotationDeg).toDouble())
+        val rad = Math.toRadians((-ov.effectiveRotationAt(textLocalSec)).toDouble())
         val cosA = cos(rad).toFloat()
         val sinA = sin(rad).toFloat()
-        val scale = ov.scale.coerceIn(0.4f, 3.0f)
+        val scale = ov.effectiveScaleAt(textLocalSec).coerceIn(0.4f, 3.0f)
         val localX = (dx * cosA - dy * sinA) / scale
         val localY = (dx * sinA + dy * cosA) / scale
         val halfW = sz.width * 0.5f + minPadPx

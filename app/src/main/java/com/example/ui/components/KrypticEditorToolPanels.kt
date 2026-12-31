@@ -160,9 +160,17 @@ fun KrypticEditorToolBottomRail(
 ) {
     val bgColor = MaterialTheme.colorScheme.surfaceContainerLowest
     val isMultiSelect = selectedTimelineKeys.size >= 2
-    val isLocked = remember(project, activeClip?.trackId, activeAudioClip?.trackId, activeText?.trackId, isMultiSelect) {
+    val isLocked = remember(project, activeClip?.trackId, activeAudioClip?.trackId, activeText?.trackId, isMultiSelect, selectedTimelineKeys) {
         if (isMultiSelect) {
-            false
+            selectedTimelineKeys.isNotEmpty() && selectedTimelineKeys.all { key ->
+                val (typeStr, id) = key.split(":", limit = 2).let { it.getOrNull(0) to it.getOrNull(1) }
+                when (typeStr) {
+                    "video" -> project.clips.firstOrNull { it.id == id }?.let { project.isTrackLocked(it.trackId) } ?: false
+                    "audio" -> project.audioTracks.firstOrNull { it.id == id }?.let { project.isTrackLocked(it.trackId) } ?: false
+                    "text" -> project.textOverlays.firstOrNull { it.id == id }?.let { project.isTrackLocked(it.trackId) } ?: false
+                    else -> false
+                }
+            }
         } else {
             when {
                 activeClip != null -> project.isTrackLocked(activeClip.trackId)
@@ -340,9 +348,9 @@ fun KrypticEditorToolBottomRail(
                         label = "Delete (${selectedTimelineKeys.size})",
                         icon = Icons.Rounded.Delete,
                         selected = false,
-                        dimmed = false,
+                        dimmed = isLocked,
                         testTag = "bar_multi_delete",
-                        onClick = onDeleteSelected,
+                        onClick = barGuard(onDeleteSelected),
                         isDestructive = true
                     )
                 }
@@ -775,9 +783,15 @@ fun KrypticEditorExportBottomSheet(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
+                            val encLabel = if (settings.useHardwareEncoder) "Hardware H.264 (auto software fallback)" else "Software H.264 (x264)"
+                            val bitrateLabel = when {
+                                maxOf(estW, estH) >= 1920 -> "10 Mbps"
+                                maxOf(estW, estH) >= 1280 -> "6 Mbps"
+                                else -> "3.5 Mbps"
+                            }
                             Text("Video & Audio Codec", style = MaterialTheme.typography.labelLarge)
                             Text(
-                                text = "Hardware H.264 (MediaCodec · 8 Mbps) · AAC 192 kbps",
+                                text = "$encLabel · $bitrateLabel · AAC 192 kbps",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -800,7 +814,7 @@ fun KrypticEditorExportBottomSheet(
                                 Column {
                                     Text("Strip Metadata (EXIF/Location/Device Info)", style = MaterialTheme.typography.labelLarge)
                                     Text(
-                                        text = "Passes -map_metadata -1 to remove EXIF, location & device info",
+                                        text = "Removes EXIF, location & device info from exported file",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -902,12 +916,30 @@ fun KrypticEditorExportBottomSheet(
                             modifier = Modifier.padding(12.dp)
                         )
                     }
-                    Button(
-                        onClick = onStartExport,
-                        shape = CircleShape,
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Retry Export")
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("editor_export_dismiss_button")
+                        ) {
+                            Text("Dismiss")
+                        }
+                        Button(
+                            onClick = onStartExport,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("editor_export_retry_button")
+                        ) {
+                            Text("Retry Export")
+                        }
                     }
                 }
             }

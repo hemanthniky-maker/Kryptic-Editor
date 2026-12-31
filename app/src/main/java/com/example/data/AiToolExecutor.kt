@@ -125,15 +125,17 @@ object AiToolExecutor {
         musicDisplayName: String? = null,
         musicDurationMs: Long = 0L,
         clipDigests: List<AiMediaClipDigest> = emptyList(),
-        faceSamples: List<FaceSample> = emptyList()
+        faceSamples: List<FaceSample> = emptyList(),
+        freezeFrameDir: java.io.File? = null
     ): AiToolExecutionResult {
         var project = baseProject.ensureTracksAndClamp()
         val validation = AiPlanValidator.validate(project, operations, safeZonePreset)
         var applied = 0
-        val skipped = validation.issues.count { it.wasSkipped }
+        var skipped = validation.issues.count { it.wasSkipped }
         val notes = mutableListOf<String>()
         var fallbackSubsInserted = false
         val digestByClipId = clipDigests.associateBy { it.clipId }
+        fun isTrackLocked(trackId: String): Boolean = project.tracks.any { it.id == trackId && it.locked }
 
         fun materializeFallbackSubtitlesIfNeeded() {
             if (!fallbackSubsInserted &&
@@ -257,10 +259,12 @@ object AiToolExecutor {
                 }
                 "delete_clip" -> {
                     val target = resolveTargetClip(project, op.clipId, op.clipIndex)
-                    if (target != null && project.clips.size > 1) {
+                    if (target != null && !isTrackLocked(target.trackId) && project.clips.size > 1) {
                         val remaining = project.clips.filterNot { it.id == target.id }
                         val newAudios = if (target.linkGroupId != null) {
-                            project.audioTracks.filterNot { it.linkGroupId == target.linkGroupId }
+                            project.audioTracks.filterNot {
+                                it.linkGroupId == target.linkGroupId && !isTrackLocked(it.trackId)
+                            }
                         } else project.audioTracks
                         project = packVideoTrack(project.copy(clips = remaining, audioTracks = newAudios), target.trackId)
                         applied++
@@ -285,15 +289,24 @@ object AiToolExecutor {
                 }
                 "set_clip_speed" -> {
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) && !it.isImage }
                     val spd = op.speed?.toFloat()?.coerceIn(0.25f, 4.0f)
                     if (targets.isNotEmpty() && spd != null) {
                         val targetIds = targets.map { it.id }.toSet()
                         val linkIds = targets.mapNotNull { it.linkGroupId }.toSet()
                         val updatedClips = project.clips.map { c ->
-                            if (c.id in targetIds && !c.isImage) c.copy(speed = spd) else c
+                            if (c.id !in targetIds) c else {
+                                val ratio = (c.speed / spd).toDouble()
+                                val newKfs = c.keyframes.mapValues { (_, list) ->
+                                    list.map { kf -> kf.copy(timeOffsetSec = kf.timeOffsetSec * ratio) }
+                                }
+                                c.copy(speed = spd, keyframes = newKfs)
+                            }
                         }
                         val updatedAudios = project.audioTracks.map { a ->
-                            if (a.linkGroupId != null && a.linkGroupId in linkIds) a.copy(speed = spd) else a
+                            if (a.linkGroupId != null && a.linkGroupId in linkIds && !isTrackLocked(a.trackId)) {
+                                a.copy(speed = spd)
+                            } else a
                         }
                         var nextProj = project.copy(clips = updatedClips, audioTracks = updatedAudios)
                         targets.map { it.trackId }.distinct().forEach { tid ->
@@ -305,6 +318,7 @@ object AiToolExecutor {
                 }
                 "set_transform" -> {
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) }
                     if (targets.isNotEmpty()) {
                         val targetIds = targets.map { it.id }.toSet()
                         val stageRatio = project.aspectRatio.ratio ?: 9f / 16f
@@ -351,7 +365,7 @@ object AiToolExecutor {
                         val clamped = prop.clamp(valFloat)
                         if (!op.textId.isNullOrBlank() || op.textIndex != null) {
                             val targetText = resolveTargetText(project, op.textId, op.textIndex)
-                            if (targetText != null) {
+                            if (targetText != null && !isTrackLocked(targetText.trackId)) {
                                 val maxSec = (targetText.durationMs / 1000.0).coerceAtLeast(0.25)
                                 val kf = Keyframe(timeOffsetSec = tOff.coerceIn(0.0, maxSec), value = clamped, easing = easing)
                                 val nextMap = targetText.keyframes.toMutableMap()
@@ -364,7 +378,7 @@ object AiToolExecutor {
                             }
                         } else {
                             val targetClip = resolveTargetClip(project, op.clipId, op.clipIndex)
-                            if (targetClip != null) {
+                            if (targetClip != null && !isTrackLocked(targetClip.trackId)) {
                                 val maxSec = (targetClip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
                                 val kf = Keyframe(timeOffsetSec = tOff.coerceIn(0.0, maxSec), value = clamped, easing = easing)
                                 val nextMap = targetClip.keyframes.toMutableMap()
@@ -381,6 +395,7 @@ object AiToolExecutor {
                 "apply_motion_preset" -> {
                     val preset = op.motionPreset?.trim()?.lowercase(Locale.US).orEmpty()
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) }
                     if (preset.isNotEmpty() && targets.isNotEmpty()) {
                         val targetIds = targets.map { it.id }.toSet()
                         val stageRatio = project.aspectRatio.ratio ?: 9f / 16f
@@ -412,6 +427,7 @@ object AiToolExecutor {
                 }
                 "set_transition" -> {
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) }
                     val trans = AiTimelineBuilder.mapTransitionType(op.transitionIn.orEmpty())
                     val durMs = ((op.transitionDurationSec ?: 0.45) * 1000.0).roundToLong().coerceIn(200L, 1200L)
                     if (targets.isNotEmpty()) {
@@ -428,23 +444,28 @@ object AiToolExecutor {
                 }
                 "set_fades" -> {
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) }
                     if (targets.isNotEmpty()) {
                         val targetIds = targets.map { it.id }.toSet()
                         val linkIds = targets.mapNotNull { it.linkGroupId }.toSet()
-                        val newFadeIn = op.fadeInSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() }
-                        val newFadeOut = op.fadeOutSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() }
+                        val reqFadeIn = op.fadeInSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() }
+                        val reqFadeOut = op.fadeOutSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() }
                         project = project.copy(
                             clips = project.clips.map { c ->
-                                if (c.id !in targetIds) c else c.copy(
-                                    fadeInMs = newFadeIn ?: c.fadeInMs,
-                                    fadeOutMs = newFadeOut ?: c.fadeOutMs
-                                )
+                                if (c.id !in targetIds) c else {
+                                    val dur = c.effectiveDurationMs.coerceAtLeast(100L)
+                                    val fi = (reqFadeIn ?: c.fadeInMs).coerceIn(0L, dur)
+                                    val fo = (reqFadeOut ?: c.fadeOutMs).coerceIn(0L, (dur - fi).coerceAtLeast(0L))
+                                    c.copy(fadeInMs = fi, fadeOutMs = fo)
+                                }
                             },
                             audioTracks = project.audioTracks.map { a ->
-                                if (a.linkGroupId == null || a.linkGroupId !in linkIds) a else a.copy(
-                                    fadeInMs = newFadeIn ?: a.fadeInMs,
-                                    fadeOutMs = newFadeOut ?: a.fadeOutMs
-                                )
+                                if (a.linkGroupId == null || a.linkGroupId !in linkIds || isTrackLocked(a.trackId)) a else {
+                                    val dur = a.trimmedDurationMs.coerceAtLeast(100L)
+                                    val fi = (reqFadeIn ?: a.fadeInMs).coerceIn(0L, dur)
+                                    val fo = (reqFadeOut ?: a.fadeOutMs).coerceIn(0L, (dur - fi).coerceAtLeast(0L))
+                                    a.copy(fadeInMs = fi, fadeOutMs = fo)
+                                }
                             }
                         )
                         applied++
@@ -452,6 +473,7 @@ object AiToolExecutor {
                 }
                 "set_color" -> {
                     val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) }
                     if (targets.isNotEmpty()) {
                         val targetIds = targets.map { it.id }.toSet()
                         project = project.copy(
@@ -614,7 +636,7 @@ object AiToolExecutor {
                         val hasMultiSpeakers = subs.map { it.speakerId.coerceIn(1, 6) }.distinct().size > 1
                         project = project.copy(
                             textOverlays = project.textOverlays.map { ov ->
-                                if (!ov.isSubtitle) return@map ov
+                                if (!ov.isSubtitle || isTrackLocked(ov.trackId)) return@map ov
                                 val rawX = op.normalizedX?.toFloat() ?: ov.normalizedX
                                 val rawY = op.normalizedY?.toFloat() ?: ov.normalizedY
                                 val (safeX, safeY) = clampNormalizedInsideSafeZone(rawX, rawY, safeZonePreset)
@@ -646,7 +668,7 @@ object AiToolExecutor {
                     val subs = project.textOverlays.filter { it.isSubtitle }.sortedBy { it.startMs }
                     val target = op.textId?.let { id -> subs.firstOrNull { it.id == id } }
                         ?: op.cueIndex?.let { idx -> subs.getOrNull(idx) }
-                    if (target != null) {
+                    if (target != null && !isTrackLocked(target.trackId)) {
                         val nextText = op.text?.trim()?.takeIf { it.isNotEmpty() } ?: target.text
                         val nextSpk = op.speakerId?.coerceIn(1, 6) ?: target.speakerId
                         val nextColor = if (op.speakerId != null) SrtParser.speakerColorFor(nextSpk) else target.colorHex
@@ -677,8 +699,11 @@ object AiToolExecutor {
                             val link = project.clips.firstOrNull { it.id == cid }?.linkGroupId
                             if (link != null) project.audioTracks.firstOrNull { it.linkGroupId == link } else null
                         }
-                    val targetIds = targetAudio?.let { setOf(it.id) }
-                        ?: project.audioTracks.map { it.id }.toSet()
+                    val targetIds = (targetAudio?.let { setOf(it.id) }
+                        ?: project.audioTracks.map { it.id }.toSet())
+                        .filterTo(mutableSetOf()) { aid ->
+                            project.audioTracks.firstOrNull { it.id == aid }?.let { !isTrackLocked(it.trackId) } == true
+                        }
                     val newVol = op.volume?.toFloat()?.coerceIn(0f, 2f)
                     val newFadeIn = op.fadeInSec?.let { (it.coerceIn(0.0, 3.0) * 1000.0).roundToLong() }
                     val newFadeOut = op.fadeOutSec?.let { (it.coerceIn(0.0, 3.0) * 1000.0).roundToLong() }
@@ -730,7 +755,8 @@ object AiToolExecutor {
                 }
                 "normalize_audio" -> {
                     val targetDb = (op.targetDbfs ?: -16.0).coerceIn(-30.0, -6.0)
-                    val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex).filter { it.hasAudio && !it.muted }
+                    val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex)
+                        .filter { !isTrackLocked(it.trackId) && it.hasAudio && !it.muted }
                     if (targets.isNotEmpty()) {
                         val targetIds = targets.map { it.id }.toSet()
                         project = project.copy(
@@ -805,20 +831,32 @@ object AiToolExecutor {
                         project.tracks.filter {
                             it.type == EditorTrackType.VIDEO && (it.id == req || it.name.equals(req, true))
                         }.map { it.id }.ifEmpty { listOf(EditorClip.DEFAULT_VIDEO_TRACK_ID) }
-                    }
+                    }.filterNot { isTrackLocked(it) }
                     trackIds.forEach { tid -> project = packVideoTrack(project, tid) }
-                    applied++
-                    notes += "closed gaps"
+                    if (trackIds.isNotEmpty()) {
+                        applied++
+                        notes += "closed gaps"
+                    }
                 }
                 "reverse_clip" -> {
                     val target = resolveTargetClip(project, op.clipId, op.clipIndex)
-                    if (target != null && !target.isImage) {
+                    if (target != null && !isTrackLocked(target.trackId) && !target.isImage) {
                         val nextRev = op.reverse ?: !target.isReversed
-                        project = project.copy(
-                            clips = project.clips.map { if (it.id == target.id) it.copy(isReversed = nextRev) else it }
-                        )
-                        applied++
-                        notes += if (nextRev) "reversed clip" else "un-reversed clip"
+                        if (nextRev != target.isReversed) {
+                            val durSec = (target.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+                            val reversedKfs = target.keyframes.mapValues { (_, list) ->
+                                list.map { kf ->
+                                    kf.copy(timeOffsetSec = (durSec - kf.timeOffsetSec).coerceIn(0.0, durSec))
+                                }.sortedBy { it.timeOffsetSec }
+                            }
+                            project = project.copy(
+                                clips = project.clips.map {
+                                    if (it.id == target.id) it.copy(isReversed = nextRev, keyframes = reversedKfs) else it
+                                }
+                            )
+                            applied++
+                            notes += if (nextRev) "reversed clip" else "un-reversed clip"
+                        }
                     }
                 }
                 "detach_audio" -> {
@@ -886,57 +924,107 @@ object AiToolExecutor {
                 }
                 "freeze_frame" -> {
                     val target = resolveTargetClip(project, op.clipId, op.clipIndex)
-                    if (target != null && !target.isImage) {
+                    if (target != null && !isTrackLocked(target.trackId) && !target.isImage) {
                         val holdMs = ((op.durationSec ?: 2.0).coerceIn(0.5, 10.0) * 1000.0).roundToLong()
                         val atMs = ((op.atTimelineSec ?: (target.timelineStartMs / 1000.0)) * 1000.0)
                             .roundToLong()
                             .coerceIn(target.timelineStartMs, target.timelineEndMs)
-                        val freezeClip = target.copy(
-                            id = UUID.randomUUID().toString(),
-                            displayName = "${target.displayName} (Freeze)",
-                            isImage = true,
-                            hasAudio = false,
-                            muted = true,
-                            sourceDurationMs = holdMs,
-                            trimStartMs = 0L,
-                            trimEndMs = holdMs,
-                            timelineStartMs = atMs,
-                            speed = 1f,
-                            linkGroupId = null,
-                            transitionInType = EditorTransitionType.NONE
+                        val relMs = (atMs - target.timelineStartMs).coerceAtLeast(0L)
+                        val srcFrameMs = (target.trimStartMs + (relMs * target.speed).roundToLong())
+                            .coerceIn(target.trimStartMs, target.trimEndMs)
+                        val stillPath = extractFreezeFrameJpeg(
+                            videoPath = target.effectivePlaybackPath,
+                            srcFrameMs = srcFrameMs,
+                            outDir = freezeFrameDir
                         )
-                        project = project.copy(clips = project.clips + freezeClip)
-                        project = packVideoTrack(project, target.trackId)
-                        applied++
-                        notes += "added freeze frame"
+                        if (stillPath != null) {
+                            val freezeClip = target.copy(
+                                id = UUID.randomUUID().toString(),
+                                displayName = "${target.displayName} (Freeze)",
+                                sourceUriString = android.net.Uri.fromFile(java.io.File(stillPath)).toString(),
+                                cachePath = stillPath,
+                                isImage = true,
+                                hasAudio = false,
+                                muted = true,
+                                sourceDurationMs = holdMs,
+                                trimStartMs = 0L,
+                                trimEndMs = holdMs,
+                                timelineStartMs = atMs,
+                                speed = 1f,
+                                linkGroupId = null,
+                                transitionInType = EditorTransitionType.NONE,
+                                keyframes = emptyMap()
+                            )
+                            val canSplit = atMs > target.timelineStartMs + 250L && atMs < target.timelineEndMs - 250L
+                            val nextClips = if (canSplit) {
+                                val leftPart = target.copy(trimEndMs = srcFrameMs, fadeOutMs = 0L, linkGroupId = null)
+                                val rightPart = target.copy(
+                                    id = UUID.randomUUID().toString(),
+                                    timelineStartMs = leftPart.timelineEndMs + holdMs,
+                                    trimStartMs = srcFrameMs,
+                                    fadeInMs = 0L,
+                                    transitionInType = EditorTransitionType.NONE,
+                                    linkGroupId = null
+                                )
+                                project.clips.flatMap { c ->
+                                    if (c.id == target.id) listOf(leftPart, freezeClip.copy(timelineStartMs = leftPart.timelineEndMs), rightPart)
+                                    else listOf(c)
+                                }
+                            } else {
+                                project.clips + freezeClip
+                            }
+                            project = packVideoTrack(project.copy(clips = nextClips), target.trackId)
+                            applied++
+                            notes += "added freeze frame"
+                        } else {
+                            skipped++
+                            notes += "skipped freeze frame (unable to extract still frame)"
+                        }
                     }
                 }
                 "apply_face_pan" -> {
                     val target = resolveTargetClip(project, op.clipId, op.clipIndex)
-                    if (target != null && faceSamples.isNotEmpty()) {
+                    val clipFaces = target?.let { t ->
+                        digestByClipId[t.id]?.faceSamples?.takeIf { it.isNotEmpty() } ?: faceSamples
+                    }.orEmpty()
+                    if (target != null && !isTrackLocked(target.trackId) && clipFaces.isNotEmpty()) {
                         val stageRatio = project.aspectRatio.ratio ?: (9f / 16f)
                         val stageW = stageRatio * 1080f
                         val stageH = 1080f
-                        val zoomScale = target.scale.coerceAtLeast(1.08f)
-                        val bounds = target.copy(scale = zoomScale).computeCoverAndPanBounds(stageW, stageH, zoomScale)
-                        val maxPan = bounds.maxOffsetX.coerceAtLeast(0.12f)
+                        val zoomScale = target.scale.coerceAtLeast(1.12f)
+                        val bounds = target.copy(fillAspectFrame = true, scale = zoomScale)
+                            .computeCoverAndPanBounds(stageW, stageH, zoomScale)
+                        val maxPanX = bounds.maxOffsetX.coerceAtLeast(0f)
+                        val maxPanY = bounds.maxOffsetY.coerceAtLeast(0f)
                         val startSrcSec = target.trimStartMs / 1000.0
                         val endSrcSec = target.trimEndMs / 1000.0
-                        val inClipSamples = faceSamples.filter { it.timeSec in startSrcSec..endSrcSec }
-                        val chosen = if (inClipSamples.isNotEmpty()) inClipSamples else faceSamples.take(4)
+                        val inClipSamples = clipFaces.filter { it.timeSec in startSrcSec..endSrcSec }
+                        val chosen = if (inClipSamples.isNotEmpty()) inClipSamples else clipFaces.take(6)
                         val step = (chosen.size / 6).coerceAtLeast(1)
-                        val kfs = chosen.filterIndexed { i, _ -> i % step == 0 || i == chosen.lastIndex }.map { s ->
+                        val selectedSamples = chosen.filterIndexed { i, _ -> i % step == 0 || i == chosen.lastIndex }
+                        val kfsX = selectedSamples.map { s ->
                             val offsetSec = ((s.timeSec - startSrcSec) / target.speed.toDouble())
                                 .coerceIn(0.0, (target.effectiveDurationMs / 1000.0).coerceAtLeast(0.25))
-                            val targetPanX = ((0.5f - s.centerX) * 1.4f).coerceIn(-maxPan, maxPan)
+                            val targetPanX = ((0.5f - s.centerX) * 1.4f).coerceIn(-maxPanX, maxPanX)
                             Keyframe(timeOffsetSec = offsetSec, value = targetPanX, easing = EasingType.EASE_IN_OUT)
                         }
-                        if (kfs.isNotEmpty()) {
+                        val kfsY = if (maxPanY > 0.005f) {
+                            selectedSamples.map { s ->
+                                val offsetSec = ((s.timeSec - startSrcSec) / target.speed.toDouble())
+                                    .coerceIn(0.0, (target.effectiveDurationMs / 1000.0).coerceAtLeast(0.25))
+                                val targetPanY = ((0.42f - s.centerY) * 1.2f).coerceIn(-maxPanY, maxPanY)
+                                Keyframe(timeOffsetSec = offsetSec, value = targetPanY, easing = EasingType.EASE_IN_OUT)
+                            }
+                        } else emptyList()
+                        if (kfsX.isNotEmpty()) {
                             val nextMap = target.keyframes.toMutableMap()
-                            nextMap[AnimatableProperty.POSITION_X] = kfs.sortedBy { it.timeOffsetSec }
+                            nextMap[AnimatableProperty.POSITION_X] = kfsX.sortedBy { it.timeOffsetSec }
+                            if (kfsY.isNotEmpty()) {
+                                nextMap[AnimatableProperty.POSITION_Y] = kfsY.sortedBy { it.timeOffsetSec }
+                            }
                             project = project.copy(
                                 clips = project.clips.map {
-                                    if (it.id == target.id) it.copy(scale = zoomScale, keyframes = nextMap) else it
+                                    if (it.id == target.id) it.copy(scale = zoomScale, fillAspectFrame = true, keyframes = nextMap) else it
                                 }
                             )
                             applied++
@@ -1002,6 +1090,33 @@ object AiToolExecutor {
      * LGPL-safe RMS loudness leveling: maps measured dBFS to a safe linear gain multiplier [0.35, 2.0].
      * Never requires GPL-only FFmpeg loudnorm libraries.
      */
+    internal fun extractFreezeFrameJpeg(
+        videoPath: String,
+        srcFrameMs: Long,
+        outDir: java.io.File?
+    ): String? {
+        if (outDir == null || videoPath.isBlank()) return null
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            outDir.mkdirs()
+            retriever.setDataSource(videoPath)
+            val bmp = retriever.getFrameAtTime(
+                srcFrameMs.coerceAtLeast(0L) * 1000L,
+                android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            ) ?: return null
+            val outFile = java.io.File(outDir, "freeze_${UUID.randomUUID().toString().take(8)}.jpg")
+            java.io.FileOutputStream(outFile).use { fos ->
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, fos)
+            }
+            if (!bmp.isRecycled) bmp.recycle()
+            outFile.takeIf { it.exists() && it.length() > 0L }?.absolutePath
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     internal fun computeNormalizedGain(measuredRmsDbfs: Double?, targetDbfs: Double = -16.0): Float {
         if (measuredRmsDbfs == null || !measuredRmsDbfs.isFinite() || measuredRmsDbfs <= -60.0) {
             return 1.0f

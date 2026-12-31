@@ -83,7 +83,7 @@ enum class AnimatableProperty(
     val maxValue: Float,
     val defaultValue: Float
 ) {
-    SCALE("scale", "Scale", 0.5f, 3.0f, 1.0f),
+    SCALE("scale", "Scale", 0.20f, 4.0f, 1.0f),
     POSITION_X("position_x", "Position X", -1.0f, 1.0f, 0.0f),
     POSITION_Y("position_y", "Position Y", -1.0f, 1.0f, 0.0f),
     ROTATION("rotation", "Rotation", -180f, 180f, 0.0f),

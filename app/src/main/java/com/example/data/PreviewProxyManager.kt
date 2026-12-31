@@ -8,11 +8,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 object PreviewProxyManager {
 
-    @Volatile
-    private var activeSessionId: Long? = null
+    private val activeSessionIds = ConcurrentHashMap<String, Long>()
 
     fun cacheKey(sourcePath: String, targetShortSidePx: Int): String =
         "$sourcePath@$targetShortSidePx"
@@ -38,7 +38,8 @@ object PreviewProxyManager {
         srcWidth: Int,
         srcHeight: Int,
         targetShortSide: Int,
-        hasAudio: Boolean
+        hasAudio: Boolean,
+        useSoftwareEncoder: Boolean = false
     ): Array<String> {
         val (outW, outH) = MediaProcessor.computeDownscaleDimensions(srcWidth, srcHeight, targetShortSide)
         val bitrate = if (targetShortSide <= 540) "2500k" else "4000k"
@@ -48,13 +49,26 @@ object PreviewProxyManager {
             "-y",
             "-threads", "2",
             "-i", inputPath,
-            "-vf", "scale=$outW:$outH:flags=fast_bilinear,setsar=1",
-            "-c:v", "h264_mediacodec",
-            "-g", "12",
-            "-bf", "0",
-            "-b:v", bitrate,
-            "-pix_fmt", "yuv420p"
+            "-vf", "scale=$outW:$outH:flags=fast_bilinear,setsar=1"
         )
+        if (useSoftwareEncoder) {
+            args += listOf(
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-crf", "26",
+                "-g", "12",
+                "-bf", "0",
+                "-pix_fmt", "yuv420p"
+            )
+        } else {
+            args += listOf(
+                "-c:v", "h264_mediacodec",
+                "-g", "12",
+                "-bf", "0",
+                "-b:v", bitrate,
+                "-pix_fmt", "yuv420p"
+            )
+        }
         if (hasAudio) {
             args += listOf("-c:a", "aac", "-b:a", "128k", "-ar", "48000")
         } else {
@@ -65,11 +79,9 @@ object PreviewProxyManager {
     }
 
     fun cancelActiveProxy() {
-        val id = activeSessionId
-        if (id != null) {
-            activeSessionId = null
-            MediaProcessor.cancelSession(id)
-        }
+        val ids = activeSessionIds.values.toList()
+        activeSessionIds.clear()
+        ids.forEach { MediaProcessor.cancelSession(it) }
     }
 
     suspend fun getOrCreateProxy(
@@ -79,8 +91,14 @@ object PreviewProxyManager {
     ): String? = withContext(Dispatchers.IO) {
         if (clip.isImage) return@withContext null
         val targetSide = quality.targetShortSidePx ?: return@withContext null
-        val sourcePath = clip.effectivePlaybackPath
-        if (sourcePath.isBlank() || !File(sourcePath).exists()) return@withContext null
+        val sourcePath = if (clip.isReversed && !clip.reversedCachePath.isNullOrBlank()) {
+            clip.reversedCachePath
+        } else {
+            clip.cachePath
+        }
+        val sourceFile = File(sourcePath)
+        if (sourcePath.isBlank() || !sourceFile.exists()) return@withContext null
+        if (sourceFile.parentFile?.name == "preview_proxies") return@withContext sourcePath
         if (!shouldGenerateProxy(clip.width, clip.height, quality)) return@withContext null
 
         val dir = File(context.cacheDir, "preview_proxies").apply { mkdirs() }
@@ -94,28 +112,47 @@ object PreviewProxyManager {
         val tempFile = File(dir, "${finalFile.name}.tmp")
         runCatching { if (tempFile.exists()) tempFile.delete() }
 
-        val args = buildProxyArgs(
-            inputPath = sourcePath,
-            outputPath = tempFile.absolutePath,
-            srcWidth = clip.width,
-            srcHeight = clip.height,
-            targetShortSide = targetSide,
-            hasAudio = clip.hasAudio
-        )
-
+        val sessionKey = "${clip.id}@$targetSide"
         var sessionId: Long? = null
         try {
-            val res = MediaProcessor.executeCommand(
-                arguments = args,
+            val hwArgs = buildProxyArgs(
+                inputPath = sourcePath,
+                outputPath = tempFile.absolutePath,
+                srcWidth = clip.width,
+                srcHeight = clip.height,
+                targetShortSide = targetSide,
+                hasAudio = clip.hasAudio,
+                useSoftwareEncoder = false
+            )
+            var res = MediaProcessor.executeCommand(
+                arguments = hwArgs,
                 expectedDurationMs = clip.sourceDurationMs.coerceAtLeast(500L),
                 onSessionCreated = { sid ->
                     sessionId = sid
-                    activeSessionId = sid
+                    activeSessionIds[sessionKey] = sid
                 }
             )
-            if (activeSessionId == sessionId) {
-                activeSessionId = null
+            if (!res.succeeded && !res.cancelled) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+                val swArgs = buildProxyArgs(
+                    inputPath = sourcePath,
+                    outputPath = tempFile.absolutePath,
+                    srcWidth = clip.width,
+                    srcHeight = clip.height,
+                    targetShortSide = targetSide,
+                    hasAudio = clip.hasAudio,
+                    useSoftwareEncoder = true
+                )
+                res = MediaProcessor.executeCommand(
+                    arguments = swArgs,
+                    expectedDurationMs = clip.sourceDurationMs.coerceAtLeast(500L),
+                    onSessionCreated = { sid ->
+                        sessionId = sid
+                        activeSessionIds[sessionKey] = sid
+                    }
+                )
             }
+            activeSessionIds.remove(sessionKey)
             if (res.succeeded && tempFile.exists() && tempFile.length() > 16_384L) {
                 if (finalFile.exists()) finalFile.delete()
                 if (tempFile.renameTo(finalFile)) {
@@ -125,22 +162,23 @@ object PreviewProxyManager {
             runCatching { tempFile.delete() }
             null
         } catch (ce: CancellationException) {
-            val sid = sessionId
-            if (activeSessionId == sid) activeSessionId = null
+            val sid = sessionId ?: activeSessionIds.remove(sessionKey)
+            activeSessionIds.remove(sessionKey)
             MediaProcessor.cancelSession(sid)
             runCatching { tempFile.delete() }
             throw ce
         } catch (_: Throwable) {
-            val sid = sessionId
-            if (activeSessionId == sid) activeSessionId = null
+            activeSessionIds.remove(sessionKey)
             runCatching { tempFile.delete() }
             null
         }
     }
 
     private fun proxyFileFor(dir: File, sourcePath: String, targetSide: Int): File {
+        val f = File(sourcePath)
+        val sig = "${f.absolutePath}|${f.length()}|${f.lastModified()}"
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest(sourcePath.toByteArray(Charsets.UTF_8))
+            .digest(sig.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
             .take(20)
         return File(dir, "proxy_${digest}_${targetSide}.mp4")

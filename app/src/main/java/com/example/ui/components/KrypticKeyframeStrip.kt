@@ -457,18 +457,23 @@ fun KeyframeStripHeaderCell(
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(20.dp)
-                        .clip(CircleShape)
                         .clickable(onClick = onDeleteAll)
                         .testTag("timeline_kf_header_delete"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Delete all keyframes on clip",
-                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                        modifier = Modifier.size(13.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete all keyframes on clip",
+                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                 }
             }
         }
@@ -565,11 +570,13 @@ fun KeyframeStripLane(
             val centerXDp = ((kfTimelineMs / 1000.0) * dpPerSec).toFloat().dp
             val isCurrent = abs(target.localSec - effectiveSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
 
+            val hitW = 32.dp
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .offset(x = centerXDp - 24.dp)
-                    .size(width = 48.dp, height = KeyframeLaneHeightDp)
+                    .offset(x = centerXDp - hitW / 2f)
+                    .minimumInteractiveComponentSize()
+                    .size(width = hitW, height = KeyframeLaneHeightDp)
                     .clip(RoundedCornerShape(6.dp))
                     .clickable { onSeekToRelativeSec(kf.timeOffsetSec) }
                     .pointerInput(prop, kf.timeOffsetSec, target.isLocked, pxPerSec) {

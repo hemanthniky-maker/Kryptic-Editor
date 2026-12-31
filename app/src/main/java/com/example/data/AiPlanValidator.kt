@@ -147,7 +147,7 @@ object AiPlanValidator {
                 }
                 "set_clip_speed" -> {
                     val spd = op.speed
-                    if (spd == null || spd < 0.2 || spd > 4.5) {
+                    if (spd == null || spd < 0.25 || spd > 4.0) {
                         issues += AiPlanValidationIssue(idx, kind, "Speed $spd is out of range (0.25x..4.0x)")
                         return@forEachIndexed
                     }
@@ -292,7 +292,7 @@ object AiPlanValidator {
         if (clipIndex != null) {
             return sortedClips.getOrNull(clipIndex)
         }
-        return sortedClips.firstOrNull()
+        return null
     }
 
     private fun hasNonFiniteNumber(op: AiEditOperation): Boolean {

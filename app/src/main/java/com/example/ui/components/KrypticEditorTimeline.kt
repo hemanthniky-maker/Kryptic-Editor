@@ -328,7 +328,7 @@ fun KrypticEditorTimeline(
     } else {
         320f
     }
-    val minZoomDpPerSec = (laneWidthDp / (canvasDurationMs / 1000f)).coerceIn(2f, 60f)
+    val minZoomDpPerSec = (laneWidthDp / (canvasDurationMs / 1000f)).coerceIn(0.25f, 60f)
     val maxZoomDpPerSec = (laneWidthDp / 0.5f).coerceIn(240f, 2200f)
     val dpPerSec = zoomPxPerSec.coerceIn(minZoomDpPerSec, maxZoomDpPerSec)
     val canvasWidthDp = ((canvasDurationMs / 1000f) * dpPerSec).coerceAtLeast(laneWidthDp).dp
@@ -416,10 +416,11 @@ fun KrypticEditorTimeline(
     } else {
         keyframeTarget?.supportedProperties?.firstOrNull() ?: AnimatableProperty.SCALE
     }
-    val showUnifiedKfLane = keyframeTarget != null && kfStripExpanded
+    val showKfToolbar = keyframeTarget != null && (kfStripExpanded || keyframeTarget.totalCount > 0)
+    val showUnifiedKfLane = showKfToolbar && kfStripExpanded
     val kfStripHeightDp = if (showUnifiedKfLane) KeyframeLaneHeightDp + 4.dp else 0.dp
     val naturalHeightDp = timelineNaturalHeightDp(orderedTracks) + kfStripHeightDp +
-        if (keyframeTarget != null) KeyframeToolbarHeightDp else 0.dp
+        if (showKfToolbar) KeyframeToolbarHeightDp else 0.dp
     val extraHeightDp = if (timelineHeightDp != null) {
         (timelineHeightDp - naturalHeightDp).coerceAtLeast(0.dp)
     } else 0.dp
@@ -457,6 +458,19 @@ fun KrypticEditorTimeline(
     var selectedGap by remember { mutableStateOf<TimelineGapKey?>(null) }
     // Non-modal contextual action bar target (so tapping other clips multi-selects them immediately)
     var contextMenuTargetKey by remember { mutableStateOf<String?>(null) }
+
+    var pendingPinchScrollPx by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(dpPerSec, pendingPinchScrollPx) {
+        val target = pendingPinchScrollPx ?: return@LaunchedEffect
+        horizontalScrollState.scrollTo(target.roundToInt().coerceIn(0, horizontalScrollState.maxValue))
+        pendingPinchScrollPx = null
+    }
+    val visibleStartMs = if (pxPerMs > 0.0001f) {
+        (horizontalScrollState.value / pxPerMs).toLong().coerceAtLeast(0L)
+    } else 0L
+    val visibleEndMs = if (pxPerMs > 0.0001f && viewportWidthPx > 0) {
+        ((horizontalScrollState.value + viewportWidthPx) / pxPerMs).toLong().coerceAtLeast(visibleStartMs)
+    } else canvasDurationMs
 
     LaunchedEffect(selectedTimelineKeys.size) {
         if (selectedTimelineKeys.size >= 2 || selectedTimelineKeys.isEmpty()) {
@@ -578,7 +592,7 @@ fun KrypticEditorTimeline(
             .then(containerHeightMod)
             .background(surfaceLow)
     ) {
-        if (keyframeTarget != null) {
+        if (showKfToolbar && keyframeTarget != null) {
             KrypticKeyframeToolbar(
                 target = keyframeTarget,
                 selectedProperty = effectiveKfProperty,
@@ -691,7 +705,7 @@ fun KrypticEditorTimeline(
                                         latestOnZoomChange(nextZoom)
                                         val newPxPerMs = with(density) { nextZoom.dp.toPx() / 1000f }
                                         val targetScroll = (anchorMs * newPxPerMs - laneX).coerceAtLeast(0f)
-                                        horizontalScrollState.dispatchRawDelta(targetScroll - horizontalScrollState.value.toFloat())
+                                        pendingPinchScrollPx = targetScroll
                                     }
                                     event.changes.forEach { change -> change.consume() }
                                 } else {
@@ -708,87 +722,249 @@ fun KrypticEditorTimeline(
                     }
                 }
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(verticalScrollState, enabled = !isPinching && !pinchSessionActive)
-            ) {
-            // Fixed Left Track Header Rail (visually separated from timeline clips)
-            Column(
-                modifier = Modifier
-                    .width(leftRailWidthDp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                    .drawBehind {
-                        drawLine(
-                            color = outlineVariant.copy(alpha = 0.45f),
-                            start = Offset(size.width - 0.5f, 0f),
-                            end = Offset(size.width - 0.5f, size.height),
-                            strokeWidth = 1.dp.toPx()
-                        )
-                    }
-                    .padding(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                // Sticky ruler-aligned "+ Track" header control (floats above vertically scrolled tracks)
-                Box(
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Sticky Header Row (hoisted outside verticalScroll so hit targets stay aligned with visuals)
+                Row(
                     modifier = Modifier
-                        .zIndex(10f)
-                        .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
                         .fillMaxWidth()
-                        .height(30.dp)
-                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                        .clickable { showAddTrackMenu = true }
-                        .testTag("timeline_add_track_button"),
-                    contentAlignment = Alignment.Center
+                        .background(surfaceLow),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    Box(
+                        modifier = Modifier
+                            .width(leftRailWidthDp)
+                            .height(30.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .drawBehind {
+                                drawLine(
+                                    color = outlineVariant.copy(alpha = 0.45f),
+                                    start = Offset(size.width - 0.5f, 0f),
+                                    end = Offset(size.width - 0.5f, size.height),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                                drawLine(
+                                    color = outlineVariant.copy(alpha = 0.45f),
+                                    start = Offset(0f, size.height - 0.5f),
+                                    end = Offset(size.width, size.height - 0.5f),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
+                            .clickable { showAddTrackMenu = true }
+                            .testTag("timeline_add_track_button"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "Add track",
-                            tint = primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "Track",
-                            style = KrypticMonoStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                            color = primary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Add track",
+                                tint = primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Track",
+                                style = KrypticMonoStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = primary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showAddTrackMenu,
+                            onDismissRequest = { showAddTrackMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null, tint = primary) },
+                                text = { Text("Add Video track") },
+                                onClick = {
+                                    showAddTrackMenu = false
+                                    onAddTrack(EditorTrackType.VIDEO)
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = tertiary) },
+                                text = { Text("Add Audio track") },
+                                onClick = {
+                                    showAddTrackMenu = false
+                                    onAddTrack(EditorTrackType.AUDIO)
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Title, contentDescription = null, tint = secondary) },
+                                text = { Text("Add Text track") },
+                                onClick = {
+                                    showAddTrackMenu = false
+                                    onAddTrack(EditorTrackType.TEXT)
+                                }
+                            )
+                        }
                     }
-                    DropdownMenu(
-                        expanded = showAddTrackMenu,
-                        onDismissRequest = { showAddTrackMenu = false }
+
+                    // Sticky Time Ruler synced horizontally with tracks below
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(horizontalScrollState, enabled = !isPinching && !pinchSessionActive)
+                            .padding(start = sidePadDp, end = sidePadDp)
                     ) {
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null, tint = primary) },
-                            text = { Text("Add Video track") },
-                            onClick = {
-                                showAddTrackMenu = false
-                                onAddTrack(EditorTrackType.VIDEO)
+                        val (stepMs, subdivisions) = when {
+                            dpPerSec >= 360f -> 200L to 4
+                            dpPerSec >= 180f -> 500L to 5
+                            dpPerSec >= 110f -> 1_000L to 5
+                            dpPerSec >= 60f -> 2_000L to 4
+                            dpPerSec >= 30f -> 4_000L to 4
+                            dpPerSec >= 15f -> 8_000L to 4
+                            dpPerSec >= 7f -> 15_000L to 3
+                            else -> 30_000L to 3
+                        }
+                        val minorStepMs = (stepMs / subdivisions).coerceAtLeast(1L)
+                        val showTenths = stepMs < 1_000L
+                        var rulerNeedleStartMs by remember { mutableFloatStateOf(0f) }
+                        Box(
+                            modifier = Modifier
+                                .width(canvasWidthDp)
+                                .height(30.dp)
+                                .background(surfaceLow)
+                                .drawBehind {
+                                    drawLine(
+                                        color = outlineVariant.copy(alpha = 0.45f),
+                                        start = Offset(0f, size.height - 0.5f),
+                                        end = Offset(size.width, size.height - 0.5f),
+                                        strokeWidth = 1.dp.toPx()
+                                    )
+                                }
+                                .pointerInput(Unit) {
+                                    detectTapGestures { offset ->
+                                        val targetMs = ((offset.x / latestCanvasWidthPx) * latestCanvasDurMs)
+                                            .toLong()
+                                            .coerceIn(0L, latestTotalMs)
+                                        latestOnSeek(targetMs)
+                                    }
+                                }
+                                .pointerInput(Unit) {
+                                    detectHorizontalDragGestures(
+                                        onDragStart = {
+                                            latestOnSetScrubbing(true)
+                                            rulerNeedleStartMs = latestPlayheadMs.toFloat()
+                                        },
+                                        onDragEnd = { latestOnSetScrubbing(false) },
+                                        onDragCancel = { latestOnSetScrubbing(false) },
+                                        onHorizontalDrag = { change, _ ->
+                                            change.consume()
+                                            val targetMs = ((change.position.x / latestCanvasWidthPx) * latestCanvasDurMs)
+                                                .toLong()
+                                                .coerceIn(0L, latestTotalMs)
+                                            latestOnSeek(targetMs)
+                                        }
+                                    )
+                                }
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val totalSteps = (canvasDurationMs / minorStepMs).toInt()
+                                for (i in 0..totalSteps) {
+                                    val tMs = i * minorStepMs
+                                    if (tMs < visibleStartMs - stepMs || tMs > visibleEndMs + stepMs) continue
+                                    val x = (tMs.toFloat() / canvasDurationMs.toFloat()) * size.width
+                                    val isMajor = (i % subdivisions == 0)
+                                    val isHalf = !isMajor && subdivisions % 2 == 0 && (i % (subdivisions / 2) == 0)
+                                    val startFrac = when {
+                                        isMajor -> 0.64f
+                                        isHalf -> 0.76f
+                                        else -> 0.85f
+                                    }
+                                    val strokeW = when {
+                                        isMajor -> 1.6f
+                                        isHalf -> 1.2f
+                                        else -> 1.0f
+                                    }
+                                    val alpha = when {
+                                        isMajor -> 0.85f
+                                        isHalf -> 0.55f
+                                        else -> 0.34f
+                                    }
+                                    drawLine(
+                                        color = outlineVariant.copy(alpha = alpha),
+                                        start = Offset(x, size.height * startFrac),
+                                        end = Offset(x, size.height),
+                                        strokeWidth = strokeW
+                                    )
+                                }
                             }
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = tertiary) },
-                            text = { Text("Add Audio track") },
-                            onClick = {
-                                showAddTrackMenu = false
-                                onAddTrack(EditorTrackType.AUDIO)
+                            val firstVisibleLabel = ((visibleStartMs - stepMs).coerceAtLeast(0L) / stepMs) * stepMs
+                            val lastVisibleLabel = (visibleEndMs + stepMs).coerceAtMost(canvasDurationMs)
+                            var labelMs = firstVisibleLabel
+                            while (labelMs <= lastVisibleLabel) {
+                                val xDp = ((labelMs / 1000f) * dpPerSec).dp
+                                Text(
+                                    text = formatRulerTime(labelMs, showTenths),
+                                    style = KrypticMonoStyle.copy(fontSize = 9.sp),
+                                    color = onSurfaceVariant.copy(alpha = 0.78f),
+                                    modifier = Modifier.offset(x = xDp + 3.dp, y = 9.dp)
+                                )
+                                labelMs += stepMs
                             }
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.Title, contentDescription = null, tint = secondary) },
-                            text = { Text("Add Text track") },
-                            onClick = {
-                                showAddTrackMenu = false
-                                onAddTrack(EditorTrackType.TEXT)
+                            // Playhead scrub thumb aligned on sticky ruler
+                            val thumbX = (playheadMs * pxPerMs).roundToInt()
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(thumbX - with(density) { 24.dp.roundToPx() }, 0) }
+                                    .width(48.dp)
+                                    .height(30.dp)
+                                    .pointerInput(Unit) {
+                                        detectHorizontalDragGestures(
+                                            onDragStart = {
+                                                latestOnSetScrubbing(true)
+                                                rulerNeedleStartMs = latestPlayheadMs.toFloat()
+                                            },
+                                            onDragEnd = { latestOnSetScrubbing(false) },
+                                            onDragCancel = { latestOnSetScrubbing(false) },
+                                            onHorizontalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val curPxPerMs = latestPxPerMs.coerceAtLeast(0.001f)
+                                                rulerNeedleStartMs = (rulerNeedleStartMs + dragAmount / curPxPerMs)
+                                                    .coerceIn(0f, latestTotalMs.toFloat())
+                                                latestOnSeek(rulerNeedleStartMs.toLong())
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.TopCenter
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = 1.dp)
+                                        .width(14.dp)
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp, topStart = 2.dp, topEnd = 2.dp))
+                                        .background(primary)
+                                )
                             }
-                        )
+                        }
                     }
                 }
 
-                orderedTracks.forEach { track ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(verticalScrollState, enabled = !isPinching && !pinchSessionActive)
+                ) {
+                // Fixed Left Track Header Rail (visually separated from timeline clips)
+                Column(
+                    modifier = Modifier
+                        .width(leftRailWidthDp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .drawBehind {
+                            drawLine(
+                                color = outlineVariant.copy(alpha = 0.45f),
+                                start = Offset(size.width - 0.5f, 0f),
+                                end = Offset(size.width - 0.5f, size.height),
+                                strokeWidth = 1.dp.toPx()
+                            )
+                        }
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    orderedTracks.forEach { track ->
                     val accent = when (track.type) {
                         EditorTrackType.VIDEO -> primary
                         EditorTrackType.AUDIO -> tertiary
@@ -987,99 +1163,6 @@ fun KrypticEditorTimeline(
                     modifier = Modifier.width(canvasWidthDp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Floating sticky Time Ruler with major, half, and minor subdivisions
-                    Box(
-                        modifier = Modifier
-                            .zIndex(10f)
-                            .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
-                            .fillMaxWidth()
-                            .height(30.dp)
-                            .background(surfaceLow)
-                            .drawBehind {
-                                drawLine(
-                                    color = outlineVariant.copy(alpha = 0.45f),
-                                    start = Offset(0f, size.height - 0.5f),
-                                    end = Offset(size.width, size.height - 0.5f),
-                                    strokeWidth = 1.dp.toPx()
-                                )
-                            }
-                            .pointerInput(Unit) {
-                                detectTapGestures { offset ->
-                                    val targetMs = ((offset.x / latestCanvasWidthPx) * latestCanvasDurMs)
-                                        .toLong()
-                                        .coerceIn(0L, latestTotalMs)
-                                    latestOnSeek(targetMs)
-                                }
-                            }
-                            .pointerInput(Unit) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { latestOnSetScrubbing(true) },
-                                    onDragEnd = { latestOnSetScrubbing(false) },
-                                    onDragCancel = { latestOnSetScrubbing(false) },
-                                    onHorizontalDrag = { change, _ ->
-                                        change.consume()
-                                        val targetMs = ((change.position.x / latestCanvasWidthPx) * latestCanvasDurMs)
-                                            .toLong()
-                                            .coerceIn(0L, latestTotalMs)
-                                        latestOnSeek(targetMs)
-                                    }
-                                )
-                            }
-                    ) {
-                        val (stepMs, subdivisions) = when {
-                            dpPerSec >= 360f -> 200L to 4
-                            dpPerSec >= 180f -> 500L to 5
-                            dpPerSec >= 110f -> 1_000L to 5
-                            dpPerSec >= 60f -> 2_000L to 4
-                            dpPerSec >= 30f -> 4_000L to 4
-                            dpPerSec >= 15f -> 8_000L to 4
-                            dpPerSec >= 7f -> 15_000L to 3
-                            else -> 30_000L to 3
-                        }
-                        val minorStepMs = (stepMs / subdivisions).coerceAtLeast(1L)
-                        val showTenths = stepMs < 1_000L
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val totalSteps = (canvasDurationMs / minorStepMs).toInt()
-                            for (i in 0..totalSteps) {
-                                val tMs = i * minorStepMs
-                                val x = (tMs.toFloat() / canvasDurationMs.toFloat()) * size.width
-                                val isMajor = (i % subdivisions == 0)
-                                val isHalf = !isMajor && subdivisions % 2 == 0 && (i % (subdivisions / 2) == 0)
-                                val startFrac = when {
-                                    isMajor -> 0.64f
-                                    isHalf -> 0.76f
-                                    else -> 0.85f
-                                }
-                                val strokeW = when {
-                                    isMajor -> 1.6f
-                                    isHalf -> 1.2f
-                                    else -> 1.0f
-                                }
-                                val alpha = when {
-                                    isMajor -> 0.85f
-                                    isHalf -> 0.55f
-                                    else -> 0.34f
-                                }
-                                drawLine(
-                                    color = outlineVariant.copy(alpha = alpha),
-                                    start = Offset(x, size.height * startFrac),
-                                    end = Offset(x, size.height),
-                                    strokeWidth = strokeW
-                                )
-                            }
-                        }
-                        var labelMs = 0L
-                        while (labelMs <= canvasDurationMs) {
-                            val xDp = ((labelMs / 1000f) * dpPerSec).dp
-                            Text(
-                                text = formatRulerTime(labelMs, showTenths),
-                                style = KrypticMonoStyle.copy(fontSize = 9.sp),
-                                color = onSurfaceVariant.copy(alpha = 0.78f),
-                                modifier = Modifier.offset(x = xDp + 3.dp, y = 9.dp)
-                            )
-                            labelMs += stepMs
-                        }
-                    }
 
                     // Horizontal Track Lanes
                     orderedTracks.forEach { track ->
@@ -1535,6 +1618,13 @@ fun KrypticEditorTimeline(
                                         .sortedBy { it.startMs }
                                     laneTexts.forEachIndexed { idx, ov ->
                                         val isBeingDragged = dragPreview?.itemId == ov.id
+                                        val itemKey = timelineItemKey(EditorTrackType.TEXT, ov.id)
+                                        val isSelected = itemKey in selectedTimelineKeys || ov.id == activeTextId
+                                        if (!isSelected && !isBeingDragged &&
+                                            (ov.endMs < visibleStartMs - 1_000L || ov.startMs > visibleEndMs + 1_000L)
+                                        ) {
+                                            return@forEachIndexed
+                                        }
                                         val nextOv = laneTexts.getOrNull(idx + 1)
                                         val startDpVal = (ov.startMs / 1000f) * dpPerSec
                                         val rawWidthDpVal = (ov.durationMs / 1000f) * dpPerSec
@@ -1543,8 +1633,6 @@ fun KrypticEditorTimeline(
                                         } ?: rawWidthDpVal
                                         val startDp = startDpVal.dp
                                         val widthDp = rawWidthDpVal.coerceAtMost(maxWidthBeforeNext).coerceAtLeast(2f).dp
-                                        val itemKey = timelineItemKey(EditorTrackType.TEXT, ov.id)
-                                        val isSelected = itemKey in selectedTimelineKeys || ov.id == activeTextId
 
                                         TimelineTextClipItem(
                                             overlay = ov,
@@ -1786,61 +1874,18 @@ fun KrypticEditorTimeline(
                     )
                 }
 
-                // Amber vertical playhead needle + 48dp scrub thumb
+                // Amber vertical playhead line aligned to sticky ruler thumb above
                 val playheadX = (playheadMs * pxPerMs).roundToInt()
-                var needleDragStartMs by remember { mutableFloatStateOf(0f) }
                 Box(modifier = Modifier.matchParentSize()) {
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(playheadX - with(density) { 24.dp.roundToPx() }, 0) }
-                            .width(48.dp)
+                            .offset { IntOffset(playheadX - with(density) { 1.dp.roundToPx() }, 0) }
+                            .width(2.dp)
                             .fillMaxHeight()
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
-                                .width(48.dp)
-                                .height(30.dp)
-                                .pointerInput(Unit) {
-                                    detectHorizontalDragGestures(
-                                        onDragStart = {
-                                            latestOnSetScrubbing(true)
-                                            needleDragStartMs = latestPlayheadMs.toFloat()
-                                        },
-                                        onDragEnd = { latestOnSetScrubbing(false) },
-                                        onDragCancel = { latestOnSetScrubbing(false) },
-                                        onHorizontalDrag = { change, dragAmount ->
-                                            change.consume()
-                                            val curPxPerMs = latestPxPerMs.coerceAtLeast(0.001f)
-                                            needleDragStartMs = (needleDragStartMs + dragAmount / curPxPerMs)
-                                                .coerceIn(0f, latestTotalMs.toFloat())
-                                            latestOnSeek(needleDragStartMs.toLong())
-                                        }
-                                    )
-                                },
-                            contentAlignment = Alignment.TopCenter
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = 1.dp)
-                                    .width(14.dp)
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp, topStart = 2.dp, topEnd = 2.dp))
-                                    .background(primary)
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(top = 9.dp)
-                                .width(2.dp)
-                                .fillMaxHeight()
-                                .background(primary)
-                        )
-                    }
+                            .background(primary)
+                    )
                 }
+            }
             }
         }
 
@@ -2171,11 +2216,19 @@ private fun TimelineVideoClipItem(
             }
         }
 
-        // Top badges (photo / link / speed / reversed / reversing progress)
+        // Top badges kept strictly clear of Fade-Out handle & trim bars, combined with KF count
+        val clipKfCount = clip.keyframes.values.sumOf { it.size }
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(horizontal = if (isSelected) handleVisualWidth + 2.dp else 4.dp, vertical = 3.dp),
+                .padding(
+                    top = 3.dp,
+                    end = when {
+                        showFadeHandles -> 36.dp
+                        isSelected -> handleVisualWidth + 3.dp
+                        else -> 4.dp
+                    }
+                ),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2217,6 +2270,51 @@ private fun TimelineVideoClipItem(
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                     )
                 }
+            }
+            if (clipKfCount > 0 && widthDp >= 40.dp) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(4.dp),
+                    modifier = Modifier.testTag("timeline_clip_kf_badge_${clip.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .rotate(45f)
+                                .background(KeyframeAmberActive, RoundedCornerShape(1.dp))
+                        )
+                        Text(
+                            text = "$clipKfCount",
+                            style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+                            color = KeyframeAmberActive
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!clip.isImage && clip.hasAudio && (clip.hasDetachedAudio || clip.muted || isTrackMuted) && widthDp >= 44.dp) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(4.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(
+                        bottom = 3.dp,
+                        start = if (isSelected) handleVisualWidth + 3.dp else 4.dp
+                    )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.VolumeOff,
+                    contentDescription = if (clip.hasDetachedAudio) "Audio detached" else "Clip muted",
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.padding(2.dp).size(10.dp)
+                )
             }
         }
 
@@ -2275,36 +2373,7 @@ private fun TimelineVideoClipItem(
             onFadesCommit = onCommitFades
         )
 
-        // Clean subtle amber keyframe count badge on clip bar (clickable diamonds live in dedicated KEYFRAMES strip)
-        val clipKfCount = clip.keyframes.values.sumOf { it.size }
-        if (clipKfCount > 0 && widthDp >= 40.dp) {
-            Surface(
-                color = Color.Black.copy(alpha = 0.72f),
-                shape = RoundedCornerShape(4.dp),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 3.dp, end = if (showSingleHandles) handleVisualWidth + 3.dp else 4.dp)
-                    .testTag("timeline_clip_kf_badge_${clip.id}")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.5.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .rotate(45f)
-                            .background(KeyframeAmberActive, RoundedCornerShape(1.dp))
-                    )
-                    Text(
-                        text = "$clipKfCount",
-                        style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
-                        color = KeyframeAmberActive
-                    )
-                }
-            }
-        }
+        // Fade/KF badges rendered inside the TopEnd row above so nothing overlaps the Fade-Out handle.
 
         // Enlarged Edge Trim Handles (only when single-selected, unlocked, wide enough, and not yielded to Fades mode)
         if (showSingleHandles && widthDp >= 36.dp && !yieldTrimToFades) {
@@ -2327,7 +2396,7 @@ private fun TimelineVideoClipItem(
                                 val curPxPerMs = pxPerMsProvider().coerceAtLeast(0.001f)
                                 val deltaSourceMs = ((leftDragAccum / curPxPerMs) * mult).toLong()
                                 if (abs(deltaSourceMs) >= 20L) {
-                                    leftDragAccum = 0f
+                                    leftDragAccum -= (deltaSourceMs.toFloat() / mult.coerceAtLeast(0.01f)) * curPxPerMs
                                     latestOnLeftTrim(deltaSourceMs)
                                 }
                             },
@@ -2367,7 +2436,7 @@ private fun TimelineVideoClipItem(
                                 val curPxPerMs = pxPerMsProvider().coerceAtLeast(0.001f)
                                 val deltaSourceMs = ((rightDragAccum / curPxPerMs) * mult).toLong()
                                 if (abs(deltaSourceMs) >= 20L) {
-                                    rightDragAccum = 0f
+                                    rightDragAccum -= (deltaSourceMs.toFloat() / mult.coerceAtLeast(0.01f)) * curPxPerMs
                                     latestOnRightTrim(deltaSourceMs)
                                 }
                             },

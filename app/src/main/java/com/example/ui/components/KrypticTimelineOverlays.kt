@@ -467,8 +467,9 @@ fun TimelineFadeOverlayAndHandles(
                                 val pxMs = pxPerMsProvider().coerceAtLeast(0.001f)
                                 val deltaMs = (dragAccumPx / pxMs).toLong()
                                 if (kotlin.math.abs(deltaMs) >= 15L) {
-                                    dragAccumPx = 0f
-                                    val maxF = latestDuration / 2L
+                                    dragAccumPx -= deltaMs * pxMs
+                                    val maxF = (latestDuration - latestFadeOut).coerceAtLeast(0L)
+                                        .coerceAtMost(latestDuration / 2L)
                                     val next = (latestFadeIn + deltaMs).coerceIn(0L, maxF)
                                     latestOnFadesChange(next, latestFadeOut)
                                 }
@@ -526,8 +527,9 @@ fun TimelineFadeOverlayAndHandles(
                                 val pxMs = pxPerMsProvider().coerceAtLeast(0.001f)
                                 val deltaMs = (-dragAccumPx / pxMs).toLong()
                                 if (kotlin.math.abs(deltaMs) >= 15L) {
-                                    dragAccumPx = 0f
-                                    val maxF = latestDuration / 2L
+                                    dragAccumPx += deltaMs * pxMs
+                                    val maxF = (latestDuration - latestFadeIn).coerceAtLeast(0L)
+                                        .coerceAtMost(latestDuration / 2L)
                                     val next = (latestFadeOut + deltaMs).coerceIn(0L, maxF)
                                     latestOnFadesChange(latestFadeIn, next)
                                 }

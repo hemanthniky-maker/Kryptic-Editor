@@ -176,7 +176,6 @@ fun KrypticEditorTopBar(
             ),
             modifier = Modifier
                 .height(48.dp)
-                .padding(vertical = 6.dp)
                 .testTag("editor_export_button")
         ) {
             Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -217,6 +216,9 @@ fun KrypticEditorTopBar(
 
     if (showSettingsDialog) {
         var nameInput by remember(project.title) { mutableStateOf(project.title) }
+        var draftAspectRatio by remember(showSettingsDialog, project.aspectRatio) { mutableStateOf(project.aspectRatio) }
+        var draftResolution by remember(showSettingsDialog, exportSettings.resolution) { mutableStateOf(exportSettings.resolution) }
+        var draftFps by remember(showSettingsDialog, exportSettings.fps) { mutableStateOf(exportSettings.fps) }
         val chipColors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
             selectedLabelColor = MaterialTheme.colorScheme.primary
@@ -253,8 +255,8 @@ fun KrypticEditorTopBar(
                     ) {
                         AspectRatioPreset.entries.forEach { preset ->
                             FilterChip(
-                                selected = project.aspectRatio == preset,
-                                onClick = { onSetAspectRatio(preset) },
+                                selected = draftAspectRatio == preset,
+                                onClick = { draftAspectRatio = preset },
                                 label = { Text(preset.label) },
                                 colors = chipColors
                             )
@@ -274,8 +276,8 @@ fun KrypticEditorTopBar(
                     ) {
                         ExportResolution.entries.forEach { res ->
                             FilterChip(
-                                selected = exportSettings.resolution == res,
-                                onClick = { onUpdateExportSettings { it.copy(resolution = res) } },
+                                selected = draftResolution == res,
+                                onClick = { draftResolution = res },
                                 label = { Text(res.label) },
                                 colors = chipColors
                             )
@@ -295,8 +297,8 @@ fun KrypticEditorTopBar(
                     ) {
                         ExportFps.entries.forEach { fps ->
                             FilterChip(
-                                selected = exportSettings.fps == fps,
-                                onClick = { onUpdateExportSettings { it.copy(fps = fps) } },
+                                selected = draftFps == fps,
+                                onClick = { draftFps = fps },
                                 label = { Text(fps.label) },
                                 colors = chipColors
                             )
@@ -448,6 +450,12 @@ fun KrypticEditorTopBar(
                         val cleaned = nameInput.trim()
                         if (cleaned.isNotBlank() && cleaned != project.title) {
                             onRenameProject(cleaned)
+                        }
+                        if (draftAspectRatio != project.aspectRatio) {
+                            onSetAspectRatio(draftAspectRatio)
+                        }
+                        if (draftResolution != exportSettings.resolution || draftFps != exportSettings.fps) {
+                            onUpdateExportSettings { it.copy(resolution = draftResolution, fps = draftFps) }
                         }
                         showSettingsDialog = false
                     }

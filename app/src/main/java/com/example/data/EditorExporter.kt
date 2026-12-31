@@ -94,11 +94,15 @@ object EditorExporter {
                 renderOverlayPng(context, overlay, outW, outH, File(tempDir, "ov_$idx.png"))
             }
 
-            onProgress(0.09f, "Encoding (Hardware H.264)…")
+            onProgress(
+                0.09f,
+                if (settings.useHardwareEncoder) "Encoding (Hardware H.264)…" else "Encoding (Software H.264)…"
+            )
 
-            val run = executeRenderAttempt(
+            var run = executeRenderAttempt(
                 project = project,
                 settings = settings,
+                useSoftwareEncoder = !settings.useHardwareEncoder,
                 overlaySpecs = activeOverlays.zip(overlayFiles),
                 outW = outW,
                 outH = outH,
@@ -110,6 +114,26 @@ object EditorExporter {
                     onProgress(0.09f + pct * 0.84f, "Encoding MP4…")
                 }
             )
+
+            if (!run.succeeded && !run.cancelled && settings.useHardwareEncoder) {
+                runCatching { tempOutputFile.delete() }
+                onProgress(0.09f, "Retrying with software H.264…")
+                run = executeRenderAttempt(
+                    project = project,
+                    settings = settings,
+                    useSoftwareEncoder = true,
+                    overlaySpecs = activeOverlays.zip(overlayFiles),
+                    outW = outW,
+                    outH = outH,
+                    targetFps = targetFps,
+                    totalDurationMs = totalDurationMs,
+                    outputPath = tempOutputFile.absolutePath,
+                    onSessionCreated = onSessionCreated,
+                    onProgress = { pct ->
+                        onProgress(0.09f + pct * 0.84f, "Encoding MP4 (Software)…")
+                    }
+                )
+            }
 
             if (run.cancelled) {
                 return@withContext ExportResult(succeeded = false, cancelled = true)
@@ -208,7 +232,7 @@ object EditorExporter {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = overlay.colorHex.toInt()
             textSize = textPx
-            this.typeface = Typeface.create(typeface, Typeface.BOLD)
+            this.typeface = typeface
             if (!overlay.hasBackgroundPill) {
                 setShadowLayer(textPx * 0.18f, 0f, textPx * 0.06f, Color.argb(200, 0, 0, 0))
             }
@@ -250,19 +274,31 @@ object EditorExporter {
             maxLineW = max(maxLineW, staticLayout.getLineWidth(line))
         }
         val textBlockH = staticLayout.height.toFloat()
-        val centerX = (width * overlay.normalizedX.coerceIn(0.08f, 0.92f))
-        val centerY = (height * overlay.normalizedY.coerceIn(0.08f, 0.92f))
         val userScale = overlay.scale.coerceIn(0.4f, 3.0f)
         val rotDeg = overlay.rotationDeg.coerceIn(-180f, 180f)
+        val padH = if (overlay.hasBackgroundPill) textPx * overlay.pillPaddingHFactor.coerceIn(0.1f, 1.6f) else 0f
+        val padV = if (overlay.hasBackgroundPill) textPx * overlay.pillPaddingVFactor.coerceIn(0.05f, 1.0f) else 0f
+        val halfBoxW = (maxLineW / 2f + padH) * userScale
+        val halfBoxH = (textBlockH / 2f + padV) * userScale
+        val rawCenterX = width * overlay.normalizedX.coerceIn(0.08f, 0.92f)
+        val rawCenterY = height * overlay.normalizedY.coerceIn(0.08f, 0.92f)
+        val centerX = if (halfBoxW * 2f < width) rawCenterX.coerceIn(halfBoxW, width - halfBoxW) else width / 2f
+        val centerY = if (halfBoxH * 2f < height) rawCenterY.coerceIn(halfBoxH, height - halfBoxH) else height / 2f
+
+        val hasScaleKfs = !overlay.keyframes[AnimatableProperty.SCALE].isNullOrEmpty()
+        val hasRotKfs = !overlay.keyframes[AnimatableProperty.ROTATION].isNullOrEmpty()
 
         canvas.save()
-        canvas.translate(centerX, centerY)
-        canvas.rotate(rotDeg)
-        canvas.scale(userScale, userScale)
+        if (hasScaleKfs || hasRotKfs) {
+            // Pivot scale/rotation keyframes cleanly around the image center; FFmpeg overlay positions the frame
+            canvas.translate(width / 2f, height / 2f)
+        } else {
+            canvas.translate(centerX, centerY)
+            canvas.rotate(rotDeg)
+            canvas.scale(userScale, userScale)
+        }
 
         if (overlay.hasBackgroundPill) {
-            val padH = textPx * overlay.pillPaddingHFactor.coerceIn(0.1f, 1.6f)
-            val padV = textPx * overlay.pillPaddingVFactor.coerceIn(0.05f, 1.0f)
             val pillRect = RectF(
                 -maxLineW / 2f - padH,
                 -textBlockH / 2f - padV,
@@ -298,6 +334,7 @@ object EditorExporter {
     private suspend fun executeRenderAttempt(
         project: EditorProject,
         settings: EditorExportSettings,
+        useSoftwareEncoder: Boolean,
         overlaySpecs: List<Pair<EditorTextOverlay, File>>,
         outW: Int,
         outH: Int,
@@ -344,8 +381,16 @@ object EditorExporter {
         }
 
         val overlayInputStartIdx = visibleClips.size + activeAudioClips.size
-        overlaySpecs.forEach { (_, file) ->
-            args += listOf("-i", file.absolutePath)
+        overlaySpecs.forEach { (overlay, file) ->
+            val hasAnimatedOv = !overlay.keyframes[AnimatableProperty.OPACITY].isNullOrEmpty() ||
+                !overlay.keyframes[AnimatableProperty.SCALE].isNullOrEmpty() ||
+                !overlay.keyframes[AnimatableProperty.ROTATION].isNullOrEmpty()
+            if (hasAnimatedOv) {
+                val durMs = (overlay.endMs - overlay.startMs).coerceAtLeast(100L)
+                args += listOf("-loop", "1", "-t", fmtSec(durMs), "-i", file.absolutePath)
+            } else {
+                args += listOf("-i", file.absolutePath)
+            }
         }
 
         val maxClipFps = visibleClips.filterNot { it.isImage }.maxOfOrNull { it.fps } ?: 30f
@@ -454,10 +499,10 @@ object EditorExporter {
                 val wMask = "wmask$i"
                 val vPlaced = "vpl$i"
                 val vMasked = "vmask$i"
-                filterParts += "color=c=black:s=${outW}x${outH}:r=$renderFps:d=$totalDurSec,format=gray[$wmBg]"
+                filterParts += "color=c=black:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmBg]"
                 filterParts += "color=c=white:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmFg]"
                 filterParts += "[$wmBg][$wmFg]overlay=x='-W+W*min(1,max(0,(t-$startSec)/$td))':y=0:eof_action=pass,format=gray[$wMask]"
-                filterParts += "color=c=black@0.0:s=${outW}x${outH}:r=$renderFps:d=$totalDurSec,format=yuva420p[$vPlaced]"
+                filterParts += "color=c=black@0.0:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=yuva420p,setpts=PTS+$startSec/TB[$vPlaced]"
                 val vCanvas = "vcan$i"
                 filterParts += "[$vPlaced][$vLabel]overlay=x='$xExpr':y='$yExpr':enable='between(t,$startSec,$endSec)':eof_action=pass[$vCanvas]"
                 filterParts += "[$vCanvas][$wMask]alphamerge[$vMasked]"
@@ -487,30 +532,68 @@ object EditorExporter {
             val durSec = ((clampedEnd - clampedStart).coerceAtLeast(100L)) / 1000.0
 
             val opKfs = overlay.keyframes[AnimatableProperty.OPACITY].orEmpty()
+            val scaleKfs = overlay.keyframes[AnimatableProperty.SCALE].orEmpty()
+            val rotKfs = overlay.keyframes[AnimatableProperty.ROTATION].orEmpty()
             val posXKfs = overlay.keyframes[AnimatableProperty.POSITION_X].orEmpty()
             val posYKfs = overlay.keyframes[AnimatableProperty.POSITION_Y].orEmpty()
 
-            val ovInputRef = if (opKfs.isNotEmpty()) {
-                val rawExpr = KeyframeFfmpegCompiler.compileExpression(
-                    keyframes = opKfs,
-                    defaultValue = overlay.opacity.coerceIn(0f, 1f),
-                    timeVar = "t",
-                    timeShiftSec = clampedStart / 1000.0,
-                    clampMin = 0.0f,
-                    clampMax = 1.0f
-                )
-                val alphaLabel = "vova$idx"
-                filterParts += "[$inputIdx:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*($rawExpr)'[$alphaLabel]"
-                "[$alphaLabel]"
+            val ovSteps = mutableListOf<String>()
+            val hasAnimatedOv = opKfs.isNotEmpty() || scaleKfs.isNotEmpty() || rotKfs.isNotEmpty()
+            if (hasAnimatedOv) {
+                ovSteps += "format=rgba"
+                ovSteps += "setpts=PTS-STARTPTS"
+                if (scaleKfs.isNotEmpty()) {
+                    val sExpr = KeyframeFfmpegCompiler.compileExpression(
+                        keyframes = scaleKfs.map { it.copy(timeOffsetSec = it.timeOffsetSec.coerceIn(0.0, durSec)) },
+                        defaultValue = overlay.scale.coerceIn(0.4f, 3.0f),
+                        timeVar = "t",
+                        timeShiftSec = 0.0,
+                        clampMin = 0.4f,
+                        clampMax = 3.0f
+                    )
+                    ovSteps += "scale=w='max(16,trunc(iw*($sExpr)/2)*2)':h='max(16,trunc(ih*($sExpr)/2)*2)':eval=frame"
+                }
+                if (rotKfs.isNotEmpty()) {
+                    val rExpr = KeyframeFfmpegCompiler.compileExpression(
+                        keyframes = rotKfs.map { it.copy(timeOffsetSec = it.timeOffsetSec.coerceIn(0.0, durSec)) },
+                        defaultValue = overlay.rotationDeg.coerceIn(-180f, 180f),
+                        timeVar = "t",
+                        timeShiftSec = 0.0,
+                        clampMin = -180f,
+                        clampMax = 180f
+                    )
+                    ovSteps += "rotate=a='($rExpr)*PI/180':ow=iw:oh=ih:fillcolor=black@0.0"
+                }
+                if (opKfs.isNotEmpty()) {
+                    val rawExpr = KeyframeFfmpegCompiler.compileExpression(
+                        keyframes = opKfs.map { it.copy(timeOffsetSec = it.timeOffsetSec.coerceIn(0.0, durSec)) },
+                        defaultValue = overlay.opacity.coerceIn(0f, 1f),
+                        timeVar = "T",
+                        timeShiftSec = 0.0,
+                        clampMin = 0.0f,
+                        clampMax = 1.0f
+                    )
+                    ovSteps += "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*($rawExpr)'"
+                } else if (overlay.opacity < 0.995f) {
+                    ovSteps += "colorchannelmixer=aa=${fmtFloat(overlay.opacity.coerceIn(0f, 1f))}"
+                }
+                if (clampedStart > 0L) {
+                    ovSteps += "setpts=PTS+$startSec/TB"
+                }
             } else if (overlay.opacity < 0.995f) {
+                ovSteps += "format=rgba"
+                ovSteps += "colorchannelmixer=aa=${fmtFloat(overlay.opacity.coerceIn(0f, 1f))}"
+            }
+
+            val ovInputRef = if (ovSteps.isNotEmpty()) {
                 val alphaLabel = "vova$idx"
-                val opStr = fmtFloat(overlay.opacity.coerceIn(0f, 1f))
-                filterParts += "[$inputIdx:v]format=rgba,colorchannelmixer=aa=$opStr[$alphaLabel]"
+                filterParts += "[$inputIdx:v]${ovSteps.joinToString(",")}[$alphaLabel]"
                 "[$alphaLabel]"
             } else {
                 "[$inputIdx:v]"
             }
 
+            val isCenteredForPivot = scaleKfs.isNotEmpty() || rotKfs.isNotEmpty()
             val xExpr = if (posXKfs.isNotEmpty()) {
                 val shifted = posXKfs.map { kf ->
                     kf.copy(timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, durSec))
@@ -523,8 +606,11 @@ object EditorExporter {
                     clampMin = 0.08f,
                     clampMax = 0.92f
                 )
-                val baseX = fmtFloat(overlay.normalizedX.coerceIn(0.08f, 0.92f))
-                "(($kfExpr)-($baseX))*W"
+                val baseX = fmtFloat(if (isCenteredForPivot) 0.5f else overlay.normalizedX.coerceIn(0.08f, 0.92f))
+                if (isCenteredForPivot) "(W-w)/2+(($kfExpr)-($baseX))*W" else "(($kfExpr)-($baseX))*W"
+            } else if (isCenteredForPivot) {
+                val dx = fmtFloat(overlay.normalizedX.coerceIn(0.08f, 0.92f) - 0.5f)
+                "(W-w)/2+($dx)*W"
             } else {
                 "0"
             }
@@ -540,8 +626,11 @@ object EditorExporter {
                     clampMin = 0.08f,
                     clampMax = 0.92f
                 )
-                val baseY = fmtFloat(overlay.normalizedY.coerceIn(0.08f, 0.92f))
-                "(($kfExpr)-($baseY))*H"
+                val baseY = fmtFloat(if (isCenteredForPivot) 0.5f else overlay.normalizedY.coerceIn(0.08f, 0.92f))
+                if (isCenteredForPivot) "(H-h)/2+(($kfExpr)-($baseY))*H" else "(($kfExpr)-($baseY))*H"
+            } else if (isCenteredForPivot) {
+                val dy = fmtFloat(overlay.normalizedY.coerceIn(0.08f, 0.92f) - 0.5f)
+                "(H-h)/2+($dy)*H"
             } else {
                 "0"
             }
@@ -585,11 +674,25 @@ object EditorExporter {
             )
         }
 
-        args += listOf(
-            "-c:v", "h264_mediacodec",
-            "-b:v", "8M",
-            "-pix_fmt", "yuv420p"
-        )
+        val targetBitrate = when {
+            maxOf(outW, outH) >= 1920 -> "10M"
+            maxOf(outW, outH) >= 1280 -> "6M"
+            else -> "3500k"
+        }
+        args += if (useSoftwareEncoder) {
+            listOf(
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "20",
+                "-pix_fmt", "yuv420p"
+            )
+        } else {
+            listOf(
+                "-c:v", "h264_mediacodec",
+                "-b:v", targetBitrate,
+                "-pix_fmt", "yuv420p"
+            )
+        }
 
         args += listOf("-fps_mode", "cfr", "-r", renderFps.toString())
 
@@ -646,7 +749,6 @@ object EditorExporter {
 
         continuation.invokeOnCancellation {
             runCatching { FFmpegKit.cancel(sessionId) }
-            runCatching { FFmpegKitConfig.clearSessions() }
         }
     }
 
@@ -718,9 +820,11 @@ object EditorExporter {
             val avgHslSat = bands.map { it.saturation }.average().toFloat()
             val avgHslLum = bands.map { it.luminance }.average().toFloat()
 
-            val staticBrightness = if (brightKfs.isEmpty()) {
-                (g.brightness + (g.shadows + g.highlights) * 0.14f + avgHslLum * 0.16f).coerceIn(-0.5f, 0.5f)
-            } else 0f
+            val staticBrightness = (
+                (if (brightKfs.isEmpty()) g.brightness else 0f) +
+                    (g.shadows + g.highlights) * 0.14f +
+                    avgHslLum * 0.16f
+                ).coerceIn(-0.5f, 0.5f)
             val staticContrast = if (contrastKfs.isEmpty()) g.contrast.coerceIn(0.5f, 1.8f) else 1f
             val staticSatMult = (1f + avgHslSat * 0.45f).coerceIn(0.2f, 2.0f)
             val netSaturation = (g.saturation * staticSatMult).coerceIn(0f, 2.5f)
@@ -773,7 +877,7 @@ object EditorExporter {
                         clampMin = -0.5f,
                         clampMax = 0.5f
                     )
-                    hueParts += "b='($bExpr)*4.0'"
+                    hueParts += "b='($bExpr)*2.0'"
                 }
                 if (hueParts.isNotEmpty()) {
                     steps += "hue=${hueParts.joinToString(":")}"
@@ -843,11 +947,12 @@ object EditorExporter {
         if (clip.transitionInType != EditorTransitionType.NONE && clip.transitionInDurationMs >= 100L) {
             val td = fmtFloat((clip.transitionInDurationMs / 1000f).coerceAtMost(effSec / 2f).coerceAtLeast(0.1f))
             when (clip.transitionInType) {
-                EditorTransitionType.DIP_BLACK -> steps += "fade=t=in:st=0:d=$td:color=black"
-                EditorTransitionType.DIP_WHITE -> steps += "fade=t=in:st=0:d=$td:color=white"
+                EditorTransitionType.DIP_BLACK -> steps += "fade=t=in:st=0:d=$td:color=black:alpha=0"
+                EditorTransitionType.DIP_WHITE -> steps += "fade=t=in:st=0:d=$td:color=white:alpha=0"
                 EditorTransitionType.CROSSFADE -> steps += "fade=t=in:st=0:d=$td:alpha=1"
                 EditorTransitionType.ZOOM -> {
                     steps += "scale=w='max(2,trunc(iw*(1.35-0.35*min(1,t/$td))/2)*2)':h='max(2,trunc(ih*(1.35-0.35*min(1,t/$td))/2)*2)':eval=frame"
+                    steps += "crop=w=$outW:h=$outH:x='(iw-ow)/2':y='(ih-oh)/2'"
                     steps += "fade=t=in:st=0:d=$td:alpha=1"
                 }
                 // SLIDE_LEFT, SLIDE_RIGHT, and WIPE_LEFT are animated cleanly at overlay/mask time
@@ -857,14 +962,14 @@ object EditorExporter {
                 EditorTransitionType.NONE -> Unit
             }
         }
-        if (clip.fadeOutMs > 50L) {
-            val dVal = (clip.fadeOutMs / 1000f).coerceAtMost(effSec / 2f)
-            val stVal = (effSec - dVal).coerceAtLeast(0f)
-            steps += "fade=t=out:st=${fmtFloat(stVal)}:d=${fmtFloat(dVal)}:alpha=1"
-        }
-
         if (tailHoldSec != null) {
             steps += "tpad=stop_mode=clone:stop_duration=$tailHoldSec"
+        }
+        if (clip.fadeOutMs > 50L) {
+            val dVal = (clip.fadeOutMs / 1000f).coerceAtMost(effSec / 2f)
+            val tailSecFloat = tailHoldSec?.toFloatOrNull() ?: 0f
+            val stVal = (effSec + tailSecFloat - dVal).coerceAtLeast(0f)
+            steps += "fade=t=out:st=${fmtFloat(stVal)}:d=${fmtFloat(dVal)}:alpha=1"
         }
 
         steps += "settb=AVTB"

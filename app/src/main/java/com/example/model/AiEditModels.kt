@@ -186,7 +186,7 @@ data class AiProviderConfigEntry(
 data class AiProviderSettings(
     val selectedProvider: AiProvider = AiProvider.GEMINI,
     val configs: Map<AiProvider, AiProviderConfigEntry> = defaultConfigs(),
-    val autoUseOfflineWhisper: Boolean = true,
+    val autoUseOfflineWhisper: Boolean = false,
     val customEditingRules: String = "",
     val previewPlanBeforeApply: Boolean = false
 ) {
@@ -346,6 +346,7 @@ data class TimeRangeSec(
 @Serializable
 data class DetectedFace(
     val centerX: Float,
+    val centerY: Float = 0.5f,
     val areaFrac: Float = 0.05f
 )
 
@@ -353,6 +354,7 @@ data class DetectedFace(
 data class FaceSample(
     val timeSec: Double,
     val centerX: Float,
+    val centerY: Float = 0.5f,
     val faces: List<DetectedFace> = emptyList()
 )
 
@@ -379,6 +381,8 @@ data class AiMediaClipDigest(
     val transcriptSnippet: String = "",
     val faceCount: Int = 0,
     val primaryFaceX: Float = 0.5f,
+    val primaryFaceY: Float = 0.5f,
+    val faceSamples: List<FaceSample> = emptyList(),
     val shotSummary: String = "",
     val isDialogueClip: Boolean = false
 )

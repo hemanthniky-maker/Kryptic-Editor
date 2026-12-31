@@ -365,6 +365,7 @@ fun EditorScreen(
 
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var showDiscardConfirmDialog by remember { mutableStateOf(false) }
+    var showCancelAiDialog by remember { mutableStateOf(false) }
     var showAddTextDialog by remember { mutableStateOf(false) }
     var editingTextTarget by remember { mutableStateOf<EditorTextOverlay?>(null) }
     var customTimelineHeightDp by remember(project.id) { mutableStateOf<Dp?>(null) }
@@ -386,7 +387,10 @@ fun EditorScreen(
     }
 
     BackHandler {
-        if (uiState.isAiBusy) return@BackHandler
+        if (uiState.isAiBusy) {
+            showCancelAiDialog = true
+            return@BackHandler
+        }
         if (uiState.isToolSheetExpanded) {
             onSetToolSheetExpanded(false)
         } else {
@@ -819,6 +823,8 @@ fun EditorScreen(
         uiState.previewProxyPaths
     ) {
         if (!uiState.isPlaying) {
+            // Coalesce rapid slider/drag recompositions so ExoPlayer isn't thrashed every frame
+            delay(45L)
             syncTrackPlayersAt(project, uiState.playheadMs, playing = false, muted = uiState.isPreviewMuted)
         }
     }
@@ -1229,13 +1235,12 @@ fun EditorScreen(
                                 .fillMaxHeight()
                         )
                     } else {
-                        Column(
+                        BoxWithConstraints(
                             modifier = Modifier
                                 .weight(0.55f)
                                 .fillMaxHeight()
-                                .verticalScroll(rememberScrollState())
                         ) {
-                            timelinePane(null, 220.dp)
+                            timelinePane(null, maxHeight)
                         }
                     }
                 }
@@ -1509,6 +1514,35 @@ fun EditorScreen(
             dismissButton = {
                 TextButton(onClick = { showDiscardConfirmDialog = false }) {
                     Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showCancelAiDialog) {
+        AlertDialog(
+            onDismissRequest = { showCancelAiDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Cancel AI task?") },
+            text = { Text("An AI operation is currently running. Stop it now and return to the editor?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCancelAiDialog = false
+                        onCancelAiMagicEdit()
+                        onCancelAiSubtitles()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Cancel Task")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelAiDialog = false }) {
+                    Text("Keep Running")
                 }
             }
         )
@@ -2049,7 +2083,7 @@ internal fun Kryptic4kImportOverlay(
             else String.format(Locale.US, "%.0f MB", mb)
         }
         AlertDialog(
-            onDismissRequest = { onResolve(FourKDownscaleOption.KEEP_ORIGINAL, false) },
+            onDismissRequest = {},
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             icon = {
                 Icon(

@@ -44,10 +44,11 @@ import kotlin.math.sqrt
 object AiVideoAnalyzer {
 
     private const val PCM_SAMPLE_RATE = 16_000
-    private const val MAX_PCM_SECONDS = 180
+    private const val MAX_CLOUD_AUDIO_SECONDS = 300
+    private const val MAX_LOCAL_PCM_SECONDS = 1800
     private const val MAX_AUDIO_MP3_BYTES = 8 * 1024 * 1024
     private const val MAX_BEATS_RETURNED = 160
-    private const val MAX_FACE_SAMPLES = 90
+    private const val MAX_FACE_SAMPLES = 240
 
     private val silenceStartRegex = Regex("""silence_start:\s*([0-9]+(?:\.[0-9]+)?)""")
     private val silenceEndRegex = Regex("""silence_end:\s*([0-9]+(?:\.[0-9]+)?)""")
@@ -55,7 +56,7 @@ object AiVideoAnalyzer {
     fun buildMp3ExtractionArgs(
         inputVideoPath: String,
         outputMp3Path: String,
-        maxDurationSec: Int = MAX_PCM_SECONDS,
+        maxDurationSec: Int = MAX_CLOUD_AUDIO_SECONDS,
         startSec: Double = 0.0
     ): Array<String> = buildList {
         add("-hide_banner")
@@ -72,7 +73,7 @@ object AiVideoAnalyzer {
         add("-i")
         add(inputVideoPath)
         add("-t")
-        add(maxDurationSec.coerceIn(1, MAX_PCM_SECONDS).toString())
+        add(maxDurationSec.coerceIn(1, MAX_CLOUD_AUDIO_SECONDS).toString())
         add("-vn")
         add("-af")
         add("aresample=async=1:first_pts=0")
@@ -96,7 +97,7 @@ object AiVideoAnalyzer {
         tempDir.mkdirs()
         try {
             val mp3File = File(tempDir, "slice.mp3")
-            val windowSec = ceil(durationSec.coerceIn(1.0, MAX_PCM_SECONDS.toDouble())).toInt()
+            val windowSec = ceil(durationSec.coerceIn(1.0, MAX_CLOUD_AUDIO_SECONDS.toDouble())).toInt()
             val args = buildMp3ExtractionArgs(
                 inputVideoPath = videoPath,
                 outputMp3Path = mp3File.absolutePath,
@@ -167,7 +168,7 @@ object AiVideoAnalyzer {
 
             coroutineContext.ensureActive()
 
-            val maxSec = min(MAX_PCM_SECONDS, max(1, ceil(durationSec).toInt()))
+            val maxSec = min(MAX_CLOUD_AUDIO_SECONDS, max(1, ceil(durationSec).toInt()))
 
             // 2. Beat detection via mono 16kHz PCM audio extraction + energy flux peak picking
             val beatSourcePath = musicPath?.takeIf { File(it).exists() }
@@ -322,7 +323,7 @@ object AiVideoAnalyzer {
         val tempDir = File(context.cacheDir, "ai_pcm_${UUID.randomUUID().toString().take(8)}")
         tempDir.mkdirs()
         try {
-            val maxSec = min(MAX_PCM_SECONDS, max(1, ceil(durationMs.coerceAtLeast(300L) / 1000.0).toInt()))
+            val maxSec = min(MAX_LOCAL_PCM_SECONDS, max(1, ceil(durationMs.coerceAtLeast(300L) / 1000.0).toInt()))
             extractMonoPcmBytes(videoPath, tempDir, maxSec, onSessionCreated)
         } finally {
             runCatching { tempDir.deleteRecursively() }
@@ -363,11 +364,21 @@ object AiVideoAnalyzer {
             val sig = AiTranscriptCache.computeMediaSignature(clip.effectivePlaybackPath, clip.sourceDurationMs)
             val cachedSrt = AiTranscriptCache.loadCachedSrtBySignature(context, sig)
             var features = AiTranscriptCache.loadCachedMediaFeatures(context, sig)
+            var computedShotSummary = features?.shotSummary.orEmpty()
+            var sampledFaces: List<FaceSample> = features?.faceSamples.orEmpty()
             if (features == null && clip.hasAudio) {
-                val pcm = extractMonoPcmForClip(context, clip.effectivePlaybackPath, clip.sourceDurationMs, onSessionCreated)
+                val pcm = extractMonoPcmForClip(context, clip.effectivePlaybackPath, clip.sourceDurationMs.coerceAtMost(180_000L), onSessionCreated)
                 if (pcm != null && pcm.isNotEmpty()) {
                     val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
                     val fineSpeech = extractFineSpeechWindows(pcm, PCM_SAMPLE_RATE)
+                    val digestFaces = detectFaceCenters(
+                        videoPath = clip.effectivePlaybackPath,
+                        durationMs = clip.sourceDurationMs,
+                        maxSamples = 8,
+                        onProgress = {}
+                    )
+                    sampledFaces = digestFaces
+                    computedShotSummary = summarizeClipVisuals(clip, digestFaces)
                     val tmpAnalysis = AiMediaAnalysis(
                         durationSec = clip.sourceDurationMs / 1000.0,
                         width = clip.width.coerceAtLeast(240),
@@ -376,20 +387,35 @@ object AiVideoAnalyzer {
                         silenceRanges = emptyList(),
                         speechRanges = fineSpeech,
                         beatTimestampsSec = emptyList(),
-                        faceSamples = emptyList(),
+                        faceSamples = digestFaces,
                         fineSpeechWindows = fineSpeech
                     )
                     AiTranscriptCache.saveCachedMediaFeatures(
                         context = context,
                         signature = sig,
                         analysis = tmpAnalysis,
-                        rmsDbfs = rmsDb
+                        rmsDbfs = rmsDb,
+                        shotSummary = computedShotSummary
                     )
                     features = AiTranscriptCache.loadCachedMediaFeatures(context, sig)
                 }
             }
+            if (sampledFaces.isEmpty() || computedShotSummary.isBlank()) {
+                val visualSamples = if (sampledFaces.isEmpty()) {
+                    detectFaceCenters(
+                        videoPath = clip.effectivePlaybackPath,
+                        durationMs = clip.sourceDurationMs,
+                        maxSamples = 6,
+                        onProgress = {}
+                    )
+                } else sampledFaces
+                sampledFaces = visualSamples
+                if (computedShotSummary.isBlank()) {
+                    computedShotSummary = summarizeClipVisuals(clip, visualSamples)
+                }
+            }
             val speechRanges = features?.speechRanges?.ifEmpty { features.fineSpeechWindows } ?: emptyList()
-            val primaryFaceSample = features?.faceSamples?.maxByOrNull { it.faces.size }
+            val primaryFaceSample = sampledFaces.maxByOrNull { it.faces.size }
             val hasSpeechFromSrt = (cachedSrt?.cues?.isNotEmpty() == true)
             val isLikelyDialogue = hasSpeechFromSrt ||
                 (features?.isNonDialogue != true && clip.hasAudio && !clip.muted && speechRanges.isNotEmpty() && (features?.rmsDbfs ?: -20.0) > -42.0)
@@ -408,7 +434,9 @@ object AiVideoAnalyzer {
                 transcriptSnippet = cachedSrt?.cues?.take(3)?.joinToString(" ") { it.text }?.take(140).orEmpty(),
                 faceCount = primaryFaceSample?.faces?.size ?: 0,
                 primaryFaceX = primaryFaceSample?.centerX ?: 0.5f,
-                shotSummary = features?.shotSummary.orEmpty(),
+                primaryFaceY = primaryFaceSample?.centerY ?: 0.5f,
+                faceSamples = sampledFaces.take(12),
+                shotSummary = computedShotSummary,
                 isDialogueClip = isLikelyDialogue
             )
         }
@@ -703,14 +731,16 @@ object AiVideoAnalyzer {
     private suspend fun detectFaceCenters(
         videoPath: String,
         durationMs: Long,
+        maxSamples: Int = MAX_FACE_SAMPLES,
         onProgress: (Float) -> Unit
     ): List<FaceSample> {
         val totalSec = max(1, ceil(durationMs / 1000.0).toInt())
-        val stepSec = max(1.0, totalSec.toDouble() / MAX_FACE_SAMPLES.toDouble())
+        val safeMaxSamples = maxSamples.coerceIn(1, MAX_FACE_SAMPLES)
+        val stepSec = max(1.0, totalSec.toDouble() / safeMaxSamples.toDouble())
         val sampleTimesSec = buildList {
             var t = 0.0
             val maxT = (durationMs / 1000.0).coerceAtLeast(0.0)
-            while (t <= maxT && size < MAX_FACE_SAMPLES) {
+            while (t <= maxT && size < safeMaxSamples) {
                 add(round2(t))
                 t += stepSec
             }
@@ -740,17 +770,22 @@ object AiVideoAnalyzer {
                     } finally {
                         if (!frame.isRecycled) frame.recycle()
                     }
-                    val primaryX = detectedFaces.maxByOrNull { it.areaFrac }?.centerX ?: 0.5f
-                    samples += FaceSample(timeSec = timeSec, centerX = primaryX, faces = detectedFaces)
+                    val primary = detectedFaces.maxByOrNull { it.areaFrac }
+                    samples += FaceSample(
+                        timeSec = timeSec,
+                        centerX = primary?.centerX ?: 0.5f,
+                        centerY = primary?.centerY ?: 0.5f,
+                        faces = detectedFaces
+                    )
                 } else {
-                    samples += FaceSample(timeSec = timeSec, centerX = 0.5f)
+                    samples += FaceSample(timeSec = timeSec, centerX = 0.5f, centerY = 0.5f)
                 }
                 onProgress((idx + 1).toFloat() / sampleTimesSec.size.toFloat())
             }
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
             if (samples.isEmpty()) {
-                samples += FaceSample(timeSec = 0.0, centerX = 0.5f)
+                samples += FaceSample(timeSec = 0.0, centerX = 0.5f, centerY = 0.5f)
             }
         } finally {
             runCatching { detector.close() }
@@ -758,6 +793,102 @@ object AiVideoAnalyzer {
         }
 
         return samples
+    }
+
+    private fun summarizeClipVisuals(clip: EditorClip, faceSamples: List<FaceSample>): String {
+        val orientation = when {
+            clip.width > clip.height * 1.15 -> "landscape"
+            clip.height > clip.width * 1.15 -> "portrait"
+            else -> "square"
+        }
+        val maxFaces = faceSamples.maxOfOrNull { it.faces.size } ?: 0
+        val faceDesc = when {
+            maxFaces >= 2 -> "${maxFaces} faces"
+            maxFaces == 1 -> "1 face"
+            else -> "no faces (B-roll/scenic)"
+        }
+        val retriever = MediaMetadataRetriever()
+        val lumaMotion = runCatching {
+            retriever.setDataSource(clip.effectivePlaybackPath)
+            val durUs = (clip.sourceDurationMs.coerceAtLeast(300L) * 1000L)
+            val f1 = extractScaledFrame(retriever, (durUs * 0.25).toLong(), maxWidth = 120)
+            val f2 = extractScaledFrame(retriever, (durUs * 0.75).toLong(), maxWidth = 120)
+            try {
+                if (f1 != null && f2 != null) {
+                    val l1 = computeAvgLuma(f1)
+                    val l2 = computeAvgLuma(f2)
+                    val avgLuma = (l1 + l2) * 0.5f
+                    val brightness = when {
+                        avgLuma < 0.28f -> "dark"
+                        avgLuma > 0.72f -> "bright"
+                        else -> "balanced"
+                    }
+                    val delta = computeFrameDiff(f1, f2)
+                    val motion = when {
+                        delta > 0.16f -> "high-motion"
+                        delta > 0.06f -> "moderate-motion"
+                        else -> "static"
+                    }
+                    "$brightness, $motion"
+                } else ""
+            } finally {
+                f1?.let { if (!it.isRecycled) it.recycle() }
+                f2?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }.getOrDefault("")
+        runCatching { retriever.release() }
+        return listOf(orientation, faceDesc, lumaMotion).filter { it.isNotBlank() }.joinToString(", ")
+    }
+
+    private fun computeAvgLuma(bitmap: Bitmap): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return 0.5f
+        val stepX = max(1, w / 24)
+        val stepY = max(1, h / 24)
+        var sum = 0.0
+        var count = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bitmap.getPixel(x, y)
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (count > 0) (sum / count).toFloat() else 0.5f
+    }
+
+    private fun computeFrameDiff(a: Bitmap, b: Bitmap): Float {
+        val w = min(a.width, b.width)
+        val h = min(a.height, b.height)
+        if (w <= 0 || h <= 0) return 0f
+        val stepX = max(1, w / 24)
+        val stepY = max(1, h / 24)
+        var diffSum = 0.0
+        var count = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val pa = a.getPixel(x, y)
+                val pb = b.getPixel(x, y)
+                val dr = kotlin.math.abs(((pa shr 16) and 0xFF) - ((pb shr 16) and 0xFF))
+                val dg = kotlin.math.abs(((pa shr 8) and 0xFF) - ((pb shr 8) and 0xFF))
+                val db = kotlin.math.abs((pa and 0xFF) - (pb and 0xFF))
+                diffSum += (dr + dg + db) / (3.0 * 255.0)
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (count > 0) (diffSum / count).toFloat() else 0f
     }
 
     private fun extractScaledFrame(
@@ -797,9 +928,14 @@ object AiVideoAnalyzer {
                     .map { face ->
                         val box = face.boundingBox
                         val cx = (box.exactCenterX() / bitmap.width.toFloat()).coerceIn(0f, 1f)
+                        val cy = (box.exactCenterY() / bitmap.height.toFloat()).coerceIn(0f, 1f)
                         val area = ((box.width().coerceAtLeast(1) * box.height().coerceAtLeast(1)).toFloat() / frameArea)
                             .coerceIn(0.001f, 1f)
-                        DetectedFace(centerX = round2(cx.toDouble()).toFloat(), areaFrac = area)
+                        DetectedFace(
+                            centerX = round2(cx.toDouble()).toFloat(),
+                            centerY = round2(cy.toDouble()).toFloat(),
+                            areaFrac = area
+                        )
                     }
                     .sortedBy { it.centerX }
                     .take(4)

@@ -129,7 +129,7 @@ object ApiKeyManager {
             AiProviderSettings(
                 selectedProvider = AiProvider.fromId(prefs[KEY_SELECTED_PROVIDER]),
                 configs = configs,
-                autoUseOfflineWhisper = prefs[KEY_AUTO_USE_OFFLINE_WHISPER] ?: true,
+                autoUseOfflineWhisper = prefs[KEY_AUTO_USE_OFFLINE_WHISPER] ?: false,
                 customEditingRules = prefs[KEY_CUSTOM_EDITING_RULES].orEmpty(),
                 previewPlanBeforeApply = prefs[KEY_PREVIEW_PLAN_BEFORE_APPLY] ?: false
             )

@@ -53,9 +53,9 @@ object OfflineWhisperManager {
     private const val NUM_DECODER_LAYERS = 4
     private const val NUM_HEADS = 6
     private const val HEAD_DIM = 64
-    private const val MAX_DECODE_TOKENS = 192
+    private const val MAX_DECODE_TOKENS = 384
     private const val CHUNK_OVERLAP_SEC = 1.0
-    private const val SILENCE_SKIP_DBFS = -46.0
+    private const val SILENCE_SKIP_DBFS = -54.0
 
     data class ModelArtifact(
         val fileName: String,
@@ -541,6 +541,11 @@ object OfflineWhisperManager {
         var bestIdx = WhisperAudioFrontend.TOKEN_EOT
         var bestVal = Float.NEGATIVE_INFINITY
         val recentCount = generated.takeLast(8).groupingBy { it }.eachCount()
+        val recentTsCount = generated.takeLast(6)
+            .filter { it >= WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN }
+            .groupingBy { it }
+            .eachCount()
+        val lastToken = generated.lastOrNull()
 
         for (i in logits.indices) {
             // Suppress <|notimestamps|> and <|startoftranscript|> during generation
@@ -549,6 +554,15 @@ object OfflineWhisperManager {
             val seen = recentCount[i] ?: 0
             if (seen >= 3 && i < WhisperAudioFrontend.TOKEN_EOT) {
                 score -= 2.5f * (seen - 2)
+            }
+            if (i in WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN..WhisperAudioFrontend.TOKEN_TIMESTAMP_END) {
+                val tsSeen = recentTsCount[i] ?: 0
+                if (tsSeen >= 2) {
+                    score -= 4.0f * (tsSeen - 1)
+                }
+                if (lastToken == i) {
+                    score -= 6.0f
+                }
             }
             if (score > bestVal) {
                 bestVal = score

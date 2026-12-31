@@ -22,12 +22,17 @@ import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
 import com.example.model.HslBandShift
 import com.example.model.Keyframe
+import com.example.model.TextAnimationStyle
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.pow
@@ -43,8 +48,14 @@ object EditorStorage {
         withContext(Dispatchers.IO) {
             val updated = project.copy(updatedAtMs = System.currentTimeMillis())
             val json = encodeProject(updated)
-            val file = File(draftsDir(context), "${updated.id}.json")
-            file.writeText(json.toString())
+            val dir = draftsDir(context)
+            val file = File(dir, "${updated.id}.json")
+            val tmpFile = File(dir, "${updated.id}.json.tmp")
+            tmpFile.writeText(json.toString())
+            if (!tmpFile.renameTo(file)) {
+                tmpFile.copyTo(file, overwrite = true)
+                runCatching { tmpFile.delete() }
+            }
         }
 
     suspend fun loadDraftSummaries(context: Context): List<EditorDraftSummary> =
@@ -95,12 +106,14 @@ object EditorStorage {
             val legacyKrypticCache = File(context.cacheDir, "kryptic").absolutePath
             val audioCache = File(context.cacheDir, "editor_audio").absolutePath
             val reversedCache = File(context.cacheDir, "editor_reversed").absolutePath
+            val proxyCache = File(context.cacheDir, "preview_proxies").absolutePath
             targetPaths.filter { path ->
                 path !in stillReferenced &&
                     (path.startsWith(editorClipsCache) ||
                         path.startsWith(legacyKrypticCache) ||
                         path.startsWith(audioCache) ||
-                        path.startsWith(reversedCache))
+                        path.startsWith(reversedCache) ||
+                        path.startsWith(proxyCache))
             }.forEach { orphanPath ->
                 runCatching { File(orphanPath).delete() }
             }
@@ -112,7 +125,7 @@ object EditorStorage {
         activeProject: EditorProject? = null
     ): Unit = withContext(Dispatchers.IO) {
         val referenced = collectAllReferencedMediaPaths(context, activeProject)
-        listOf("editor_clips", "editor_audio", "editor_reversed").forEach { subDir ->
+        listOf("editor_clips", "editor_audio", "editor_reversed", "preview_proxies").forEach { subDir ->
             val dir = File(context.cacheDir, subDir)
             if (dir.exists()) {
                 dir.listFiles()?.forEach { f ->
@@ -120,6 +133,26 @@ object EditorStorage {
                         runCatching { f.delete() }
                     }
                 }
+            }
+        }
+        val staleCutoffMs = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        listOf("editor_thumbs", "editor_waveforms").forEach { subDir ->
+            val dir = File(context.cacheDir, subDir)
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { entry ->
+                    if (entry.lastModified() < staleCutoffMs) {
+                        runCatching { entry.deleteRecursively() }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sha256Short(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return buildString(24) {
+            for (i in 0 until 12) {
+                append(((digest[i].toInt() and 0xFF) or 0x100).toString(16).substring(1))
             }
         }
     }
@@ -203,7 +236,7 @@ object EditorStorage {
         val safeCount = (requestedCount ?: (durationMs / 1100L).toInt()).coerceIn(6, 28)
 
         val thumbDir = context?.let { ctx ->
-            val sig = "${file.name}_${file.length()}_${file.lastModified()}_$safeCount".hashCode().toUInt().toString(16)
+            val sig = sha256Short("${file.absolutePath}_${file.length()}_${file.lastModified()}_$safeCount")
             File(ctx.cacheDir, "editor_thumbs/$sig")
         }
         if (thumbDir != null && thumbDir.exists()) {
@@ -275,7 +308,7 @@ object EditorStorage {
 
         val waveCacheFile = context?.let { ctx ->
             val dir = File(ctx.cacheDir, "editor_waveforms").apply { mkdirs() }
-            val sig = "${file.name}_${file.length()}_${file.lastModified()}_v3_$resolvedBuckets".hashCode().toUInt().toString(16)
+            val sig = sha256Short("${file.absolutePath}_${file.length()}_${file.lastModified()}_v4_$resolvedBuckets")
             File(dir, "$sig.wave")
         }
         if (waveCacheFile != null && waveCacheFile.exists()) {
@@ -285,9 +318,36 @@ object EditorStorage {
             if (cached != null && cached.size == resolvedBuckets) return@withContext cached
         }
 
+        val combined = extractWaveformViaMediaCodec(filePath, resolvedBuckets, fallbackDurationMs)
+            ?: (if (context != null) extractWaveformViaFfmpeg(context, filePath, resolvedBuckets) else null)
+            ?: return@withContext emptyList()
+
+        val nonZeroSorted = combined.filter { it > 0.002f }.sorted()
+        val refPeak = if (nonZeroSorted.isNotEmpty()) {
+            val p98Idx = ((nonZeroSorted.size - 1) * 0.98f).toInt().coerceIn(0, nonZeroSorted.lastIndex)
+            nonZeroSorted[p98Idx].coerceAtLeast(0.005f)
+        } else {
+            combined.maxOrNull()?.takeIf { it > 0.005f } ?: 1f
+        }
+        val result = combined.map { raw ->
+            val norm = (raw / refPeak).coerceIn(0f, 1f)
+            if (norm <= 0.004f) 0f
+            else norm.toDouble().pow(0.56).toFloat().coerceIn(0f, 1f)
+        }
+        if (waveCacheFile != null) {
+            runCatching { waveCacheFile.writeText(result.joinToString(",")) }
+        }
+        result
+    }
+
+    private fun extractWaveformViaMediaCodec(
+        filePath: String,
+        resolvedBuckets: Int,
+        fallbackDurationMs: Long
+    ): FloatArray? {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
-        try {
+        return try {
             extractor.setDataSource(filePath)
             var audioTrackIndex = -1
             var format: MediaFormat? = null
@@ -300,9 +360,9 @@ object EditorStorage {
                     break
                 }
             }
-            if (audioTrackIndex < 0 || format == null) return@withContext emptyList()
+            if (audioTrackIndex < 0 || format == null) return null
             extractor.selectTrack(audioTrackIndex)
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return@withContext emptyList()
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
             val formatDurationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                 format.getLong(MediaFormat.KEY_DURATION)
             } else 0L
@@ -327,40 +387,34 @@ object EditorStorage {
             var inputDone = false
             var outputDone = false
             var decodedFrames = 0
-
-            // Sequential advance up to ~24,000 audio frames (~8+ min full scan without skipping)
-            val approxTotalFrames = (durationUs / 21_333L).coerceAtLeast(1L)
-            val frameSkipStride = (approxTotalFrames / 24_000L).toInt().coerceAtLeast(1)
-            var inputPacketIndex = 0
+            var stallIterations = 0
             var iterations = 0
-            val maxIterations = 48_000
+            val maxIterations = 400_000
 
-            while (!outputDone && iterations < maxIterations) {
+            while (!outputDone && iterations < maxIterations && stallIterations < 2_500) {
                 iterations++
+                var progressed = false
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(2_500)
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
-                            while (frameSkipStride > 1 && inputPacketIndex % frameSkipStride != 0) {
-                                inputPacketIndex++
-                                if (!extractor.advance()) break
-                            }
                             val size = extractor.readSampleData(inBuf, 0)
                             if (size < 0) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
-                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                                inputPacketIndex++
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime.coerceAtLeast(0L), 0)
                                 extractor.advance()
                             }
+                            progressed = true
                         }
                     }
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 2_500)
                 if (outIdx >= 0) {
+                    progressed = true
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && bufferInfo.size > 0) {
                         val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
@@ -368,7 +422,6 @@ object EditorStorage {
                         val framesInBuf = (sampleCount / channelCount).coerceAtLeast(1)
                         val bufStartMs = bufferInfo.presentationTimeUs / 1_000.0
                         val bufDurationMs = (framesInBuf * 1_000.0) / sampleRate.toDouble()
-                        // Tight stride keeps sharp transients & short speech plosives accurate
                         val stride = max(1, sampleCount / 256)
                         val startPos = shortBuf.position()
                         val limitPos = shortBuf.limit()
@@ -390,34 +443,80 @@ object EditorStorage {
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true
                     }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    progressed = true
                 }
+                if (progressed) stallIterations = 0 else stallIterations++
             }
 
-            if (decodedFrames == 0) return@withContext emptyList()
-            val combined = FloatArray(resolvedBuckets)
-            for (i in 0 until resolvedBuckets) {
+            if (decodedFrames == 0) return null
+            FloatArray(resolvedBuckets) { i ->
                 val rms = if (bucketRmsCount[i] > 0) {
                     kotlin.math.sqrt(bucketRmsSum[i] / bucketRmsCount[i]).toFloat()
                 } else 0f
-                // Peak-weighted blend preserves sharp transients and quiet micro-beats
-                combined[i] = bucketMaxPeak[i] * 0.78f + rms * 0.22f
+                bucketMaxPeak[i] * 0.78f + rms * 0.22f
             }
-            val refPeak = combined.maxOrNull()?.takeIf { it > 0.005f } ?: 1f
-            val result = combined.map { raw ->
-                val norm = (raw / refPeak).coerceIn(0f, 1f)
-                if (norm <= 0.004f) 0f
-                else norm.toDouble().pow(0.56).toFloat().coerceIn(0f, 1f)
-            }
-            if (waveCacheFile != null) {
-                runCatching { waveCacheFile.writeText(result.joinToString(",")) }
-            }
-            result
         } catch (_: Throwable) {
-            emptyList()
+            null
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun extractWaveformViaFfmpeg(
+        context: Context,
+        filePath: String,
+        resolvedBuckets: Int
+    ): FloatArray? {
+        val tmpPcm = File(context.cacheDir, "editor_waveforms/tmp_${System.nanoTime()}.pcm")
+        return try {
+            MediaProcessor.ensureEngineInitialized()
+            val session = FFmpegKit.executeWithArguments(
+                arrayOf(
+                    "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", filePath,
+                    "-vn", "-ac", "1", "-ar", "4000",
+                    "-f", "s16le",
+                    tmpPcm.absolutePath
+                )
+            )
+            if (!ReturnCode.isSuccess(session.returnCode) || !tmpPcm.exists() || tmpPcm.length() < 4L) {
+                return null
+            }
+            val totalSamples = (tmpPcm.length() / 2L).coerceAtLeast(1L)
+            val bucketRmsSum = DoubleArray(resolvedBuckets)
+            val bucketRmsCount = IntArray(resolvedBuckets)
+            val bucketMaxPeak = FloatArray(resolvedBuckets)
+            val buf = ByteArray(16 * 1024)
+            var sampleIndex = 0L
+            tmpPcm.inputStream().use { ins ->
+                while (true) {
+                    val read = ins.read(buf)
+                    if (read <= 1) break
+                    val bb = ByteBuffer.wrap(buf, 0, read and 1.inv()).order(ByteOrder.LITTLE_ENDIAN)
+                    while (bb.remaining() >= 2) {
+                        val v = abs(bb.short.toInt()) / 32768f
+                        val bIdx = ((sampleIndex.toDouble() / totalSamples.toDouble()) * resolvedBuckets)
+                            .toInt().coerceIn(0, resolvedBuckets - 1)
+                        bucketRmsSum[bIdx] += (v * v).toDouble()
+                        bucketRmsCount[bIdx]++
+                        if (v > bucketMaxPeak[bIdx]) bucketMaxPeak[bIdx] = v
+                        sampleIndex++
+                    }
+                }
+            }
+            FloatArray(resolvedBuckets) { i ->
+                val rms = if (bucketRmsCount[i] > 0) {
+                    kotlin.math.sqrt(bucketRmsSum[i] / bucketRmsCount[i]).toFloat()
+                } else 0f
+                bucketMaxPeak[i] * 0.78f + rms * 0.22f
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { tmpPcm.delete() }
         }
     }
 
@@ -534,6 +633,7 @@ object EditorStorage {
                         })
                     }
                     put("highlightColorHex", t.highlightColorHex)
+                    put("animationStyle", t.animationStyle.id)
                     if (t.keyframes.isNotEmpty()) {
                         put("keyframes", encodeKeyframes(t.keyframes))
                     }
@@ -708,6 +808,9 @@ object EditorStorage {
                         }
                     },
                     highlightColorHex = t.optLong("highlightColorHex", 0xFFFFD54FL),
+                    animationStyle = TextAnimationStyle.fromId(
+                        t.optString("animationStyle", TextAnimationStyle.NONE.id)
+                    ),
                     keyframes = decodeKeyframes(t.optJSONObject("keyframes"))
                 )
             }
@@ -731,7 +834,7 @@ object EditorStorage {
                     trimStartMs = a.optLong("trimStartMs", 0L),
                     trimEndMs = a.optLong("trimEndMs", dur),
                     startOffsetMs = a.optLong("startOffsetMs"),
-                    volume = a.optDouble("volume", 0.85).toFloat(),
+                    volume = a.optDouble("volume", 1.0).toFloat(),
                     muted = a.optBoolean("muted", false),
                     fadeInMs = a.optLong("fadeInMs", 0L),
                     fadeOutMs = a.optLong("fadeOutMs", 0L),

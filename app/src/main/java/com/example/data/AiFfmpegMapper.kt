@@ -106,7 +106,7 @@ object AiFfmpegMapper {
         }
         val safeMusicPath = backgroundMusicPath?.takeIf { it.isNotBlank() }
         val hasMusic = safeMusicPath != null && plan.musicVolume > 0.005
-        val (outW, outH) = targetDimensions(plan.aspectRatio)
+        val (outW, outH) = targetDimensions(plan.aspectRatio, inputWidth, inputHeight)
 
         val args = mutableListOf(
             "-hide_banner",
@@ -122,13 +122,13 @@ object AiFfmpegMapper {
 
         val filterParts = mutableListOf<String>()
         val concatInputs = mutableListOf<String>()
-        val totalOutputSec = clips.sumOf { ((it.endSec - it.startSec).coerceAtLeast(0.25)) / it.speed.coerceIn(0.5, 2.0) }
+        val totalOutputSec = clips.sumOf { ((it.endSec - it.startSec).coerceAtLeast(0.25)) / it.speed.coerceIn(0.25, 4.0) }
         val voiceGain = plan.voiceGain.coerceIn(0.5, 1.5)
 
         clips.forEachIndexed { idx, clip ->
             val start = fmt3(clip.startSec.coerceAtLeast(0.0))
             val end = fmt3(clip.endSec.coerceAtLeast(clip.startSec + 0.25))
-            val speed = clip.speed.coerceIn(0.5, 2.0)
+            val speed = clip.speed.coerceIn(0.25, 4.0)
             val setPtsFactor = fmt4(1.0 / speed)
             val clipOutDurSec = ((clip.endSec - clip.startSec).coerceAtLeast(0.25)) / speed
 
@@ -420,12 +420,24 @@ object AiFfmpegMapper {
                     "crop=iw:iw*9/16:0:(ih-iw*9/16)*0.5"
                 }
             }
-            else -> {
-                if (srcRatio > 9.0 / 16.0 + 0.01) {
-                    "crop=ih*9/16:ih:(iw-ih*9/16)*${fmt4(cx)}:0"
+            "4:5" -> {
+                val targetRatio = 4.0 / 5.0
+                if (srcRatio > targetRatio + 0.01) {
+                    "crop=ih*4/5:ih:(iw-ih*4/5)*${fmt4(cx)}:0"
                 } else {
-                    "crop=iw:iw*16/9:0:(ih-iw*16/9)*0.5"
+                    "crop=iw:iw*5/4:0:(ih-iw*5/4)*0.5"
                 }
+            }
+            "4:3" -> {
+                val targetRatio = 4.0 / 3.0
+                if (srcRatio > targetRatio + 0.01) {
+                    "crop=ih*4/3:ih:(iw-ih*4/3)*${fmt4(cx)}:0"
+                } else {
+                    "crop=iw:iw*3/4:0:(ih-iw*3/4)*0.5"
+                }
+            }
+            else -> {
+                "null"
             }
         }
     }
@@ -551,10 +563,20 @@ object AiFfmpegMapper {
             .replace("[", "\\[")
             .replace("]", "\\]")
 
-    private fun targetDimensions(aspectRatio: String): Pair<Int, Int> = when (aspectRatio) {
+    private fun targetDimensions(aspectRatio: String, srcWidth: Int, srcHeight: Int): Pair<Int, Int> = when (aspectRatio) {
+        "9:16" -> 1080 to 1920
         "16:9" -> 1920 to 1080
         "1:1" -> 1080 to 1080
-        else -> 1080 to 1920
+        "4:5" -> 1080 to 1350
+        "4:3" -> 1440 to 1080
+        else -> {
+            val safeW = srcWidth.coerceAtLeast(240)
+            val safeH = srcHeight.coerceAtLeast(240)
+            val scale = minOf(1.0, 1920.0 / maxOf(safeW, safeH).toDouble())
+            val w = (((safeW * scale).toInt() / 2) * 2).coerceAtLeast(240)
+            val h = (((safeH * scale).toInt() / 2) * 2).coerceAtLeast(240)
+            w to h
+        }
     }
 
     private fun fmt2(value: Double): String = String.format(Locale.US, "%.2f", value)

@@ -1137,8 +1137,8 @@ fun KrypticAiMagicBottomSheet(
     onConfirmPendingPlan: () -> Unit = {},
     onDismissPendingPlan: () -> Unit = {}
 ) {
-    var promptText by remember { mutableStateOf(AiMagicPreset.VIRAL_REEL.prompt) }
-    var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(AiMagicPreset.VIRAL_REEL) }
+    var promptText by remember { mutableStateOf("") }
+    var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(null) }
     val isRunning = editState is AiMagicEditState.Running
     val latestIsRunning by rememberUpdatedState(isRunning)
     val sheetState = rememberModalBottomSheetState(
@@ -1304,6 +1304,14 @@ fun KrypticAiMagicBottomSheet(
                     .testTag("ai_magic_prompt_input")
             )
 
+            if (selectedPreset == AiMagicPreset.VIRAL_REEL) {
+                Text(
+                    text = "Tip: Viral 9:16 builds a fresh vertical edit and may replace current cuts. Turn on \"Preview plan before applying\" or use Undo anytime.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusAmber
+                )
+            }
+
             // Grouped Options card
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1425,6 +1433,42 @@ fun KrypticAiMagicBottomSheet(
                             enabled = !isRunning,
                             onCheckedChange = onTogglePreviewBeforeApply,
                             modifier = Modifier.testTag("ai_preview_plan_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+
+                    // Strip metadata toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Strip metadata on export",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Remove location, EXIF & device info from final video",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = stripMetadata,
+                            enabled = !isRunning,
+                            onCheckedChange = onToggleStripMetadata,
+                            modifier = Modifier.testTag("ai_strip_metadata_switch")
                         )
                     }
 
@@ -1964,6 +2008,11 @@ fun KrypticAiSubtitlesBottomSheet(
                     }
                 }
                 else -> {
+                    val willUseOffline = whisperReady && (
+                        providerSettings.autoUseOfflineWhisper ||
+                            !providerSettings.hasActiveKey ||
+                            !activeProvider.supportsAudioUpload
+                        )
                     Button(
                         onClick = onGenerateSubtitles,
                         enabled = canRunSubtitles,
@@ -1977,9 +2026,9 @@ fun KrypticAiSubtitlesBottomSheet(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = when {
-                                subtitleScope == AiSubtitleScope.ALL_SPEAKING_CLIPS && whisperReady -> "Generate Subtitles (Offline)"
                                 cachedSrtInfo != null && !forceRetranscribe -> "Load Saved Subtitles"
-                                else -> "Generate Subtitles"
+                                willUseOffline -> "Generate Subtitles (Offline)"
+                                else -> "Generate Subtitles (${activeProvider.displayName.substringBefore(" (")})"
                             },
                             fontWeight = FontWeight.Bold
                         )
