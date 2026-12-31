@@ -66,10 +66,40 @@ enum class AiProvider(
         id = "groq",
         displayName = "Groq (Ultra-Fast)",
         baseUrl = "https://api.groq.com/openai/v1",
-        defaultModelId = "llama-3.3-70b-versatile",
+        defaultModelId = "auto",
         keyPortalUrl = "https://console.groq.com/keys",
         keyPortalLabel = "Get free key at console.groq.com/keys",
         keyPlaceholder = "gsk_…",
+        supportsAudioUpload = true
+    ),
+    CLOUDFLARE(
+        id = "cloudflare",
+        displayName = "Cloudflare Workers AI",
+        baseUrl = "https://api.cloudflare.com/client/v4",
+        defaultModelId = "auto",
+        keyPortalUrl = "https://dash.cloudflare.com/profile/api-tokens",
+        keyPortalLabel = "Free ~214 min/day · Get token at dash.cloudflare.com",
+        keyPlaceholder = "Cloudflare API Token…",
+        supportsAudioUpload = true
+    ),
+    HUGGINGFACE(
+        id = "huggingface",
+        displayName = "Hugging Face Inference",
+        baseUrl = "https://router.huggingface.co/v1",
+        defaultModelId = "auto",
+        keyPortalUrl = "https://huggingface.co/settings/tokens",
+        keyPortalLabel = "Free monthly credits · Get token at huggingface.co/settings/tokens",
+        keyPlaceholder = "hf_…",
+        supportsAudioUpload = true
+    ),
+    VERCEL_AI(
+        id = "vercel",
+        displayName = "Vercel AI Gateway",
+        baseUrl = "https://ai-gateway.vercel.sh/v1",
+        defaultModelId = "auto",
+        keyPortalUrl = "https://vercel.com/dashboard/ai-gateway",
+        keyPortalLabel = "Free $5 credits/30d · Get key at vercel.com/dashboard/ai-gateway",
+        keyPlaceholder = "vck_…",
         supportsAudioUpload = true
     ),
     CUSTOM(
@@ -84,14 +114,27 @@ enum class AiProvider(
     );
 
     val isOpenAiCompatible: Boolean
-        get() = this == OPENAI || this == OPENCODE || this == OPENROUTER || this == GROQ || this == CUSTOM
+        get() = this == OPENAI || this == OPENCODE || this == OPENROUTER ||
+            this == GROQ || this == CLOUDFLARE || this == HUGGINGFACE ||
+            this == VERCEL_AI || this == CUSTOM
 
     val usesWhisperTranscription: Boolean
-        get() = this == OPENAI || this == GROQ
+        get() = this == OPENAI || this == GROQ || this == CLOUDFLARE ||
+            this == HUGGINGFACE || this == VERCEL_AI
+
+    val requiresAccountId: Boolean
+        get() = this == CLOUDFLARE
 
     companion object {
         fun fromId(id: String?): AiProvider =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: GEMINI
+
+        fun extractCloudflareAccountId(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val fromUrl = Regex("""/accounts/([a-zA-Z0-9_-]+)""").find(trimmed)?.groupValues?.getOrNull(1)
+            val candidate = (fromUrl ?: trimmed).trim().trimEnd('/')
+            return candidate.takeIf { it.isNotEmpty() && !it.contains("http", ignoreCase = true) && !it.contains("/") }
+        }
     }
 }
 
@@ -117,11 +160,22 @@ data class AiProviderSettings(
     fun modelIdFor(provider: AiProvider): String =
         entryFor(provider).modelId.ifBlank { provider.defaultModelId }
 
-    fun baseUrlFor(provider: AiProvider): String {
-        val raw = if (provider == AiProvider.CUSTOM) {
-            entryFor(provider).customBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: provider.baseUrl
+    fun accountIdFor(provider: AiProvider): String? =
+        if (provider == AiProvider.CLOUDFLARE) {
+            AiProvider.extractCloudflareAccountId(entryFor(provider).customBaseUrl)
         } else {
-            provider.baseUrl
+            null
+        }
+
+    fun baseUrlFor(provider: AiProvider): String {
+        val raw = when (provider) {
+            AiProvider.CUSTOM -> entryFor(provider).customBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: provider.baseUrl
+            AiProvider.CLOUDFLARE -> {
+                val accountId = AiProvider.extractCloudflareAccountId(entryFor(provider).customBaseUrl)
+                if (accountId != null) "${provider.baseUrl.trimEnd('/')}/accounts/$accountId/ai/v1"
+                else provider.baseUrl
+            }
+            else -> provider.baseUrl
         }
         return raw.trimEnd('/')
     }

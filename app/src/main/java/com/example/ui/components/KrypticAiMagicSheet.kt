@@ -95,16 +95,24 @@ fun KrypticAiApiKeyDialog(
     var providerMenuExpanded by remember { mutableStateOf(false) }
     var keyInput by remember(selectedProvider) { mutableStateOf("") }
     var customBaseUrlInput by remember(selectedProvider, settings) {
-        mutableStateOf(settings.baseUrlFor(AiProvider.CUSTOM))
+        mutableStateOf(
+            when (selectedProvider) {
+                AiProvider.CLOUDFLARE -> settings.accountIdFor(AiProvider.CLOUDFLARE).orEmpty()
+                else -> settings.baseUrlFor(AiProvider.CUSTOM)
+            }
+        )
     }
     var showKeyText by remember { mutableStateOf(false) }
 
     val hasKeyForSelected = settings.hasKeyFor(selectedProvider)
     val hintForSelected = settings.hintFor(selectedProvider)
     val isTesting = verificationState is AiKeyVerificationState.Testing
-    val isCustomValid = selectedProvider != AiProvider.CUSTOM ||
-        customBaseUrlInput.trim().startsWith("http://") ||
-        customBaseUrlInput.trim().startsWith("https://")
+    val isCustomValid = when (selectedProvider) {
+        AiProvider.CUSTOM -> customBaseUrlInput.trim().startsWith("http://") ||
+            customBaseUrlInput.trim().startsWith("https://")
+        AiProvider.CLOUDFLARE -> AiProvider.extractCloudflareAccountId(customBaseUrlInput) != null
+        else -> true
+    }
     val canVerifyAndSave = !isTesting && (keyInput.isNotBlank() || hasKeyForSelected) && isCustomValid
 
     AlertDialog(
@@ -131,7 +139,7 @@ fun KrypticAiApiKeyDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                // 7-Provider Dropdown Selector
+                // 10-Provider Dropdown Selector
                 ExposedDropdownMenuBox(
                     expanded = providerMenuExpanded && !isTesting,
                     onExpandedChange = { if (!isTesting) providerMenuExpanded = it },
@@ -158,6 +166,20 @@ fun KrypticAiApiKeyDialog(
                     ) {
                         AiProvider.entries.forEach { provider ->
                             val hasProviderKey = settings.hasKeyFor(provider)
+                            val freeTierHint = when (provider) {
+                                AiProvider.GROQ -> "Free ~2h audio/day"
+                                AiProvider.CLOUDFLARE -> "Free ~214 min audio/day"
+                                AiProvider.HUGGINGFACE -> "Free monthly credits"
+                                AiProvider.VERCEL_AI -> "Free $5 credits/30d"
+                                AiProvider.GEMINI -> "Free tier available"
+                                else -> null
+                            }
+                            val subtitle = when {
+                                hasProviderKey && freeTierHint != null -> "Key saved · $freeTierHint"
+                                hasProviderKey -> "Key saved"
+                                freeTierHint != null -> freeTierHint
+                                else -> "Tap to configure"
+                            }
                             DropdownMenuItem(
                                 text = {
                                     Column {
@@ -168,7 +190,7 @@ fun KrypticAiApiKeyDialog(
                                             )
                                         )
                                         Text(
-                                            text = if (hasProviderKey) "Key saved" else "Tap to configure",
+                                            text = subtitle,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (hasProviderKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -226,6 +248,22 @@ fun KrypticAiApiKeyDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("ai_custom_base_url_input")
+                    )
+                } else if (selectedProvider == AiProvider.CLOUDFLARE) {
+                    OutlinedTextField(
+                        value = customBaseUrlInput,
+                        onValueChange = {
+                            customBaseUrlInput = it.trim()
+                            onResetVerification()
+                        },
+                        enabled = !isTesting,
+                        label = { Text("Cloudflare Account ID") },
+                        placeholder = { Text("32-char ID from dash.cloudflare.com") },
+                        supportingText = { Text("Find it in your Cloudflare dashboard URL or Overview sidebar.") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_cloudflare_account_id_input")
                     )
                 }
 
@@ -398,9 +436,12 @@ fun KrypticAiApiKeyDialog(
                 enabled = canVerifyAndSave,
                 onClick = {
                     val effectiveKey = keyInput.trim().ifEmpty { null }
-                    val effectiveBaseUrl = if (selectedProvider == AiProvider.CUSTOM) {
-                        customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
-                    } else null
+                    val effectiveBaseUrl = when (selectedProvider) {
+                        AiProvider.CUSTOM -> customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
+                        AiProvider.CLOUDFLARE -> AiProvider.extractCloudflareAccountId(customBaseUrlInput)
+                            ?: customBaseUrlInput.trim()
+                        else -> null
+                    }
                     onVerifyAndSaveConfig(selectedProvider, effectiveKey, "", effectiveBaseUrl)
                 },
                 modifier = Modifier.testTag("gemini_api_key_save_button")

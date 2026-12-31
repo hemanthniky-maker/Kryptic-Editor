@@ -47,11 +47,34 @@ object AiDirectorService {
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash"
     )
+    private val FALLBACK_GROQ_CHAT_MODELS = listOf(
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant"
+    )
+    private val FALLBACK_CLOUDFLARE_CHAT_MODELS = listOf(
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/meta/llama-3.1-8b-instruct-fast",
+        "@cf/meta/llama-3.1-8b-instruct"
+    )
+    private val FALLBACK_HUGGINGFACE_CHAT_MODELS = listOf(
+        "meta-llama/Llama-3.3-70B-Instruct",
+        "Qwen/Qwen2.5-72B-Instruct",
+        "meta-llama/Llama-3.1-8B-Instruct"
+    )
+    private val FALLBACK_VERCEL_CHAT_MODELS = listOf(
+        "openai/gpt-4o-mini",
+        "google/gemini-2.5-flash",
+        "anthropic/claude-3-5-haiku-latest"
+    )
     private val geminiModelCache = ConcurrentHashMap<Int, List<String>>()
+    private val openAiCompatibleModelCache = ConcurrentHashMap<String, List<String>>()
     private val versionRegex = Regex("""(?:gemini|helium)[-_]?(\d+)(?:\.(\d+))?""", RegexOption.IGNORE_CASE)
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val mp3MediaType = "audio/mpeg".toMediaType()
+    private val octetStreamMediaType = "application/octet-stream".toMediaType()
     private val validAspectRatios = setOf("9:16", "16:9", "1:1")
     private val validColorPresets = setOf("warm_vintage", "teal_orange", "bw_contrast", "none")
 
@@ -107,10 +130,19 @@ Rules:
     }
 
     fun resolveBaseUrl(provider: AiProvider, customBaseUrl: String? = null): String {
-        val raw = if (provider == AiProvider.CUSTOM) {
-            customBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: provider.baseUrl
-        } else {
-            provider.baseUrl
+        val raw = when (provider) {
+            AiProvider.CUSTOM -> customBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: provider.baseUrl
+            AiProvider.CLOUDFLARE -> {
+                val trimmed = customBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
+                if (trimmed != null && trimmed.contains("/ai/v1", ignoreCase = true)) {
+                    trimmed
+                } else {
+                    val accountId = AiProvider.extractCloudflareAccountId(trimmed)
+                    if (accountId != null) "${provider.baseUrl.trimEnd('/')}/accounts/$accountId/ai/v1"
+                    else provider.baseUrl
+                }
+            }
+            else -> provider.baseUrl
         }
         return raw.trimEnd('/')
     }
@@ -125,6 +157,13 @@ Rules:
         if (cleanedKey.isEmpty()) {
             return@withContext Result.failure(
                 IllegalArgumentException("Please enter your ${provider.displayName} API key.")
+            )
+        }
+        if (provider == AiProvider.CLOUDFLARE &&
+            AiProvider.extractCloudflareAccountId(customBaseUrl) == null
+        ) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Enter your Cloudflare Account ID to connect Workers AI.")
             )
         }
         val baseUrl = resolveBaseUrl(provider, customBaseUrl)
@@ -146,14 +185,27 @@ Rules:
                 verifyClient.newCall(probeReq).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
-                        if (provider == AiProvider.GEMINI) {
-                            val ranked = rankAvailableGeminiModels(body)
-                            if (ranked.isNotEmpty()) {
-                                geminiModelCache[cleanedKey.hashCode()] = ranked
+                        when (provider) {
+                            AiProvider.GEMINI -> {
+                                val ranked = rankAvailableGeminiModels(body)
+                                if (ranked.isNotEmpty()) {
+                                    geminiModelCache[cleanedKey.hashCode()] = ranked
+                                }
                             }
-                        } else if (provider == AiProvider.OPENAI) {
-                            // OpenAI GET /v1/models succeeds even with $0 API credits; probe 1-token quota status cleanly.
-                            verifyOpenAiQuotaAfterModelsCheck(baseUrl, cleanedKey, resolvedModel)
+                            AiProvider.GROQ,
+                            AiProvider.HUGGINGFACE,
+                            AiProvider.VERCEL_AI,
+                            AiProvider.CLOUDFLARE -> {
+                                val ranked = rankOpenAiCompatibleChatModels(provider, body)
+                                if (ranked.isNotEmpty()) {
+                                    openAiCompatibleModelCache[modelCacheKey(provider, cleanedKey, baseUrl)] = ranked
+                                }
+                            }
+                            AiProvider.OPENAI -> {
+                                // OpenAI GET /v1/models succeeds even with $0 API credits; probe 1-token quota status cleanly.
+                                verifyOpenAiQuotaAfterModelsCheck(baseUrl, cleanedKey, resolvedModel)
+                            }
+                            else -> Unit
                         }
                         return@runCatching "Verified & Connected (${provider.displayName})"
                     }
@@ -248,6 +300,19 @@ Rules:
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .get()
                 .build()
+            AiProvider.CLOUDFLARE -> {
+                val accountId = AiProvider.extractCloudflareAccountId(cleanBase)
+                val url = if (accountId != null) {
+                    "${AiProvider.CLOUDFLARE.baseUrl.trimEnd('/')}/accounts/$accountId/ai/models/search?per_page=100"
+                } else {
+                    "$cleanBase/models"
+                }
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $apiKey")
+                    .get()
+                    .build()
+            }
             else -> Request.Builder()
                 .url("$cleanBase/models")
                 .header("Authorization", "Bearer $apiKey")
@@ -360,6 +425,9 @@ Rules:
             )
             AiProvider.OPENAI,
             AiProvider.GROQ,
+            AiProvider.CLOUDFLARE,
+            AiProvider.HUGGINGFACE,
+            AiProvider.VERCEL_AI,
             AiProvider.OPENROUTER,
             AiProvider.CUSTOM -> generateWithOpenAiCompatibleProvider(
                 provider = provider,
@@ -563,6 +631,110 @@ Rules:
         return null
     }
 
+    private fun modelCacheKey(provider: AiProvider, apiKey: String, baseUrl: String): String =
+        "${provider.id}:${apiKey.hashCode()}:${baseUrl.trimEnd('/')}"
+
+    private fun fallbackChatModelsFor(provider: AiProvider): List<String> = when (provider) {
+        AiProvider.GROQ -> FALLBACK_GROQ_CHAT_MODELS
+        AiProvider.CLOUDFLARE -> FALLBACK_CLOUDFLARE_CHAT_MODELS
+        AiProvider.HUGGINGFACE -> FALLBACK_HUGGINGFACE_CHAT_MODELS
+        AiProvider.VERCEL_AI -> FALLBACK_VERCEL_CHAT_MODELS
+        else -> listOf(provider.defaultModelId).filter { it.isNotBlank() && !it.equals("auto", ignoreCase = true) }
+    }
+
+    internal fun rankOpenAiCompatibleChatModels(provider: AiProvider, listModelsBody: String): List<String> = runCatching {
+        val root = jsonCodec.parseToJsonElement(listModelsBody).jsonObject
+        val arr = (root["data"] ?: root["result"])?.jsonArray ?: return@runCatching emptyList()
+        val excludedTokens = listOf(
+            "whisper", "tts", "audio", "speech", "transcrib", "embed", "rerank",
+            "guard", "moderation", "safety", "safeguard", "playai", "orpheus",
+            "image", "flux", "diffusion", "sdxl", "bge-", "distil-whisper",
+            "compound-beta", "compound", "deberta", "bert", "clip", "vision-preview"
+        )
+        val rawIds = arr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val active = obj["active"]?.jsonPrimitive?.contentOrNull?.equals("false", ignoreCase = true) == true
+            if (active) return@mapNotNull null
+            val id = (obj["id"] ?: obj["name"])?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val lower = id.lowercase(Locale.US)
+            if (excludedTokens.any { lower.contains(it) }) return@mapNotNull null
+            if (provider == AiProvider.CLOUDFLARE && !lower.startsWith("@cf/")) return@mapNotNull null
+            id
+        }.distinct()
+
+        rawIds.sortedByDescending { scoreOpenAiChatCandidate(provider, it) }
+    }.getOrDefault(emptyList())
+
+    private fun scoreOpenAiChatCandidate(provider: AiProvider, modelId: String): Long {
+        val lower = modelId.lowercase(Locale.US)
+        var score = 0L
+        when (provider) {
+            AiProvider.GROQ -> {
+                if (lower.contains("gpt-oss-120b")) score += 5000
+                if (lower.contains("llama-3.3-70b")) score += 4800
+                if (lower.contains("gpt-oss-20b")) score += 4600
+                if (lower.contains("qwen") && lower.contains("32b")) score += 4300
+                if (lower.contains("llama-4")) score += 4200
+                if (lower.contains("llama-3.1-8b-instant")) score += 3900
+                if (lower.contains("mixtral")) score += 3500
+                if (lower.contains("gemma")) score += 3200
+                if (lower.contains("preview")) score -= 250
+            }
+            AiProvider.CLOUDFLARE -> {
+                if (lower.contains("llama-3.3-70b-instruct")) score += 5000
+                if (lower.contains("llama-3.1-8b-instruct-fast")) score += 4600
+                if (lower.contains("llama-3.1-8b-instruct")) score += 4400
+                if (lower.contains("qwen") && lower.contains("instruct")) score += 4100
+                if (lower.contains("instruct")) score += 1000
+            }
+            AiProvider.HUGGINGFACE -> {
+                if (lower.contains("llama-3.3-70b-instruct")) score += 5000
+                if (lower.contains("qwen2.5-72b-instruct")) score += 4800
+                if (lower.contains("llama-3.1-8b-instruct")) score += 4400
+                if (lower.contains("instruct")) score += 800
+            }
+            AiProvider.VERCEL_AI -> {
+                if (lower == "openai/gpt-4o-mini") score += 5000
+                if (lower == "google/gemini-2.5-flash") score += 4900
+                if (lower.contains("gemini-2.5-flash-lite")) score += 4700
+                if (lower.contains("claude") && lower.contains("haiku")) score += 4500
+                if (lower.contains("gpt-4.1-mini")) score += 4400
+                if (lower.contains("flash") || lower.contains("mini")) score += 500
+            }
+            else -> Unit
+        }
+        return score
+    }
+
+    private fun discoverOpenAiCompatibleChatModels(
+        provider: AiProvider,
+        baseUrl: String,
+        apiKey: String
+    ): List<String> = runCatching {
+        val req = buildVerificationModelsRequest(provider, baseUrl, apiKey)
+        verifyClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use emptyList()
+            rankOpenAiCompatibleChatModels(provider, resp.body?.string().orEmpty())
+        }
+    }.getOrDefault(emptyList())
+
+    private fun isModelUnavailableError(attempt: GenerateAttempt): Boolean {
+        if (attempt.httpCode == 404) return true
+        if (attempt.httpCode == 400) {
+            val msg = attempt.errorMessage.orEmpty().lowercase(Locale.US)
+            return msg.contains("model") && (
+                msg.contains("not found") ||
+                    msg.contains("does not exist") ||
+                    msg.contains("decommission") ||
+                    msg.contains("deprecated") ||
+                    msg.contains("unsupported") ||
+                    msg.contains("invalid")
+                )
+        }
+        return false
+    }
+
     private suspend fun generateWithOpenAiCompatibleProvider(
         provider: AiProvider,
         baseUrl: String,
@@ -575,16 +747,14 @@ Rules:
         onTranscriptGenerated: (suspend (captions: List<AiCaptionPlan>, speakerCount: Int) -> Unit)? = null,
         onStageProgress: ((Float, String) -> Unit)? = null
     ): Result<AiEditPlan> = runCatching {
-        val modelId = customModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
-            ?: provider.defaultModelId
         var enrichedAnalysis = analysis
 
-        // For OpenAI and Groq, transcribe the extracted MP3 audio with word-level timestamps once & cache to SRT
+        // For OpenAI, Groq, Cloudflare, Hugging Face, and Vercel AI Gateway, transcribe audio once & cache to SRT
         if (provider.usesWhisperTranscription && analysis.spokenTranscript.isNullOrBlank()) {
             val mp3Bytes = analysis.audioMp3Bytes
             if (mp3Bytes != null && mp3Bytes.isNotEmpty()) {
                 onStageProgress?.invoke(0.65f, "Transcribing word-level captions…")
-                var whisperOutcome = transcribeViaWhisperEndpoint(
+                var whisperOutcome = transcribeAudioForProvider(
                     provider = provider,
                     baseUrl = baseUrl,
                     apiKey = apiKey,
@@ -592,7 +762,7 @@ Rules:
                 )
                 if (!whisperOutcome.succeeded && whisperOutcome.httpCode == 429 && !whisperOutcome.isQuotaExhausted) {
                     delay(computeRetryDelayMs(whisperOutcome.retryAfterSec, attemptIndex = 0))
-                    whisperOutcome = transcribeViaWhisperEndpoint(
+                    whisperOutcome = transcribeAudioForProvider(
                         provider = provider,
                         baseUrl = baseUrl,
                         apiKey = apiKey,
@@ -624,41 +794,78 @@ Rules:
             }
         }
 
+        val explicitOverride = customModelId?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+        val shouldDiscover = provider == AiProvider.GROQ ||
+            provider == AiProvider.CLOUDFLARE ||
+            provider == AiProvider.HUGGINGFACE ||
+            provider == AiProvider.VERCEL_AI
+        val candidates = if (shouldDiscover) {
+            val cacheKey = modelCacheKey(provider, apiKey, baseUrl)
+            val discovered = openAiCompatibleModelCache[cacheKey]?.takeIf { it.isNotEmpty() }
+                ?: discoverOpenAiCompatibleChatModels(provider, baseUrl, apiKey).also { found ->
+                    if (found.isNotEmpty()) openAiCompatibleModelCache[cacheKey] = found
+                }
+            buildList {
+                discovered.forEach { if (it !in this) add(it) }
+                if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
+                fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+            }
+        } else {
+            listOf(explicitOverride ?: provider.defaultModelId)
+        }
+
         onStageProgress?.invoke(0.80f, "Directing edit with ${provider.displayName}…")
         val allowCaptions = !enrichedAnalysis.spokenTranscript.isNullOrBlank()
-        var attempt = callOpenAiCompatibleChatWithRetry(
-            provider = provider,
-            baseUrl = baseUrl,
-            modelId = modelId,
-            apiKey = apiKey,
-            manualText = manualText,
-            userPrompt = userPrompt,
-            analysis = enrichedAnalysis,
-            hasBackgroundMusic = hasBackgroundMusic,
-            includeJsonResponseFormat = true
-        )
-        // Some third-party OpenAI-compatible servers reject response_format=json_object with HTTP 400; retry cleanly
-        if (!attempt.succeeded && attempt.httpCode == 400) {
-            attempt = callOpenAiCompatibleChatWithRetry(
+        var lastAttempt: GenerateAttempt? = null
+
+        for (candidateModel in candidates.take(6)) {
+            var attempt = callOpenAiCompatibleChatWithRetry(
                 provider = provider,
                 baseUrl = baseUrl,
-                modelId = modelId,
+                modelId = candidateModel,
                 apiKey = apiKey,
                 manualText = manualText,
                 userPrompt = userPrompt,
                 analysis = enrichedAnalysis,
                 hasBackgroundMusic = hasBackgroundMusic,
-                includeJsonResponseFormat = false
+                includeJsonResponseFormat = true
             )
+            // Some third-party OpenAI-compatible servers reject response_format=json_object with HTTP 400; retry cleanly
+            if (!attempt.succeeded && attempt.httpCode == 400 && !isModelUnavailableError(attempt)) {
+                attempt = callOpenAiCompatibleChatWithRetry(
+                    provider = provider,
+                    baseUrl = baseUrl,
+                    modelId = candidateModel,
+                    apiKey = apiKey,
+                    manualText = manualText,
+                    userPrompt = userPrompt,
+                    analysis = enrichedAnalysis,
+                    hasBackgroundMusic = hasBackgroundMusic,
+                    includeJsonResponseFormat = false
+                )
+            }
+            if (attempt.succeeded) {
+                return@runCatching parseAndSanitizePlan(
+                    rawPlanJson = attempt.candidateText!!,
+                    videoDurationSec = enrichedAnalysis.durationSec,
+                    hasBackgroundMusic = hasBackgroundMusic,
+                    allowCaptions = allowCaptions
+                )
+            }
+            lastAttempt = attempt
+            if (attempt.httpCode == 401 || attempt.httpCode == 403 || (attempt.httpCode == 429 && attempt.isQuotaExhausted)) {
+                break
+            }
+            // Rotate to the next active model on deprecated/unavailable model errors (e.g., Groq 404)
+            if (shouldDiscover && (isModelUnavailableError(attempt) || attempt.isTimeout)) {
+                continue
+            }
+            break
         }
-        if (!attempt.succeeded) {
-            throw IOException(attempt.errorMessage ?: "${provider.displayName} error (HTTP ${attempt.httpCode}).")
-        }
-        parseAndSanitizePlan(
-            rawPlanJson = attempt.candidateText!!,
-            videoDurationSec = enrichedAnalysis.durationSec,
-            hasBackgroundMusic = hasBackgroundMusic,
-            allowCaptions = allowCaptions
+
+        throw IOException(
+            lastAttempt?.errorMessage ?: "${provider.displayName} error (HTTP ${lastAttempt?.httpCode ?: -1})."
         )
     }
 
@@ -878,9 +1085,11 @@ Rules:
         baseUrl: String,
         apiKey: String,
         mp3Bytes: ByteArray,
-        includeWordTimestamps: Boolean = true
+        includeWordTimestamps: Boolean = true,
+        whisperModelOverride: String? = null
     ): Request {
-        val whisperModel = if (provider == AiProvider.GROQ) "whisper-large-v3-turbo" else "whisper-1"
+        val whisperModel = whisperModelOverride
+            ?: if (provider == AiProvider.GROQ) "whisper-large-v3-turbo" else "whisper-1"
         val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", "audio.mp3", mp3Bytes.toRequestBody(mp3MediaType))
@@ -902,6 +1111,71 @@ Rules:
             .build()
     }
 
+    internal fun buildCloudflareWhisperRequest(
+        accountId: String,
+        apiKey: String,
+        modelId: String,
+        mp3Bytes: ByteArray,
+        useJsonByteArray: Boolean = false
+    ): Request {
+        val url = "${AiProvider.CLOUDFLARE.baseUrl.trimEnd('/')}/accounts/$accountId/ai/run/$modelId"
+        val body = if (useJsonByteArray) {
+            val payload = buildJsonObject {
+                put("audio", buildJsonArray {
+                    for (b in mp3Bytes) add(JsonPrimitive(b.toInt() and 0xFF))
+                })
+            }.toString()
+            payload.toRequestBody(jsonMediaType)
+        } else {
+            mp3Bytes.toRequestBody(octetStreamMediaType)
+        }
+        return Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .post(body)
+            .build()
+    }
+
+    internal fun buildHuggingFaceWhisperRequest(
+        apiKey: String,
+        modelId: String,
+        mp3Bytes: ByteArray
+    ): Request {
+        val b64 = java.util.Base64.getEncoder().encodeToString(mp3Bytes)
+        val payload = buildJsonObject {
+            put("inputs", b64)
+            putJsonObject("parameters") {
+                put("return_timestamps", true)
+            }
+        }.toString()
+        return Request.Builder()
+            .url("https://router.huggingface.co/hf-inference/models/$modelId")
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+    }
+
+    internal fun buildVercelWhisperRequest(
+        apiKey: String,
+        mp3Bytes: ByteArray
+    ): Request {
+        val b64 = java.util.Base64.getEncoder().encodeToString(mp3Bytes)
+        val payload = buildJsonObject {
+            put("audio", b64)
+            put("mediaType", "audio/mpeg")
+        }.toString()
+        return Request.Builder()
+            .url("https://ai-gateway.vercel.sh/v4/ai/transcription-model")
+            .header("Authorization", "Bearer $apiKey")
+            .header("ai-gateway-protocol-version", "0.0.1")
+            .header("ai-transcription-model-specification-version", "4")
+            .header("ai-model-id", "openai/whisper-1")
+            .header("Content-Type", "application/json")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+    }
+
     private data class WhisperOutcome(
         val succeeded: Boolean,
         val transcript: String? = null,
@@ -912,14 +1186,299 @@ Rules:
         val errorMessage: String? = null
     )
 
+    private fun transcribeAudioForProvider(
+        provider: AiProvider,
+        baseUrl: String,
+        apiKey: String,
+        mp3Bytes: ByteArray
+    ): WhisperOutcome = when (provider) {
+        AiProvider.GROQ -> {
+            val primary = transcribeViaWhisperEndpoint(
+                provider = provider,
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                mp3Bytes = mp3Bytes,
+                whisperModelOverride = "whisper-large-v3-turbo"
+            )
+            if (!primary.succeeded && (primary.httpCode == 404 || primary.httpCode == 400 || primary.httpCode >= 500)) {
+                transcribeViaWhisperEndpoint(
+                    provider = provider,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    mp3Bytes = mp3Bytes,
+                    whisperModelOverride = "whisper-large-v3"
+                )
+            } else {
+                primary
+            }
+        }
+        AiProvider.CLOUDFLARE -> transcribeViaCloudflare(baseUrl, apiKey, mp3Bytes)
+        AiProvider.HUGGINGFACE -> transcribeViaHuggingFace(apiKey, mp3Bytes)
+        AiProvider.VERCEL_AI -> transcribeViaVercelGateway(apiKey, mp3Bytes)
+        else -> transcribeViaWhisperEndpoint(provider, baseUrl, apiKey, mp3Bytes)
+    }
+
+    private fun transcribeViaCloudflare(
+        baseUrl: String,
+        apiKey: String,
+        mp3Bytes: ByteArray
+    ): WhisperOutcome {
+        val accountId = AiProvider.extractCloudflareAccountId(baseUrl)
+            ?: return WhisperOutcome(
+                succeeded = false,
+                httpCode = 400,
+                errorMessage = "Cloudflare Account ID is missing."
+            )
+        val models = listOf("@cf/openai/whisper-large-v3-turbo", "@cf/openai/whisper")
+        var lastOutcome = WhisperOutcome(succeeded = false, httpCode = -1)
+        for (modelId in models) {
+            val rawAttempt = executeCloudflareWhisper(accountId, apiKey, modelId, mp3Bytes, useJsonByteArray = false)
+            if (rawAttempt.succeeded || rawAttempt.httpCode == 401 || rawAttempt.httpCode == 403 || rawAttempt.isQuotaExhausted) {
+                return rawAttempt
+            }
+            if (rawAttempt.httpCode == 400 || rawAttempt.httpCode == 415) {
+                val jsonAttempt = executeCloudflareWhisper(accountId, apiKey, modelId, mp3Bytes, useJsonByteArray = true)
+                if (jsonAttempt.succeeded || jsonAttempt.httpCode == 401 || jsonAttempt.httpCode == 403 || jsonAttempt.isQuotaExhausted) {
+                    return jsonAttempt
+                }
+                lastOutcome = jsonAttempt
+            } else {
+                lastOutcome = rawAttempt
+            }
+        }
+        return lastOutcome
+    }
+
+    private fun executeCloudflareWhisper(
+        accountId: String,
+        apiKey: String,
+        modelId: String,
+        mp3Bytes: ByteArray,
+        useJsonByteArray: Boolean
+    ): WhisperOutcome = runCatching {
+        val req = buildCloudflareWhisperRequest(accountId, apiKey, modelId, mp3Bytes, useJsonByteArray)
+        httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsed = parseApiError(body, apiKey)
+                val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                return@use WhisperOutcome(
+                    succeeded = false,
+                    httpCode = resp.code,
+                    isQuotaExhausted = parsed.isQuotaExhausted,
+                    retryAfterSec = retrySec,
+                    errorMessage = when (resp.code) {
+                        401, 403 -> "Invalid or unauthorized Cloudflare Workers AI token. Check AI API Key Settings."
+                        429 -> format429Error(AiProvider.CLOUDFLARE, parsed, retrySec)
+                        else -> parsed.detail ?: "Cloudflare Workers AI transcription failed (HTTP ${resp.code})."
+                    }
+                )
+            }
+            val cues = parseCloudflareWhisperCues(body)
+            val transcript = if (cues.isNotEmpty()) {
+                cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
+            } else {
+                runCatching {
+                    val root = jsonCodec.parseToJsonElement(body).jsonObject
+                    val resultObj = root["result"]?.jsonObject ?: root
+                    resultObj["text"]?.jsonPrimitive?.contentOrNull?.trim()
+                }.getOrNull()
+            }
+            WhisperOutcome(
+                succeeded = !transcript.isNullOrBlank(),
+                transcript = transcript,
+                cues = cues,
+                httpCode = resp.code
+            )
+        }
+    }.getOrElse { err ->
+        WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
+    }
+
+    internal fun parseCloudflareWhisperCues(responseBody: String): List<AiCaptionPlan> = runCatching {
+        val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
+        val resultObj = root["result"]?.jsonObject ?: root
+        val directWords = resultObj["words"]?.jsonArray
+        if (directWords != null && directWords.isNotEmpty()) {
+            val wrapped = buildJsonObject { put("words", directWords) }.toString()
+            val cues = parseWhisperWordCues(wrapped)
+            if (cues.isNotEmpty()) return@runCatching cues
+        }
+        val segments = resultObj["segments"]?.jsonArray ?: return@runCatching emptyList()
+        val out = mutableListOf<AiCaptionPlan>()
+        for (seg in segments) {
+            val obj = seg.jsonObject
+            val txt = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (txt.isEmpty()) continue
+            val directStart = obj["start"]?.jsonPrimitive?.doubleOrNull
+            val directEnd = obj["end"]?.jsonPrimitive?.doubleOrNull
+            val vttTimes = if (directStart == null || directEnd == null) {
+                parseVttRangeSeconds(obj["vtt"]?.jsonPrimitive?.contentOrNull.orEmpty())
+            } else null
+            val s = directStart ?: vttTimes?.first ?: continue
+            val e = (directEnd ?: vttTimes?.second ?: (s + 0.5)).coerceAtLeast(s + 0.15)
+            out += splitSegmentIntoShortCues(s, e, txt)
+        }
+        out
+    }.getOrDefault(emptyList())
+
+    private fun parseVttRangeSeconds(vtt: String): Pair<Double, Double>? {
+        val match = Regex("""(?:(\d+):)?(\d{2}):(\d{2}\.\d+)\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2}\.\d+)""").find(vtt)
+            ?: return null
+        fun toSec(h: String, m: String, s: String): Double =
+            (h.toDoubleOrNull() ?: 0.0) * 3600.0 + (m.toDoubleOrNull() ?: 0.0) * 60.0 + (s.toDoubleOrNull() ?: 0.0)
+        val start = toSec(match.groupValues[1], match.groupValues[2], match.groupValues[3])
+        val end = toSec(match.groupValues[4], match.groupValues[5], match.groupValues[6])
+        return start to end
+    }
+
+    private fun transcribeViaHuggingFace(
+        apiKey: String,
+        mp3Bytes: ByteArray
+    ): WhisperOutcome {
+        val models = listOf("openai/whisper-large-v3-turbo", "openai/whisper-large-v3")
+        var lastOutcome = WhisperOutcome(succeeded = false, httpCode = -1)
+        for (modelId in models) {
+            val outcome = runCatching {
+                val req = buildHuggingFaceWhisperRequest(apiKey, modelId, mp3Bytes)
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val parsed = parseApiError(body, apiKey)
+                        val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                        return@use WhisperOutcome(
+                            succeeded = false,
+                            httpCode = resp.code,
+                            isQuotaExhausted = parsed.isQuotaExhausted,
+                            retryAfterSec = retrySec,
+                            errorMessage = when (resp.code) {
+                                401, 403 -> "Invalid or unauthorized Hugging Face token. Check AI API Key Settings."
+                                429 -> format429Error(AiProvider.HUGGINGFACE, parsed, retrySec)
+                                else -> parsed.detail ?: "Hugging Face transcription failed (HTTP ${resp.code})."
+                            }
+                        )
+                    }
+                    val cues = parseHuggingFaceWhisperCues(body)
+                    val transcript = if (cues.isNotEmpty()) {
+                        cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
+                    } else {
+                        runCatching {
+                            jsonCodec.parseToJsonElement(body).jsonObject["text"]?.jsonPrimitive?.contentOrNull?.trim()
+                        }.getOrNull()
+                    }
+                    WhisperOutcome(
+                        succeeded = !transcript.isNullOrBlank(),
+                        transcript = transcript,
+                        cues = cues,
+                        httpCode = resp.code
+                    )
+                }
+            }.getOrElse { err ->
+                WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
+            }
+            if (outcome.succeeded || outcome.httpCode == 401 || outcome.httpCode == 403 || outcome.isQuotaExhausted) {
+                return outcome
+            }
+            lastOutcome = outcome
+        }
+        return lastOutcome
+    }
+
+    internal fun parseHuggingFaceWhisperCues(responseBody: String): List<AiCaptionPlan> = runCatching {
+        val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
+        val chunks = root["chunks"]?.jsonArray ?: return@runCatching emptyList()
+        val out = mutableListOf<AiCaptionPlan>()
+        for (chunk in chunks) {
+            val obj = chunk.jsonObject
+            val ts = obj["timestamp"]?.jsonArray ?: continue
+            val s = ts.getOrNull(0)?.jsonPrimitive?.doubleOrNull ?: continue
+            val e = (ts.getOrNull(1)?.jsonPrimitive?.doubleOrNull ?: (s + 0.8)).coerceAtLeast(s + 0.15)
+            val txt = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (txt.isEmpty()) continue
+            out += splitSegmentIntoShortCues(s, e, txt)
+        }
+        out
+    }.getOrDefault(emptyList())
+
+    private fun transcribeViaVercelGateway(
+        apiKey: String,
+        mp3Bytes: ByteArray
+    ): WhisperOutcome = runCatching {
+        val req = buildVercelWhisperRequest(apiKey, mp3Bytes)
+        httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsed = parseApiError(body, apiKey)
+                val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                return@use WhisperOutcome(
+                    succeeded = false,
+                    httpCode = resp.code,
+                    isQuotaExhausted = parsed.isQuotaExhausted,
+                    retryAfterSec = retrySec,
+                    errorMessage = when (resp.code) {
+                        401, 403 -> "Invalid or unauthorized Vercel AI Gateway key. Check AI API Key Settings."
+                        429 -> format429Error(AiProvider.VERCEL_AI, parsed, retrySec)
+                        else -> parsed.detail ?: "Vercel AI Gateway transcription failed (HTTP ${resp.code})."
+                    }
+                )
+            }
+            val cues = parseWhisperWordCues(body)
+            val transcript = if (cues.isNotEmpty()) {
+                cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
+            } else {
+                parseWhisperVerboseTranscript(body)
+            }
+            WhisperOutcome(
+                succeeded = !transcript.isNullOrBlank(),
+                transcript = transcript,
+                cues = cues,
+                httpCode = resp.code
+            )
+        }
+    }.getOrElse { err ->
+        WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
+    }
+
+    private fun splitSegmentIntoShortCues(startSec: Double, endSec: Double, rawText: String): List<AiCaptionPlan> {
+        val tokens = rawText.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return emptyList()
+        if (tokens.size <= 4) {
+            return listOf(AiCaptionPlan(startSec = round2(startSec), endSec = round2(endSec), text = tokens.joinToString(" "), speaker = 1))
+        }
+        val chunks = tokens.chunked(3)
+        val totalChars = tokens.sumOf { it.length }.coerceAtLeast(1).toDouble()
+        var cursor = startSec
+        val out = mutableListOf<AiCaptionPlan>()
+        chunks.forEachIndexed { idx, chunk ->
+            val frac = chunk.sumOf { it.length }.toDouble() / totalChars
+            val chunkEnd = if (idx == chunks.lastIndex) endSec else (cursor + (endSec - startSec) * frac).coerceAtLeast(cursor + 0.12)
+            out += AiCaptionPlan(
+                startSec = round2(cursor),
+                endSec = round2(chunkEnd),
+                text = chunk.joinToString(" "),
+                speaker = 1
+            )
+            cursor = chunkEnd
+        }
+        return out
+    }
+
     private fun transcribeViaWhisperEndpoint(
         provider: AiProvider,
         baseUrl: String,
         apiKey: String,
         mp3Bytes: ByteArray,
-        includeWordTimestamps: Boolean = true
+        includeWordTimestamps: Boolean = true,
+        whisperModelOverride: String? = null
     ): WhisperOutcome = runCatching {
-        val req = buildWhisperMultipartRequest(provider, baseUrl, apiKey, mp3Bytes, includeWordTimestamps)
+        val req = buildWhisperMultipartRequest(
+            provider = provider,
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            mp3Bytes = mp3Bytes,
+            includeWordTimestamps = includeWordTimestamps,
+            whisperModelOverride = whisperModelOverride
+        )
         httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
@@ -929,7 +1488,8 @@ Rules:
                         baseUrl = baseUrl,
                         apiKey = apiKey,
                         mp3Bytes = mp3Bytes,
-                        includeWordTimestamps = false
+                        includeWordTimestamps = false,
+                        whisperModelOverride = whisperModelOverride
                     )
                 }
                 val parsed = parseApiError(body, apiKey)
@@ -1326,7 +1886,7 @@ Rules:
     )
 
     private val modelIdLeakRegex = Regex(
-        """\b(?:models/)?(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek)[a-zA-Z0-9._:/-]*\b""",
+        """\b(?:models/|@cf/|openai/|meta-llama/|qwen/|google/|anthropic/)?(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek|qwen|mixtral|gemma|mistral)[a-zA-Z0-9._:/-]*\b""",
         RegexOption.IGNORE_CASE
     )
 

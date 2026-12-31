@@ -4548,6 +4548,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 return@launch
             }
+            if (provider == AiProvider.CLOUDFLARE &&
+                AiProvider.extractCloudflareAccountId(customBaseUrl) == null
+            ) {
+                _uiState.update {
+                    it.copy(
+                        aiKeyVerificationState = AiKeyVerificationState.Failed(
+                            "Enter your Cloudflare Account ID to connect Workers AI."
+                        )
+                    )
+                }
+                return@launch
+            }
 
             _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Testing) }
 

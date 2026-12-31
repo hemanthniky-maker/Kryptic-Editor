@@ -652,8 +652,12 @@ class AiMagicEditUnitTest {
     }
 
     @Test
-    fun sevenProviderBuilders_andWhisperAndClaude_workCleanly() {
-        assertEquals(7, AiProvider.entries.size)
+    fun tenProviderBuilders_andFreeWhisperProviders_workCleanly() {
+        assertEquals(10, AiProvider.entries.size)
+        assertEquals("auto", AiProvider.GROQ.defaultModelId)
+        assertTrue(AiProvider.CLOUDFLARE.usesWhisperTranscription)
+        assertTrue(AiProvider.HUGGINGFACE.usesWhisperTranscription)
+        assertTrue(AiProvider.VERCEL_AI.usesWhisperTranscription)
 
         val claudeReq = AiDirectorService.buildVerificationModelsRequest(
             provider = AiProvider.CLAUDE,
@@ -686,6 +690,101 @@ class AiMagicEditUnitTest {
         )
         assertEquals("https://api.groq.com/openai/v1/audio/transcriptions", whisperReq.url.toString())
         assertEquals("Bearer gsk_test", whisperReq.header("Authorization"))
+
+        // Groq dynamic chat model ranking filters whisper/guard/tts/inactive models and ranks active LLMs first
+        val groqModelsJson = """
+            {
+              "data": [
+                {"id": "whisper-large-v3-turbo", "active": true},
+                {"id": "meta-llama/llama-guard-4-12b", "active": true},
+                {"id": "llama-3.3-70b-versatile", "active": false},
+                {"id": "openai/gpt-oss-120b", "active": true},
+                {"id": "llama-3.1-8b-instant", "active": true}
+              ]
+            }
+        """.trimIndent()
+        val rankedGroq = AiDirectorService.rankOpenAiCompatibleChatModels(AiProvider.GROQ, groqModelsJson)
+        assertEquals(listOf("openai/gpt-oss-120b", "llama-3.1-8b-instant"), rankedGroq)
+
+        // Cloudflare Account ID extraction, verification URL, Whisper request & VTT segment parsing
+        assertEquals(
+            "abc123def456",
+            AiProvider.extractCloudflareAccountId("https://dash.cloudflare.com/accounts/abc123def456/ai/workers-ai")
+        )
+        val cfVerifyReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.CLOUDFLARE,
+            baseUrl = AiDirectorService.resolveBaseUrl(AiProvider.CLOUDFLARE, "abc123def456"),
+            apiKey = "cf_tok"
+        )
+        assertEquals(
+            "https://api.cloudflare.com/client/v4/accounts/abc123def456/ai/models/search?per_page=100",
+            cfVerifyReq.url.toString()
+        )
+        val cfWhisperReq = AiDirectorService.buildCloudflareWhisperRequest(
+            accountId = "abc123def456",
+            apiKey = "cf_tok",
+            modelId = "@cf/openai/whisper-large-v3-turbo",
+            mp3Bytes = byteArrayOf(1, 2, 3)
+        )
+        assertEquals(
+            "https://api.cloudflare.com/client/v4/accounts/abc123def456/ai/run/@cf/openai/whisper-large-v3-turbo",
+            cfWhisperReq.url.toString()
+        )
+        val cfJson = """
+            {
+              "success": true,
+              "result": {
+                "text": "Fast speech test right here",
+                "segments": [
+                  {"text": "Fast speech test right here", "vtt": "00:00.500 --> 00:02.500\nFast speech test right here"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val cfCues = AiDirectorService.parseCloudflareWhisperCues(cfJson)
+        assertTrue(cfCues.isNotEmpty())
+        assertEquals(0.5, cfCues.first().startSec, 0.01)
+
+        // Hugging Face Router Whisper request & chunks parsing
+        val hfReq = AiDirectorService.buildHuggingFaceWhisperRequest(
+            apiKey = "hf_test",
+            modelId = "openai/whisper-large-v3-turbo",
+            mp3Bytes = byteArrayOf(4, 5, 6)
+        )
+        assertEquals(
+            "https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3-turbo",
+            hfReq.url.toString()
+        )
+        assertEquals("Bearer hf_test", hfReq.header("Authorization"))
+        val hfJson = """
+            {
+              "text": "Hello from Hugging Face",
+              "chunks": [
+                {"timestamp": [0.2, 1.8], "text": "Hello from Hugging Face"}
+              ]
+            }
+        """.trimIndent()
+        val hfCues = AiDirectorService.parseHuggingFaceWhisperCues(hfJson)
+        assertEquals(1, hfCues.size)
+        assertEquals("Hello from Hugging Face", hfCues.first().text)
+        assertEquals(0.2, hfCues.first().startSec, 0.01)
+
+        // Vercel AI Gateway Whisper request headers
+        val vercelReq = AiDirectorService.buildVercelWhisperRequest(
+            apiKey = "vck_test",
+            mp3Bytes = byteArrayOf(7, 8, 9)
+        )
+        assertEquals("https://ai-gateway.vercel.sh/v4/ai/transcription-model", vercelReq.url.toString())
+        assertEquals("0.0.1", vercelReq.header("ai-gateway-protocol-version"))
+        assertEquals("4", vercelReq.header("ai-transcription-model-specification-version"))
+        assertEquals("openai/whisper-1", vercelReq.header("ai-model-id"))
+
+        // Error sanitizer scrubs newly added model prefixes too
+        val scrubbed = AiDirectorService.sanitizeUiErrorDetail(
+            "Model @cf/meta/llama-3.1-8b-instruct or openai/gpt-oss-120b not available"
+        )
+        assertFalse(scrubbed.contains("llama", ignoreCase = true))
+        assertFalse(scrubbed.contains("gpt-oss", ignoreCase = true))
 
         val whisperJson = """
             {

@@ -107,12 +107,13 @@ object ApiKeyManager {
                 val model = prefs[modelIdPref(provider)]
                     ?.takeIf { it.isNotBlank() }
                     ?: provider.defaultModelId
-                val customUrl = if (provider == AiProvider.CUSTOM) {
-                    prefs[baseUrlPref(provider)]
+                val customUrl = when (provider) {
+                    AiProvider.CUSTOM -> prefs[baseUrlPref(provider)]
                         ?.takeIf { it.isNotBlank() }
                         ?: provider.baseUrl
-                } else {
-                    null
+                    AiProvider.CLOUDFLARE -> prefs[baseUrlPref(provider)]
+                        ?.takeIf { it.isNotBlank() }
+                    else -> null
                 }
                 AiProviderConfigEntry(
                     hasKey = hasKey,
@@ -147,7 +148,7 @@ object ApiKeyManager {
         context.aiSettingsDataStore.edit { prefs ->
             prefs[KEY_SELECTED_PROVIDER] = provider.id
             prefs[modelIdPref(provider)] = cleanedModel
-            if (provider == AiProvider.CUSTOM && cleanedUrl != null) {
+            if ((provider == AiProvider.CUSTOM || provider == AiProvider.CLOUDFLARE) && cleanedUrl != null) {
                 prefs[baseUrlPref(provider)] = cleanedUrl
             }
             if (encrypted != null && hint != null) {
