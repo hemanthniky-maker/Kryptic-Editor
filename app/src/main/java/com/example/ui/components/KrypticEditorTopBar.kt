@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -348,16 +351,50 @@ fun KrypticEditorTopBar(
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Audio")
                         }
-                        OutlinedButton(
-                            onClick = {
-                                showSettingsDialog = false
-                                onPickSrt()
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Import SRT")
+                        var showTopBarSubMenu by remember { mutableStateOf(false) }
+                        Box {
+                            OutlinedButton(
+                                onClick = { showTopBarSubMenu = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("topbar_subtitles_menu_button")
+                            ) {
+                                Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Subtitles")
+                            }
+                            DropdownMenu(
+                                expanded = showTopBarSubMenu,
+                                onDismissRequest = { showTopBarSubMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Generate using AI") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showTopBarSubMenu = false
+                                        showSettingsDialog = false
+                                        onOpenAiMagicSheet()
+                                    },
+                                    modifier = Modifier.testTag("topbar_subtitles_generate_ai")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Import SRT") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Subtitles, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        showTopBarSubMenu = false
+                                        showSettingsDialog = false
+                                        onPickSrt()
+                                    },
+                                    modifier = Modifier.testTag("topbar_subtitles_import_srt")
+                                )
+                            }
                         }
                     }
 

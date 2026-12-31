@@ -986,6 +986,7 @@ fun EditorScreen(
             onPickAudioTrack = onPickAudioTrack,
             onAddText = { showAddTextDialog = true },
             onPickSrt = onPickSrt,
+            onOpenAiMagicSheet = onOpenAiMagicSheet,
             onSplit = onSplit,
             onDuplicateClip = onDuplicate,
             onDeleteClip = onDeleteClip,

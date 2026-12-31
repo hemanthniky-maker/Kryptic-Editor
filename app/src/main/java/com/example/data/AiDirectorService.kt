@@ -10,6 +10,8 @@ import com.example.model.AiProvider
 import com.example.model.AnimatableProperty
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -84,13 +86,40 @@ object AiDirectorService {
         coerceInputValues = true
     }
 
+    private val apiOperationMutex = Mutex()
+    private val MIN_REQUEST_GAP_MS = 650L
+    @Volatile
+    private var lastApiRequestFinishedAtMs = 0L
+
+    private val singleFlightDispatcher: okhttp3.Dispatcher by lazy {
+        okhttp3.Dispatcher().apply {
+            maxRequests = 1
+            maxRequestsPerHost = 1
+        }
+    }
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dispatcher(singleFlightDispatcher)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(105, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
     }
+
+    private suspend fun paceBeforeNextRequest() {
+        val elapsed = System.currentTimeMillis() - lastApiRequestFinishedAtMs
+        val remaining = MIN_REQUEST_GAP_MS - elapsed
+        if (lastApiRequestFinishedAtMs > 0L && remaining > 0L) {
+            delay(remaining)
+        }
+    }
+
+    private fun markApiRequestFinished() {
+        lastApiRequestFinishedAtMs = System.currentTimeMillis()
+    }
+
+    internal fun maxConcurrentRequestsForTesting(): Int = singleFlightDispatcher.maxRequests
 
     private val verifyClient: OkHttpClient by lazy {
         httpClient.newBuilder()
@@ -153,16 +182,32 @@ Rules:
         modelId: String? = null,
         customBaseUrl: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
+        apiOperationMutex.withLock {
+            paceBeforeNextRequest()
+            try {
+                verifyProviderKeyLocked(provider, apiKey, modelId, customBaseUrl)
+            } finally {
+                markApiRequestFinished()
+            }
+        }
+    }
+
+    private suspend fun verifyProviderKeyLocked(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String? = null,
+        customBaseUrl: String? = null
+    ): Result<String> {
         val cleanedKey = apiKey.trim()
         if (cleanedKey.isEmpty()) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalArgumentException("Please enter your ${provider.displayName} API key.")
             )
         }
         if (provider == AiProvider.CLOUDFLARE &&
             AiProvider.extractCloudflareAccountId(customBaseUrl) == null
         ) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalArgumentException("Enter your Cloudflare Account ID to connect Workers AI.")
             )
         }
@@ -171,7 +216,7 @@ Rules:
             !baseUrl.startsWith("http://", ignoreCase = true) &&
             !baseUrl.startsWith("https://", ignoreCase = true)
         ) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalArgumentException("Custom Base URL must start with http:// or https://")
             )
         }
@@ -179,7 +224,7 @@ Rules:
         val resolvedModel = modelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
             ?: provider.defaultModelId
 
-        runCatching {
+        return runCatching {
             val probeReq = buildVerificationModelsRequest(provider, baseUrl, cleanedKey)
             try {
                 verifyClient.newCall(probeReq).execute().use { resp ->
@@ -385,16 +430,49 @@ Rules:
         onTranscriptGenerated: (suspend (captions: List<AiCaptionPlan>, speakerCount: Int) -> Unit)? = null,
         onStageProgress: ((Float, String) -> Unit)? = null
     ): Result<AiEditPlan> = withContext(Dispatchers.IO) {
+        apiOperationMutex.withLock {
+            paceBeforeNextRequest()
+            try {
+                generateEditPlanLocked(
+                    context = context,
+                    provider = provider,
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    customBaseUrl = customBaseUrl,
+                    userPrompt = userPrompt,
+                    analysis = analysis,
+                    hasBackgroundMusic = hasBackgroundMusic,
+                    onTranscriptGenerated = onTranscriptGenerated,
+                    onStageProgress = onStageProgress
+                )
+            } finally {
+                markApiRequestFinished()
+            }
+        }
+    }
+
+    private suspend fun generateEditPlanLocked(
+        context: Context? = null,
+        provider: AiProvider = AiProvider.GEMINI,
+        apiKey: String,
+        modelId: String? = null,
+        customBaseUrl: String? = null,
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean,
+        onTranscriptGenerated: (suspend (captions: List<AiCaptionPlan>, speakerCount: Int) -> Unit)? = null,
+        onStageProgress: ((Float, String) -> Unit)? = null
+    ): Result<AiEditPlan> {
         val cleanedKey = apiKey.trim()
         if (cleanedKey.isEmpty()) {
-            return@withContext Result.failure(
+            return Result.failure(
                 IllegalArgumentException("Please enter your ${provider.displayName} API key in AI API Key Settings first.")
             )
         }
         val manualText = loadEditorManual(context)
         val resolvedBaseUrl = resolveBaseUrl(provider, customBaseUrl)
 
-        when (provider) {
+        return when (provider) {
             AiProvider.GEMINI -> generateWithGemini(
                 apiKey = cleanedKey,
                 customModelId = modelId,
@@ -477,6 +555,7 @@ Rules:
         // Stage 1: If audio is attached and no cached SRT transcript exists yet, transcribe audio once at temperature=0.0
         // so fast words and multi-speaker turns are captured verbatim and saved to local .srt cache.
         var workingAnalysis = analysis
+        var capturedStage1Cues: List<AiCaptionPlan> = emptyList()
         if (analysis.spokenTranscript.isNullOrBlank() && !analysis.audioMp3Base64.isNullOrBlank() && analysis.hasAudio) {
             onStageProgress?.invoke(0.65f, "Transcribing fast speech & speakers…")
             val stage1 = transcribeAudioWithGemini(
@@ -487,19 +566,15 @@ Rules:
             if (stage1 != null) {
                 val (cues, speakerCount) = stage1
                 if (cues.isNotEmpty()) {
+                    capturedStage1Cues = cues
                     runCatching { onTranscriptGenerated?.invoke(cues, speakerCount) }
-                    val formattedTranscript = cues.joinToString("\n") { cap ->
-                        val s = fmt2(cap.startSec)
-                        val e = fmt2(cap.endSec)
-                        if (speakerCount > 1) "[${s}s - ${e}s] [S${cap.speaker}] ${cap.text}" else "[${s}s - ${e}s] ${cap.text}"
-                    }
                     workingAnalysis = analysis.copy(
                         audioMp3Base64 = null,
                         audioMp3Bytes = null,
-                        spokenTranscript = formattedTranscript,
+                        spokenTranscript = "Already transcribed separately (${cues.size} cues saved). Return \"captions\": [] and focus ONLY on clips, framing, zooms, fades, color, and audio levels.",
                         detectedSpeakerCount = maxOf(analysis.detectedSpeakerCount, speakerCount)
                     )
-                    delay(450L)
+                    delay(650L)
                     onStageProgress?.invoke(0.80f, "Saving SRT & directing edit…")
                 }
             }
@@ -511,6 +586,19 @@ Rules:
             hasBackgroundMusic = hasBackgroundMusic,
             manualText = manualText
         ).toString()
+
+        fun tryParseGeminiPlan(raw: String): AiEditPlan? = runCatching {
+            val plan = parseAndSanitizePlan(
+                rawPlanJson = raw,
+                videoDurationSec = workingAnalysis.durationSec,
+                hasBackgroundMusic = hasBackgroundMusic
+            )
+            if (plan.captions.isEmpty() && capturedStage1Cues.isNotEmpty()) {
+                plan.copy(captions = capturedStage1Cues)
+            } else {
+                plan
+            }
+        }.getOrNull()
 
         val triedModels = mutableSetOf<String>()
         var lastErrorMessage: String? = null
@@ -526,16 +614,17 @@ Rules:
             triedModels += modelId
             var attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
             if (attempt.succeeded) {
-                val plan = parseAndSanitizePlan(
-                    rawPlanJson = attempt.candidateText!!,
-                    videoDurationSec = workingAnalysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic
-                )
-                if (analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
-                    val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
-                    runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                val plan = tryParseGeminiPlan(attempt.candidateText!!)
+                if (plan != null) {
+                    if (capturedStage1Cues.isEmpty() && analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
+                        val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
+                        runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                    }
+                    return@runCatching plan
                 }
-                return@runCatching plan
+                lastErrorMessage = "Google Gemini returned an incomplete edit plan. Retrying with another engine failed — please try again."
+                delay(650L)
+                continue
             }
             if (attempt.isTimeout) {
                 timeoutCount++
@@ -548,16 +637,16 @@ Rules:
                 delay(computeRetryDelayMs(attempt.retryAfterSec, attemptIndex = 0))
                 attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
                 if (attempt.succeeded) {
-                    val plan = parseAndSanitizePlan(
-                        rawPlanJson = attempt.candidateText!!,
-                        videoDurationSec = workingAnalysis.durationSec,
-                        hasBackgroundMusic = hasBackgroundMusic
-                    )
-                    if (analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
-                        val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
-                        runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                    val plan = tryParseGeminiPlan(attempt.candidateText!!)
+                    if (plan != null) {
+                        if (capturedStage1Cues.isEmpty() && analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
+                            val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
+                            runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                        }
+                        return@runCatching plan
                     }
-                    return@runCatching plan
+                    lastErrorMessage = "Google Gemini returned an incomplete edit plan. Please try again."
+                    continue
                 }
             }
             if (attempt.httpCode != 404 && attempt.httpCode != 429 && attempt.httpCode !in listOf(502, 503, 504)) {
@@ -575,16 +664,16 @@ Rules:
                 if (timeoutCount >= 2) break
                 val attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
                 if (attempt.succeeded) {
-                    val plan = parseAndSanitizePlan(
-                        rawPlanJson = attempt.candidateText!!,
-                        videoDurationSec = workingAnalysis.durationSec,
-                        hasBackgroundMusic = hasBackgroundMusic
-                    )
-                    if (analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
-                        val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
-                        runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                    val plan = tryParseGeminiPlan(attempt.candidateText!!)
+                    if (plan != null) {
+                        if (capturedStage1Cues.isEmpty() && analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
+                            val maxSpk = plan.captions.maxOfOrNull { it.speaker } ?: 1
+                            runCatching { onTranscriptGenerated?.invoke(plan.captions, maxSpk) }
+                        }
+                        return@runCatching plan
                     }
-                    return@runCatching plan
+                    lastErrorMessage = "Google Gemini returned an incomplete edit plan. Please try again."
+                    continue
                 }
                 if (attempt.isTimeout) {
                     timeoutCount++
@@ -649,12 +738,20 @@ Rules:
             "whisper", "tts", "audio", "speech", "transcrib", "embed", "rerank",
             "guard", "moderation", "safety", "safeguard", "playai", "orpheus",
             "image", "flux", "diffusion", "sdxl", "bge-", "distil-whisper",
-            "compound-beta", "compound", "deberta", "bert", "clip", "vision-preview"
+            "compound-beta", "compound", "deberta", "bert", "clip", "vision-preview",
+            "lora", "llama-2", "deepseek-r1", "tiny", "-1b", "-2b", "sql", "coder",
+            "code-", "math"
         )
         val rawIds = arr.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val active = obj["active"]?.jsonPrimitive?.contentOrNull?.equals("false", ignoreCase = true) == true
             if (active) return@mapNotNull null
+            val taskName = (obj["task"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull
+            if (provider == AiProvider.CLOUDFLARE && taskName != null &&
+                !taskName.equals("Text Generation", ignoreCase = true)
+            ) {
+                return@mapNotNull null
+            }
             val id = (obj["id"] ?: obj["name"])?.jsonPrimitive?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val lower = id.lowercase(Locale.US)
@@ -682,11 +779,15 @@ Rules:
                 if (lower.contains("preview")) score -= 250
             }
             AiProvider.CLOUDFLARE -> {
-                if (lower.contains("llama-3.3-70b-instruct")) score += 5000
-                if (lower.contains("llama-3.1-8b-instruct-fast")) score += 4600
-                if (lower.contains("llama-3.1-8b-instruct")) score += 4400
-                if (lower.contains("qwen") && lower.contains("instruct")) score += 4100
+                when {
+                    lower.contains("llama-3.3-70b-instruct") -> score += 5500
+                    lower.contains("llama-3.1-8b-instruct-fast") -> score += 5000
+                    lower.contains("llama-3.1-8b-instruct") -> score += 4700
+                    lower.contains("llama-4-scout") -> score += 4600
+                    lower.contains("qwen2.5-14b-instruct") || lower.contains("qwen2.5-7b-instruct") -> score += 4200
+                }
                 if (lower.contains("instruct")) score += 1000
+                if (lower.contains("fp8-fast") || lower.contains("-fast")) score += 200
             }
             AiProvider.HUGGINGFACE -> {
                 if (lower.contains("llama-3.3-70b-instruct")) score += 5000
@@ -748,6 +849,7 @@ Rules:
         onStageProgress: ((Float, String) -> Unit)? = null
     ): Result<AiEditPlan> = runCatching {
         var enrichedAnalysis = analysis
+        var capturedWhisperCues: List<AiCaptionPlan> = emptyList()
 
         // For OpenAI, Groq, Cloudflare, Hugging Face, and Vercel AI Gateway, transcribe audio once & cache to SRT
         if (provider.usesWhisperTranscription && analysis.spokenTranscript.isNullOrBlank()) {
@@ -770,6 +872,7 @@ Rules:
                     )
                 }
                 if (whisperOutcome.succeeded && !whisperOutcome.transcript.isNullOrBlank()) {
+                    capturedWhisperCues = whisperOutcome.cues
                     if (whisperOutcome.cues.isNotEmpty()) {
                         runCatching { onTranscriptGenerated?.invoke(whisperOutcome.cues, analysis.detectedSpeakerCount) }
                     }
@@ -807,9 +910,15 @@ Rules:
                     if (found.isNotEmpty()) openAiCompatibleModelCache[cacheKey] = found
                 }
             buildList {
-                discovered.forEach { if (it !in this) add(it) }
-                if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
-                fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+                if (provider == AiProvider.CLOUDFLARE) {
+                    // Prefer verified high-throughput Cloudflare Workers AI instruct models first
+                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+                    discovered.forEach { if (it !in this) add(it) }
+                } else {
+                    discovered.forEach { if (it !in this) add(it) }
+                    if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
+                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+                }
             }
         } else {
             listOf(explicitOverride ?: provider.defaultModelId)
@@ -817,6 +926,14 @@ Rules:
 
         onStageProgress?.invoke(0.80f, "Directing edit with ${provider.displayName}…")
         val allowCaptions = !enrichedAnalysis.spokenTranscript.isNullOrBlank()
+        // When we already captured verbatim cues from Whisper, ask the LLM for compact clips/style only
+        // so free-tier models (especially Cloudflare) never exhaust max_tokens repeating the transcript.
+        val skipCaptionsInJson = capturedWhisperCues.isNotEmpty()
+        val llmAnalysis = if (skipCaptionsInJson) {
+            enrichedAnalysis.copy(spokenTranscript = "Already transcribed separately (${capturedWhisperCues.size} cues saved). Return \"captions\": [] and focus ONLY on clips, framing, zooms, fades, color, and audio levels.")
+        } else {
+            enrichedAnalysis
+        }
         var lastAttempt: GenerateAttempt? = null
 
         for (candidateModel in candidates.take(6)) {
@@ -827,7 +944,7 @@ Rules:
                 apiKey = apiKey,
                 manualText = manualText,
                 userPrompt = userPrompt,
-                analysis = enrichedAnalysis,
+                analysis = llmAnalysis,
                 hasBackgroundMusic = hasBackgroundMusic,
                 includeJsonResponseFormat = true
             )
@@ -840,18 +957,38 @@ Rules:
                     apiKey = apiKey,
                     manualText = manualText,
                     userPrompt = userPrompt,
-                    analysis = enrichedAnalysis,
+                    analysis = llmAnalysis,
                     hasBackgroundMusic = hasBackgroundMusic,
                     includeJsonResponseFormat = false
                 )
             }
             if (attempt.succeeded) {
-                return@runCatching parseAndSanitizePlan(
-                    rawPlanJson = attempt.candidateText!!,
-                    videoDurationSec = enrichedAnalysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic,
-                    allowCaptions = allowCaptions
+                val parsedPlan = runCatching {
+                    parseAndSanitizePlan(
+                        rawPlanJson = attempt.candidateText!!,
+                        videoDurationSec = enrichedAnalysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic,
+                        allowCaptions = allowCaptions
+                    )
+                }.getOrNull()
+                if (parsedPlan != null) {
+                    val finalPlan = if (parsedPlan.captions.isEmpty() && capturedWhisperCues.isNotEmpty()) {
+                        parsedPlan.copy(captions = capturedWhisperCues)
+                    } else {
+                        parsedPlan
+                    }
+                    return@runCatching finalPlan
+                }
+                lastAttempt = GenerateAttempt(
+                    succeeded = false,
+                    httpCode = 200,
+                    errorMessage = if (attempt.finishReason.equals("length", ignoreCase = true)) {
+                        "${provider.displayName} stopped early before finishing the edit plan. Try retrying or switch to Groq / Google Gemini."
+                    } else {
+                        "${provider.displayName} returned an incomplete edit plan. Try retrying or switch to Groq / Google Gemini."
+                    }
                 )
+                if (shouldDiscover) continue else break
             }
             lastAttempt = attempt
             if (attempt.httpCode == 401 || attempt.httpCode == 403 || (attempt.httpCode == 429 && attempt.isQuotaExhausted)) {
@@ -985,12 +1122,21 @@ Rules:
                 )
             }
             if (result.succeeded) {
-                return@runCatching parseAndSanitizePlan(
-                    rawPlanJson = result.candidateText!!,
-                    videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic,
-                    allowCaptions = allowCaptions
-                )
+                val parsed = runCatching {
+                    parseAndSanitizePlan(
+                        rawPlanJson = result.candidateText!!,
+                        videoDurationSec = analysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic,
+                        allowCaptions = allowCaptions
+                    )
+                }.getOrNull()
+                if (parsed != null) return@runCatching parsed
+                if (attemptIndex < 1) {
+                    delay(650L)
+                    attemptIndex++
+                    continue
+                }
+                throw IOException("Anthropic (Claude) returned an incomplete edit plan. Please try again.")
             }
             if (((result.httpCode == 429 && !result.isQuotaExhausted) || result.isTimeout) && attemptIndex < 2) {
                 delay(computeRetryDelayMs(result.retryAfterSec, attemptIndex))
@@ -1038,12 +1184,17 @@ Rules:
                 includeJsonResponseFormat = true
             )
             if (attempt.succeeded) {
-                return@runCatching parseAndSanitizePlan(
-                    rawPlanJson = attempt.candidateText!!,
-                    videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic,
-                    allowCaptions = allowCaptions
-                )
+                val parsed = runCatching {
+                    parseAndSanitizePlan(
+                        rawPlanJson = attempt.candidateText!!,
+                        videoDurationSec = analysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic,
+                        allowCaptions = allowCaptions
+                    )
+                }.getOrNull()
+                if (parsed != null) return@runCatching parsed
+                lastError = "OpenCode returned an incomplete edit plan. Please try again."
+                continue
             }
             if (attempt.httpCode != 404 && attempt.httpCode != 400) {
                 throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
@@ -1065,12 +1216,16 @@ Rules:
                 includeJsonResponseFormat = true
             )
             if (attempt.succeeded) {
-                return@runCatching parseAndSanitizePlan(
-                    rawPlanJson = attempt.candidateText!!,
-                    videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic,
-                    allowCaptions = allowCaptions
-                )
+                return@runCatching runCatching {
+                    parseAndSanitizePlan(
+                        rawPlanJson = attempt.candidateText!!,
+                        videoDurationSec = analysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic,
+                        allowCaptions = allowCaptions
+                    )
+                }.getOrElse {
+                    throw IOException("OpenCode returned an incomplete edit plan. Please try again.")
+                }
             }
             throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
         }
@@ -1631,7 +1786,8 @@ Rules:
         val errorMessage: String? = null,
         val isQuotaExhausted: Boolean = false,
         val isTimeout: Boolean = false,
-        val retryAfterSec: Double? = null
+        val retryAfterSec: Double? = null,
+        val finishReason: String? = null
     )
 
     private fun callGeminiGenerateContent(
@@ -1760,7 +1916,12 @@ Rules:
                 }
                 val contentText = extractOpenAiContentText(bodyString)
                     ?: return GenerateAttempt(false, 200, errorMessage = "${provider.displayName} returned an empty edit plan.")
-                GenerateAttempt(true, 200, candidateText = contentText)
+                val finishReason = runCatching {
+                    jsonCodec.parseToJsonElement(bodyString).jsonObject["choices"]
+                        ?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason")
+                        ?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                GenerateAttempt(true, 200, candidateText = contentText, finishReason = finishReason)
             }
         } catch (_: SocketTimeoutException) {
             GenerateAttempt(
@@ -1993,6 +2154,7 @@ Rules:
         return buildJsonObject {
             put("model", modelId)
             put("temperature", 0.3)
+            put("max_tokens", 4096)
             if (includeJsonResponseFormat) {
                 putJsonObject("response_format") {
                     put("type", "json_object")
@@ -2359,26 +2521,34 @@ STRICT RULES:
         val candidates = root["candidates"]?.jsonArray ?: return@runCatching null
         val first = candidates.firstOrNull()?.jsonObject ?: return@runCatching null
         val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return@runCatching null
-        parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+        val raw = parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull } ?: return@runCatching null
+        raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
+            .takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     internal fun extractOpenAiContentText(responseBody: String): String? = runCatching {
         val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
-        val choices = root["choices"]?.jsonArray ?: return@runCatching null
-        val first = choices.firstOrNull()?.jsonObject ?: return@runCatching null
-        val message = first["message"]?.jsonObject ?: return@runCatching null
-        message["content"]?.jsonPrimitive?.contentOrNull
+        val choices = root["choices"]?.jsonArray
+        val first = choices?.firstOrNull()?.jsonObject
+        val raw = first?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+            ?: (root["result"] as? JsonObject)?.get("response")?.jsonPrimitive?.contentOrNull
+            ?: return@runCatching null
+        // Strip reasoning blocks emitted by some open-weight models before JSON output
+        raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
+            .takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     internal fun extractClaudeContentText(responseBody: String): String? = runCatching {
         val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
         val content = root["content"]?.jsonArray ?: return@runCatching null
-        content.firstNotNullOfOrNull { elem ->
+        val raw = content.firstNotNullOfOrNull { elem ->
             val obj = elem.jsonObject
             if (obj["type"]?.jsonPrimitive?.contentOrNull == "text" || obj.containsKey("text")) {
                 obj["text"]?.jsonPrimitive?.contentOrNull
             } else null
-        }
+        } ?: return@runCatching null
+        raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
+            .takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     fun parseAndSanitizePlan(

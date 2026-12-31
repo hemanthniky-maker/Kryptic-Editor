@@ -786,6 +786,51 @@ class AiMagicEditUnitTest {
         assertFalse(scrubbed.contains("llama", ignoreCase = true))
         assertFalse(scrubbed.contains("gpt-oss", ignoreCase = true))
 
+        // Strict single-flight concurrency cap across all AI requests
+        assertEquals(1, AiDirectorService.maxConcurrentRequestsForTesting())
+
+        // Cloudflare model ranking excludes non-text-generation, tiny, lora, llama-2, and reasoning models
+        val cfModelsJson = """
+            {
+              "result": [
+                {"name": "@cf/meta/llama-2-7b-chat-int8", "task": {"name": "Text Generation"}},
+                {"name": "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", "task": {"name": "Text Generation"}},
+                {"name": "@cf/openai/whisper-large-v3-turbo", "task": {"name": "Automatic Speech Recognition"}},
+                {"name": "@cf/meta/llama-3.1-8b-instruct-fast", "task": {"name": "Text Generation"}},
+                {"name": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "task": {"name": "Text Generation"}}
+              ]
+            }
+        """.trimIndent()
+        val rankedCf = AiDirectorService.rankOpenAiCompatibleChatModels(AiProvider.CLOUDFLARE, cfModelsJson)
+        assertEquals(
+            listOf("@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"),
+            rankedCf
+        )
+
+        // OpenAI-compatible JSON payload always includes explicit max_tokens so Cloudflare never truncates at 256 tokens
+        val reqJson = AiDirectorService.buildOpenAiCompatibleRequestJson(
+            modelId = "test-model",
+            userPrompt = "Edit cleanly",
+            analysis = AiMediaAnalysis(
+                durationSec = 5.0,
+                width = 1080,
+                height = 1920,
+                hasAudio = true,
+                silenceRanges = emptyList(),
+                speechRanges = listOf(TimeRangeSec(0.0, 5.0)),
+                beatTimestampsSec = emptyList(),
+                faceSamples = emptyList()
+            ),
+            hasBackgroundMusic = false
+        )
+        assertEquals("4096", reqJson["max_tokens"]?.toString())
+
+        // Reasoning <think> blocks are stripped from all provider content extractors
+        val thinkingOpenAi = """{"choices":[{"message":{"content":"<think>planning</think>{\"clips\":[]}"},"finish_reason":"stop"}]}"""
+        assertEquals("{\"clips\":[]}", AiDirectorService.extractOpenAiContentText(thinkingOpenAi))
+        val cfResp = """{"result":{"response":"<think>x</think>{\"clips\":[]}"}}"""
+        assertEquals("{\"clips\":[]}", AiDirectorService.extractOpenAiContentText(cfResp))
+
         val whisperJson = """
             {
               "text": "Hello world",
@@ -797,7 +842,7 @@ class AiMagicEditUnitTest {
         val parsedTranscript = AiDirectorService.parseWhisperVerboseTranscript(whisperJson)
         assertTrue(parsedTranscript != null && parsedTranscript.contains("[0.15s - 1.45s] Hello world"))
 
-        val claudeResp = """{"content":[{"type":"text","text":"{\"clips\":[]}"}]}"""
+        val claudeResp = """{"content":[{"type":"text","text":"<think>hmm</think>{\"clips\":[]}"}]}"""
         assertEquals("{\"clips\":[]}", AiDirectorService.extractClaudeContentText(claudeResp))
 
         val analysis = AiMediaAnalysis(

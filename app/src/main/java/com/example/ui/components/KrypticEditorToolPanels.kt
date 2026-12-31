@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -65,6 +66,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -134,6 +137,7 @@ fun KrypticEditorToolBottomRail(
     onPickAudioTrack: () -> Unit,
     onAddText: () -> Unit,
     onPickSrt: () -> Unit,
+    onOpenAiMagicSheet: () -> Unit = {},
     // Instant actions (keep timeline visible)
     onSplit: () -> Unit,
     onDuplicateClip: () -> Unit,
@@ -206,14 +210,51 @@ fun KrypticEditorToolBottomRail(
                     testTag = "bar_create_text",
                     onClick = onAddText
                 )
-                DynamicBarItem(
-                    label = "Subtitles",
-                    icon = Icons.Rounded.Subtitles,
-                    selected = false,
-                    dimmed = false,
-                    testTag = "bar_create_subtitles",
-                    onClick = onPickSrt
-                )
+                var showSubtitlesMenu by remember { mutableStateOf(false) }
+                Box {
+                    DynamicBarItem(
+                        label = "Subtitles",
+                        icon = Icons.Rounded.Subtitles,
+                        selected = showSubtitlesMenu,
+                        dimmed = false,
+                        testTag = "bar_create_subtitles",
+                        onClick = { showSubtitlesMenu = true }
+                    )
+                    DropdownMenu(
+                        expanded = showSubtitlesMenu,
+                        onDismissRequest = { showSubtitlesMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Generate using AI") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            onClick = {
+                                showSubtitlesMenu = false
+                                onOpenAiMagicSheet()
+                            },
+                            modifier = Modifier.testTag("bar_subtitles_generate_ai")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Import SRT") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Subtitles,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                showSubtitlesMenu = false
+                                onPickSrt()
+                            },
+                            modifier = Modifier.testTag("bar_subtitles_import_srt")
+                        )
+                    }
+                }
             }
         }
 

@@ -4521,6 +4521,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         modelId: String,
         customBaseUrl: String?
     ) {
+        if (_uiState.value.aiKeyVerificationState is AiKeyVerificationState.Testing) return
         viewModelScope.launch {
             val app = getApplication<Application>()
             val cleanedRaw = rawKey?.trim().orEmpty()
@@ -4718,6 +4719,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun runAiMagicEdit(userPrompt: String, forceRetranscribe: Boolean = _uiState.value.aiForceRetranscribe) {
         val state = _uiState.value
+        if (state.aiMagicState is AiMagicEditState.Running) return
         val project = state.project ?: return
         val targetClip = state.activeClip?.takeIf { !it.isImage }
             ?: project.clips.firstOrNull { !it.isImage }
