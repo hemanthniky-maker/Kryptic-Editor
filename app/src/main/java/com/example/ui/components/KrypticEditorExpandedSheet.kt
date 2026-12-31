@@ -50,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.AspectRatioPreset
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
@@ -127,6 +129,7 @@ fun KrypticEditorExpandedToolSheet(
     onTrimAudioClip: (String, Long, Long) -> Unit,
     onUpdateAudioTrack: (String, Boolean, (EditorAudioTrack) -> EditorAudioTrack) -> Unit,
     onToggleAudioTrackMute: (String) -> Unit,
+    onSetAspectRatio: (AspectRatioPreset) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
@@ -443,6 +446,8 @@ fun KrypticEditorExpandedToolSheet(
                         ExpandedTransformContent(
                             subTab = safeTabIdx,
                             clip = activeClip,
+                            activeAspectRatio = project.aspectRatio,
+                            onSetAspectRatio = onSetAspectRatio,
                             onUpdateTransform = onUpdateActiveClipTransform,
                             onRotate90 = onRotate90,
                             onFlipH = onFlipH,
@@ -1079,6 +1084,8 @@ private fun ExpandedEditContent(
 private fun ExpandedTransformContent(
     subTab: Int,
     clip: EditorClip,
+    activeAspectRatio: AspectRatioPreset,
+    onSetAspectRatio: (AspectRatioPreset) -> Unit,
     onUpdateTransform: (Boolean, (EditorClip) -> EditorClip) -> Unit,
     onRotate90: () -> Unit,
     onFlipH: () -> Unit,
@@ -1087,7 +1094,7 @@ private fun ExpandedTransformContent(
     onCommitContinuousEdit: () -> Unit
 ) {
     when (subTab) {
-        0 -> { // Position
+        0 -> { // Position + Aspect Ratio
             KrypticSheetSlider(
                 label = "Horizontal Position (X)",
                 valueText = String.format(Locale.US, "%+d%%", (clip.offsetXFraction * 100f).roundToInt()),
@@ -1110,9 +1117,29 @@ private fun ExpandedTransformContent(
                 onValueChangeFinished = onCommitContinuousEdit,
                 onReset = { onUpdateTransform(true) { it.copy(offsetYFraction = 0f) } }
             )
+            Text(
+                text = "Canvas Aspect Ratio",
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AspectRatioPreset.entries.forEach { preset ->
+                    SheetPillButton(
+                        label = preset.label,
+                        selected = activeAspectRatio == preset,
+                        onClick = { onSetAspectRatio(preset) },
+                        testTag = "editor_transform_aspect_${preset.name.lowercase(Locale.US)}"
+                    )
+                }
+            }
         }
 
-        1 -> { // Scale & Angle
+        1 -> { // Scale, Keyframe End Zoom & Angle
             KrypticSheetSlider(
                 label = "Scale",
                 valueText = String.format(Locale.US, "%.2fx", clip.scale),
@@ -1123,6 +1150,22 @@ private fun ExpandedTransformContent(
                 onValueChange = { v -> onUpdateTransform(false) { it.copy(scale = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
                 onReset = { onUpdateTransform(true) { it.copy(scale = 1f) } }
+            )
+            val endScaleVal = (clip.endScale ?: clip.scale).coerceIn(0.20f, 4.0f)
+            KrypticSheetSlider(
+                label = "End Zoom (Keyframe)",
+                valueText = if (clip.endScale == null) {
+                    "Off (${String.format(Locale.US, "%.2fx", clip.scale)})"
+                } else {
+                    String.format(Locale.US, "%.2fx", endScaleVal)
+                },
+                value = endScaleVal,
+                range = 0.20f..4.0f,
+                isCenterZero = true,
+                zeroPoint = clip.scale.coerceIn(0.20f, 4.0f),
+                onValueChange = { v -> onUpdateTransform(false) { it.copy(endScale = v) } },
+                onValueChangeFinished = onCommitContinuousEdit,
+                onReset = { onUpdateTransform(true) { it.copy(endScale = null) } }
             )
             KrypticSheetSlider(
                 label = "Rotation Angle",
@@ -1147,7 +1190,7 @@ private fun ExpandedTransformContent(
             }
         }
 
-        else -> { // Opacity only (Canvas aspect ratio lives exclusively in Top Bar Project Settings)
+        else -> { // Opacity
             KrypticSheetSlider(
                 label = "Opacity",
                 valueText = "${(clip.opacity * 100f).roundToInt()}%",
@@ -1371,7 +1414,7 @@ private fun ExpandedAudioContent(
 ) {
     val totalDur = maxOf(project.totalDurationMs, audio.timelineEndMs, 4000L)
     when (subTab) {
-        0 -> { // Level
+        0 -> { // Level + Auto-Ducking
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1395,6 +1438,45 @@ private fun ExpandedAudioContent(
                     onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(volume = 1f, muted = false) } },
                     modifier = Modifier.weight(1f)
                 )
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = if (audio.duckUnderSpeech) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-Duck Under Speech",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Lowers background audio during spoken dialogue",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = audio.duckUnderSpeech,
+                        onCheckedChange = { enabled ->
+                            onUpdateAudioTrack(audio.id, true) { it.copy(duckUnderSpeech = enabled) }
+                        },
+                        modifier = Modifier.testTag("editor_audio_duck_switch")
+                    )
+                }
             }
         }
 
@@ -1440,7 +1522,8 @@ private fun ExpandedAudioContent(
                 range = 0f..maxFadeSec,
                 isCenterZero = false,
                 onValueChange = { v -> onUpdateAudioTrack(audio.id, false) { it.copy(fadeInMs = (v * 1000f).roundToLong()) } },
-                onValueChangeFinished = onCommitContinuousEdit
+                onValueChangeFinished = onCommitContinuousEdit,
+                onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(fadeInMs = 0L) } }
             )
             KrypticSheetSlider(
                 label = "Fade Out",
@@ -1449,7 +1532,8 @@ private fun ExpandedAudioContent(
                 range = 0f..maxFadeSec,
                 isCenterZero = false,
                 onValueChange = { v -> onUpdateAudioTrack(audio.id, false) { it.copy(fadeOutMs = (v * 1000f).roundToLong()) } },
-                onValueChangeFinished = onCommitContinuousEdit
+                onValueChangeFinished = onCommitContinuousEdit,
+                onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(fadeOutMs = 0L) } }
             )
         }
     }

@@ -196,6 +196,7 @@ private fun KrypticEditorApp(
                 onResetClipTrim = editorViewModel::resetClipTrim,
                 onTrimActive = { start, end -> editorViewModel.trimActiveClip(start, end, false) },
                 onMoveVideoClip = { id, trId, startMs -> editorViewModel.moveClip(id, trId, startMs, false) },
+                onSwapVideoClips = editorViewModel::swapClips,
                 onSetImageDuration = editorViewModel::setImageDuration,
                 onSplit = editorViewModel::splitAtPlayhead,
                 onDuplicate = editorViewModel::duplicateActiveClip,
@@ -236,6 +237,7 @@ private fun KrypticEditorApp(
                 onTrimAudioClipByDelta = editorViewModel::trimAudioClipByDelta,
                 onResetAudioClipTrim = editorViewModel::resetAudioClipTrim,
                 onMoveAudioClip = { id, trId, startMs -> editorViewModel.moveAudioClip(id, trId, startMs, false) },
+                onSwapAudioClips = editorViewModel::swapAudioClips,
                 onDuplicateAudioClip = editorViewModel::duplicateAudioClip,
                 onUpdateAudioTrack = editorViewModel::updateAudioTrack,
                 onToggleAudioTrackMute = editorViewModel::toggleAudioTrackMuted,
@@ -289,8 +291,9 @@ private fun KrypticEditorApp(
                 onDismissAiMagicSheet = editorViewModel::dismissAiMagicSheet,
                 onOpenApiKeyDialog = editorViewModel::openApiKeyDialog,
                 onDismissApiKeyDialog = editorViewModel::dismissApiKeyDialog,
-                onSaveAiProviderConfig = editorViewModel::saveAiProviderConfig,
+                onVerifyAndSaveAiProviderConfig = editorViewModel::verifyAndSaveAiProviderConfig,
                 onClearAiProviderKey = editorViewModel::clearAiProviderKey,
+                onResetAiKeyVerification = editorViewModel::resetAiKeyVerification,
                 onPickAiBackgroundMusic = {
                     editorAiMusicPickerLauncher.launch(arrayOf("audio/*"))
                 },

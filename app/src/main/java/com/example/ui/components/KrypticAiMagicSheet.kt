@@ -31,7 +31,12 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -55,6 +60,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -63,39 +69,46 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiMagicPreset
 import com.example.model.AiProvider
 import com.example.model.AiProviderSettings
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KrypticAiApiKeyDialog(
     settings: AiProviderSettings,
-    onSaveConfig: (provider: AiProvider, rawKey: String?, modelId: String) -> Unit,
+    verificationState: AiKeyVerificationState = AiKeyVerificationState.Idle,
+    onVerifyAndSaveConfig: (provider: AiProvider, rawKey: String?, modelId: String, customBaseUrl: String?) -> Unit,
     onClearKey: (AiProvider) -> Unit,
+    onResetVerification: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     var selectedProvider by remember(settings.selectedProvider) {
         mutableStateOf(settings.selectedProvider)
     }
+    var providerMenuExpanded by remember { mutableStateOf(false) }
     var keyInput by remember(selectedProvider) { mutableStateOf("") }
     var modelInput by remember(selectedProvider, settings) {
         mutableStateOf(settings.modelIdFor(selectedProvider))
+    }
+    var customBaseUrlInput by remember(selectedProvider, settings) {
+        mutableStateOf(settings.baseUrlFor(AiProvider.CUSTOM))
     }
     var showKeyText by remember { mutableStateOf(false) }
 
     val hasKeyForSelected = settings.hasKeyFor(selectedProvider)
     val hintForSelected = settings.hintFor(selectedProvider)
-    val canSave = keyInput.isNotBlank() || hasKeyForSelected
-
-    val chipColors = FilterChipDefaults.filterChipColors(
-        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-        selectedLabelColor = MaterialTheme.colorScheme.primary
-    )
+    val isTesting = verificationState is AiKeyVerificationState.Testing
+    val isCustomValid = selectedProvider != AiProvider.CUSTOM ||
+        customBaseUrlInput.trim().startsWith("http://") ||
+        customBaseUrlInput.trim().startsWith("https://")
+    val canVerifyAndSave = !isTesting && (keyInput.isNotBlank() || hasKeyForSelected) && isCustomValid
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isTesting) onDismiss() },
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         icon = {
             Icon(
@@ -104,7 +117,7 @@ fun KrypticAiApiKeyDialog(
                 tint = MaterialTheme.colorScheme.primary
             )
         },
-        title = { Text("AI API Key Settings") },
+        title = { Text("AI Provider & API Key") },
         text = {
             Column(
                 modifier = Modifier
@@ -113,37 +126,73 @@ fun KrypticAiApiKeyDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Choose your AI provider. API keys are encrypted with Android Keystore and stored only on this device.",
+                    text = "Select an AI provider and verify your connection. Keys are AES-GCM encrypted via Android Keystore and stored only on-device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                // Provider Selector
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // 7-Provider Dropdown Selector
+                ExposedDropdownMenuBox(
+                    expanded = providerMenuExpanded && !isTesting,
+                    onExpandedChange = { if (!isTesting) providerMenuExpanded = it },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    AiProvider.entries.forEach { provider ->
-                        FilterChip(
-                            selected = selectedProvider == provider,
-                            onClick = { selectedProvider = provider },
-                            label = { Text(provider.displayName) },
-                            colors = chipColors,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("ai_provider_chip_${provider.id}")
-                        )
+                    OutlinedTextField(
+                        value = selectedProvider.displayName,
+                        onValueChange = {},
+                        readOnly = true,
+                        enabled = !isTesting,
+                        label = { Text("AI Provider") },
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = providerMenuExpanded)
+                        },
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = !isTesting)
+                            .testTag("ai_provider_dropdown")
+                    )
+                    ExposedDropdownMenu(
+                        expanded = providerMenuExpanded && !isTesting,
+                        onDismissRequest = { providerMenuExpanded = false }
+                    ) {
+                        AiProvider.entries.forEach { provider ->
+                            val hasProviderKey = settings.hasKeyFor(provider)
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = provider.displayName,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = if (provider == selectedProvider) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        )
+                                        Text(
+                                            text = if (hasProviderKey) "Key saved · ${provider.defaultModelId}" else provider.defaultModelId,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (hasProviderKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    selectedProvider = provider
+                                    providerMenuExpanded = false
+                                    onResetVerification()
+                                },
+                                modifier = Modifier.testTag("ai_provider_option_${provider.id}")
+                            )
+                        }
                     }
                 }
 
                 if (hasKeyForSelected) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -163,9 +212,30 @@ fun KrypticAiApiKeyDialog(
                     }
                 }
 
+                if (selectedProvider == AiProvider.CUSTOM) {
+                    OutlinedTextField(
+                        value = customBaseUrlInput,
+                        onValueChange = {
+                            customBaseUrlInput = it.trim()
+                            onResetVerification()
+                        },
+                        enabled = !isTesting,
+                        label = { Text("Base URL (OpenAI-compatible)") },
+                        placeholder = { Text(AiProvider.CUSTOM.baseUrl) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_custom_base_url_input")
+                    )
+                }
+
                 OutlinedTextField(
                     value = keyInput,
-                    onValueChange = { keyInput = it.trim() },
+                    onValueChange = {
+                        keyInput = it.trim()
+                        onResetVerification()
+                    },
+                    enabled = !isTesting,
                     label = {
                         Text(
                             if (hasKeyForSelected) "Replace ${selectedProvider.displayName} API key"
@@ -197,13 +267,22 @@ fun KrypticAiApiKeyDialog(
 
                 OutlinedTextField(
                     value = modelInput,
-                    onValueChange = { modelInput = it.trim() },
+                    onValueChange = {
+                        modelInput = it.trim()
+                        onResetVerification()
+                    },
+                    enabled = !isTesting,
                     label = { Text("Model ID (optional)") },
                     placeholder = { Text(selectedProvider.defaultModelId) },
                     singleLine = true,
                     trailingIcon = {
-                        if (modelInput.isNotEmpty() && modelInput != selectedProvider.defaultModelId) {
-                            IconButton(onClick = { modelInput = selectedProvider.defaultModelId }) {
+                        if (modelInput.isNotEmpty() && modelInput != selectedProvider.defaultModelId && !isTesting) {
+                            IconButton(
+                                onClick = {
+                                    modelInput = selectedProvider.defaultModelId
+                                    onResetVerification()
+                                }
+                            ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Reset model ID",
@@ -216,6 +295,98 @@ fun KrypticAiApiKeyDialog(
                         .fillMaxWidth()
                         .testTag("ai_model_id_input")
                 )
+
+                when (verificationState) {
+                    is AiKeyVerificationState.Testing -> {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Testing connection...",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+
+                    is AiKeyVerificationState.Verified -> {
+                        val successGreen = Color(0xFF22C55E)
+                        Surface(
+                            color = successGreen.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, successGreen.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ai_key_verified_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = successGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Verified & Connected",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = successGreen
+                                    )
+                                    Text(
+                                        text = verificationState.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is AiKeyVerificationState.Failed -> {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = verificationState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    AiKeyVerificationState.Idle -> Unit
+                }
 
                 Text(
                     text = selectedProvider.keyPortalLabel,
@@ -233,7 +404,7 @@ fun KrypticAiApiKeyDialog(
                         .testTag("gemini_api_key_get_link")
                 )
 
-                if (hasKeyForSelected) {
+                if (hasKeyForSelected && !isTesting) {
                     TextButton(
                         onClick = {
                             onClearKey(selectedProvider)
@@ -255,21 +426,26 @@ fun KrypticAiApiKeyDialog(
         },
         confirmButton = {
             Button(
-                enabled = canSave,
+                enabled = canVerifyAndSave,
                 onClick = {
                     val effectiveKey = keyInput.trim().ifEmpty { null }
                     val effectiveModel = modelInput.trim().ifEmpty { selectedProvider.defaultModelId }
-                    onSaveConfig(selectedProvider, effectiveKey, effectiveModel)
-                    keyInput = ""
+                    val effectiveBaseUrl = if (selectedProvider == AiProvider.CUSTOM) {
+                        customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
+                    } else null
+                    onVerifyAndSaveConfig(selectedProvider, effectiveKey, effectiveModel, effectiveBaseUrl)
                 },
                 modifier = Modifier.testTag("gemini_api_key_save_button")
             ) {
-                Text("Save")
+                Text(if (isTesting) "Testing..." else "Verify & Save Key")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close")
+            TextButton(
+                enabled = !isTesting,
+                onClick = onDismiss
+            ) {
+                Text(if (verificationState is AiKeyVerificationState.Verified) "Done" else "Close")
             }
         }
     )

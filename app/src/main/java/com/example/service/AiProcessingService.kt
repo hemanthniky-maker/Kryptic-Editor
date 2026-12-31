@@ -50,6 +50,7 @@ data class AiServiceRequest(
     val provider: AiProvider,
     val apiKey: String,
     val modelId: String?,
+    val customBaseUrl: String? = null,
     val userPrompt: String,
     val targetClipId: String,
     val videoPath: String,
@@ -127,6 +128,7 @@ class AiProcessingService : Service() {
                     provider = request.provider,
                     apiKey = request.apiKey,
                     modelId = request.modelId,
+                    customBaseUrl = request.customBaseUrl,
                     userPrompt = request.userPrompt,
                     analysis = analysis,
                     hasBackgroundMusic = !request.musicCachePath.isNullOrBlank()
@@ -143,7 +145,7 @@ class AiProcessingService : Service() {
                 updateProgress(0.96f, "Applying timeline edits…")
                 _jobState.value = AiServiceJobState.Completed(
                     plan = plan,
-                    analysis = analysis.copy(audioMp3Base64 = null),
+                    analysis = analysis.copy(audioMp3Base64 = null, audioMp3Bytes = null),
                     targetClipId = request.targetClipId,
                     musicCachePath = request.musicCachePath,
                     musicUriString = request.musicUriString,

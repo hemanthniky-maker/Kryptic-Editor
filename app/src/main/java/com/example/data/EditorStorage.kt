@@ -542,6 +542,7 @@ object EditorStorage {
                     put("speed", a.speed.toDouble())
                     put("isReversed", a.isReversed)
                     a.reversedCachePath?.let { put("reversedCachePath", it) }
+                    put("duckUnderSpeech", a.duckUnderSpeech)
                 })
             }
         })
@@ -701,7 +702,8 @@ object EditorStorage {
                     linkGroupId = a.optString("linkGroupId", "").ifBlank { null },
                     speed = a.optDouble("speed", 1.0).toFloat(),
                     isReversed = hasRev,
-                    reversedCachePath = if (hasRev) revPath else null
+                    reversedCachePath = if (hasRev) revPath else null,
+                    duckUnderSpeech = a.optBoolean("duckUnderSpeech", false)
                 )
             }
         }

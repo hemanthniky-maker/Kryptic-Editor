@@ -178,6 +178,7 @@ fun EditorScreen(
     onResetClipTrim: (String) -> Unit,
     onTrimActive: (Long, Long) -> Unit,
     onMoveVideoClip: (String, String, Long) -> Unit,
+    onSwapVideoClips: (String, String) -> Unit = { _, _ -> },
     onSetImageDuration: (Long, Boolean) -> Unit,
     onSplit: () -> Unit,
     onDuplicate: () -> Unit,
@@ -216,6 +217,7 @@ fun EditorScreen(
     onTrimAudioClipByDelta: (String, Boolean, Long) -> Unit,
     onResetAudioClipTrim: (String) -> Unit,
     onMoveAudioClip: (String, String, Long) -> Unit,
+    onSwapAudioClips: (String, String) -> Unit = { _, _ -> },
     onDuplicateAudioClip: (String) -> Unit,
     onUpdateAudioTrack: (String, Boolean, (EditorAudioTrack) -> EditorAudioTrack) -> Unit,
     onToggleAudioTrackMute: (String) -> Unit,
@@ -253,8 +255,9 @@ fun EditorScreen(
     onDismissAiMagicSheet: () -> Unit = {},
     onOpenApiKeyDialog: () -> Unit = {},
     onDismissApiKeyDialog: () -> Unit = {},
-    onSaveAiProviderConfig: (AiProvider, String?, String) -> Unit = { _, _, _ -> },
+    onVerifyAndSaveAiProviderConfig: (AiProvider, String?, String, String?) -> Unit = { _, _, _, _ -> },
     onClearAiProviderKey: (AiProvider) -> Unit = {},
+    onResetAiKeyVerification: () -> Unit = {},
     onPickAiBackgroundMusic: () -> Unit = {},
     onClearAiBackgroundMusic: () -> Unit = {},
     onStartAiMagicEdit: (String) -> Unit = {},
@@ -280,8 +283,10 @@ fun EditorScreen(
         if (uiState.showApiKeyDialog) {
             KrypticAiApiKeyDialog(
                 settings = uiState.aiProviderSettings,
-                onSaveConfig = onSaveAiProviderConfig,
+                verificationState = uiState.aiKeyVerificationState,
+                onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
                 onClearKey = onClearAiProviderKey,
+                onResetVerification = onResetAiKeyVerification,
                 onDismiss = onDismissApiKeyDialog
             )
         }
@@ -580,6 +585,24 @@ fun EditorScreen(
             }
         }
 
+        val hasActiveForegroundClipAudio = activeClips.any { clip ->
+            !proj.isTrackMuted(clip.trackId) &&
+                !clip.muted &&
+                !clip.hasDetachedAudio &&
+                !clip.isImage &&
+                clip.hasAudio &&
+                clip.volume > 0.05f
+        }
+        val hasActiveNonDuckAudioTrack = proj.audioTracks.any { aud ->
+            !aud.duckUnderSpeech &&
+                !proj.isTrackMuted(aud.trackId) &&
+                !aud.muted &&
+                aud.volume > 0.05f &&
+                atMs >= aud.startOffsetMs &&
+                atMs < aud.timelineEndMs
+        }
+        val foregroundAudioActive = hasActiveForegroundClipAudio || hasActiveNonDuckAudioTrack
+
         proj.audioTracks.forEach { audio ->
             val ap = extraAudioPlayers[audio.id] ?: return@forEach
             val spd = audio.speed.coerceIn(0.25f, 4f)
@@ -601,7 +624,8 @@ fun EditorScreen(
                     lastSeekTargetPerAudio[audio.id] = targetSrc
                 }
                 val fadeMult = computeAudioFadeMultiplier(audio, localPos)
-                val desiredVol = (audio.volume.coerceIn(0f, 1f) * fadeMult)
+                val duckMult = if (audio.duckUnderSpeech && foregroundAudioActive) 0.32f else 1f
+                val desiredVol = (audio.volume.coerceIn(0f, 1f) * fadeMult * duckMult)
                 if (abs(ap.volume - desiredVol) > 0.01f) ap.volume = desiredVol
                 if (!ap.playWhenReady) ap.playWhenReady = true
             } else {
@@ -815,12 +839,14 @@ fun EditorScreen(
             onToggleClipMute = onToggleClipMuteById,
             onDeleteClip = onDeleteClipById,
             onMoveVideoClip = onMoveVideoClip,
+            onSwapVideoClips = onSwapVideoClips,
             onTrimAudioClipByDelta = onTrimAudioClipByDelta,
             onResetAudioClipTrim = onResetAudioClipTrim,
             onDuplicateAudioClip = onDuplicateAudioClip,
             onToggleAudioTrackMute = onToggleAudioTrackMute,
             onDeleteAudioTrack = onDeleteAudioTrack,
             onMoveAudioClip = onMoveAudioClip,
+            onSwapAudioClips = onSwapAudioClips,
             onTrimTextByDelta = onTrimTextByDelta,
             onUpdateText = onUpdateText,
             onDuplicateText = onDuplicateText,
@@ -877,6 +903,7 @@ fun EditorScreen(
                 onApplyPreset = onApplyPreset,
                 onUpdateGrade = onUpdateGrade,
                 onApplyGradeToAllClips = onApplyGradeToAllClips,
+                onSetAspectRatio = onSetAspectRatio,
                 onUpdateActiveClipTransform = onUpdateActiveClipTransform,
                 onResetActiveClipTransform = onResetActiveClipTransform,
                 onResetActiveTextTransform = onResetActiveTextTransform,
@@ -1092,8 +1119,10 @@ fun EditorScreen(
     if (uiState.showApiKeyDialog) {
         KrypticAiApiKeyDialog(
             settings = uiState.aiProviderSettings,
-            onSaveConfig = onSaveAiProviderConfig,
+            verificationState = uiState.aiKeyVerificationState,
+            onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
             onClearKey = onClearAiProviderKey,
+            onResetVerification = onResetAiKeyVerification,
             onDismiss = onDismissApiKeyDialog
         )
     }

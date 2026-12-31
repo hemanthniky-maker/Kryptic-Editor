@@ -32,21 +32,25 @@ object AiFfmpegMapper {
         val tempDir = File(context.cacheDir, "ai_render_${UUID.randomUUID().toString().take(8)}")
         tempDir.mkdirs()
         try {
+            val effectiveClips = AiTimelineBuilder.smoothAndPadCuts(
+                clips = plan.clips,
+                beatTimestampsSec = beatTimestampsSec,
+                videoDurationSec = if (videoDurationSec > 0.5) videoDurationSec else {
+                    plan.clips.maxOfOrNull { it.endSec } ?: 5.0
+                }
+            )
+            val remappedCaptions = AiTimelineBuilder.remapSourceCaptionsForPlan(plan.captions, effectiveClips)
+            val effectivePlan = plan.copy(clips = effectiveClips, captions = remappedCaptions)
+
             val supportsSubtitles = MediaProcessor.isFilterAvailable("subtitles") ||
                 MediaProcessor.isFilterAvailable("ass")
-            val srtFile = if (supportsSubtitles && plan.captions.isNotEmpty()) {
+            val srtFile = if (supportsSubtitles && effectivePlan.captions.isNotEmpty()) {
                 val target = File(tempDir, "captions.srt")
-                if (writeSrtFile(plan.captions, target)) target else null
+                if (writeSrtFile(effectivePlan.captions, target)) target else null
             } else {
                 null
             }
 
-            val snappedClips = if (beatTimestampsSec.isNotEmpty() && videoDurationSec > 0.5) {
-                snapClipsToBeats(plan.clips, beatTimestampsSec, videoDurationSec)
-            } else {
-                plan.clips
-            }
-            val effectivePlan = plan.copy(clips = snappedClips)
             val expectedDurationMs = (
                 effectivePlan.clips.sumOf { (it.endSec - it.startSec) / it.speed } * 1000.0
                 ).roundToLong().coerceAtLeast(500L)
@@ -169,12 +173,14 @@ object AiFfmpegMapper {
                 if (abs(voiceGain - 1.0) > 0.01) {
                     audioSteps += "volume=${fmt2(voiceGain)}"
                 }
-                if (fadeIn > 0.05) {
-                    audioSteps += "afade=t=in:st=0:d=${fmt3(fadeIn)}"
+                val audioFadeIn = maxOf(fadeIn, 0.08).coerceAtMost(clipOutDurSec * 0.45)
+                val audioFadeOut = maxOf(fadeOut, 0.08).coerceAtMost(clipOutDurSec * 0.45)
+                if (audioFadeIn > 0.02) {
+                    audioSteps += "afade=t=in:st=0:d=${fmt3(audioFadeIn)}"
                 }
-                if (fadeOut > 0.05) {
-                    val stOut = (clipOutDurSec - fadeOut).coerceAtLeast(0.0)
-                    audioSteps += "afade=t=out:st=${fmt3(stOut)}:d=${fmt3(fadeOut)}"
+                if (audioFadeOut > 0.02) {
+                    val stOut = (clipOutDurSec - audioFadeOut).coerceAtLeast(0.0)
+                    audioSteps += "afade=t=out:st=${fmt3(stOut)}:d=${fmt3(audioFadeOut)}"
                 }
                 audioSteps += "aformat=sample_rates=48000:channel_layouts=stereo"
                 filterParts += "[0:a]${audioSteps.joinToString(",")}[$aLabel]"
@@ -211,7 +217,9 @@ object AiFfmpegMapper {
             val durStr = fmt3(totalOutputSec.coerceAtLeast(0.25))
             filterParts += "[$musicInputIndex:a]atrim=duration=$durStr,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume=$vol[bgmusic]"
             if (inputHasAudio) {
-                filterParts += "[acat][bgmusic]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                filterParts += "[acat]asplit=2[acat_mix][acat_sc]"
+                filterParts += "[bgmusic][acat_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgduck]"
+                filterParts += "[acat_mix][bgduck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
             } else {
                 filterParts += "[bgmusic]anull[aout]"
             }

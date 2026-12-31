@@ -939,4 +939,112 @@ class EditorViewModelRobolectricTest {
         assertNotNull(loaded)
         assertEquals(1.15f, loaded!!.clips.first().endScale ?: 0f, 0.001f)
     }
+
+    @Test
+    fun `swapClips swaps same-track clips preserving gaps and cross-track clips cleanly`() {
+        val base = baseProject()
+        val vm = openTestProject(base)
+
+        // Same-track swap: clip1 (0..4000, 2000ms gap) <-> img1 (6000..10000)
+        vm.swapClips("clip1", "img1")
+        val afterSameTrack = vm.uiState.value.project!!
+        val swappedImg = afterSameTrack.clips.first { it.id == "img1" }
+        val swappedClip = afterSameTrack.clips.first { it.id == "clip1" }
+        assertEquals(0L, swappedImg.timelineStartMs)
+        assertEquals(6_000L, swappedClip.timelineStartMs)
+
+        // Undo restores initial layout cleanly
+        vm.undo()
+        val restored = vm.uiState.value.project!!
+        assertEquals(0L, restored.clips.first { it.id == "clip1" }.timelineStartMs)
+        assertEquals(6_000L, restored.clips.first { it.id == "img1" }.timelineStartMs)
+
+        // Cross-track swap with linked audio
+        vm.addTrack(EditorTrackType.VIDEO)
+        val v2Track = vm.uiState.value.project!!.videoTracks.first { it.id != "v1" }
+        vm.moveClip("img1", v2Track.id, 7_000L, recordUndo = true)
+        vm.swapClips("clip1", "img1")
+        val afterCrossTrack = vm.uiState.value.project!!
+        assertEquals(v2Track.id, afterCrossTrack.clips.first { it.id == "clip1" }.trackId)
+        assertEquals("v1", afterCrossTrack.clips.first { it.id == "img1" }.trackId)
+    }
+
+    @Test
+    fun `swapAudioClips and duckUnderSpeech and endScale reset work as expected`() = runBlocking {
+        val aPath = dummyFile("bg_music.mp3")
+        val secondAudio = EditorAudioTrack(
+            id = "aud2",
+            trackId = "a1",
+            sourceUriString = "file://$aPath",
+            cachePath = aPath,
+            displayName = "bg_music.mp3",
+            durationMs = 3_000L,
+            trimStartMs = 0L,
+            trimEndMs = 3_000L,
+            startOffsetMs = 6_000L,
+            duckUnderSpeech = true
+        )
+        val proj = baseProject().copy(audioTracks = baseProject().audioTracks + secondAudio)
+        val vm = openTestProject(proj)
+
+        // Verify duckUnderSpeech storage roundtrip
+        EditorStorage.saveDraft(app, proj)
+        val reloaded = EditorStorage.loadDraft(app, proj.id)!!
+        assertTrue(reloaded.audioTracks.first { it.id == "aud2" }.duckUnderSpeech)
+        assertFalse(reloaded.audioTracks.first { it.id == "aud1" }.duckUnderSpeech)
+
+        // Swap aud1 (1000..5000, 1000ms gap) <-> aud2 (6000..9000)
+        vm.swapAudioClips("aud1", "aud2")
+        val afterAudioSwap = vm.uiState.value.project!!
+        assertEquals(1_000L, afterAudioSwap.audioTracks.first { it.id == "aud2" }.startOffsetMs)
+        assertEquals(5_000L, afterAudioSwap.audioTracks.first { it.id == "aud1" }.startOffsetMs)
+
+        // Select aud2 and resetAudioVolume -> clears duckUnderSpeech
+        vm.selectAudioClip("aud2")
+        vm.resetActiveAudioVolume()
+        assertFalse(vm.uiState.value.project!!.audioTracks.first { it.id == "aud2" }.duckUnderSpeech)
+
+        // Update endScale via transform and resetActiveClipTransform
+        vm.selectClip("clip1")
+        vm.updateActiveClipTransform(true) { it.copy(scale = 1.0f, endScale = 1.2f) }
+        assertEquals(1.2f, vm.uiState.value.project!!.clips.first { it.id == "clip1" }.endScale ?: 0f, 0.001f)
+        vm.resetActiveClipTransform()
+        assertNull(vm.uiState.value.project!!.clips.first { it.id == "clip1" }.endScale)
+    }
+
+    @Test
+    fun `apiKeyManager stores encrypted keys models and custom baseUrl for all providers`() = runBlocking {
+        com.example.data.ApiKeyManager.setCipherForTesting(object : com.example.data.ApiKeyManager.KeyCipher {
+            override fun encrypt(plaintext: String): String = "enc:$plaintext"
+            override fun decrypt(encoded: String): String? = encoded.removePrefix("enc:")
+        })
+        try {
+            com.example.data.ApiKeyManager.saveProviderConfig(
+                app,
+                com.example.model.AiProvider.GROQ,
+                "gsk_test_12345678",
+                "llama-3.3-70b-versatile"
+            )
+            com.example.data.ApiKeyManager.saveProviderConfig(
+                app,
+                com.example.model.AiProvider.CUSTOM,
+                "sk_custom_9999",
+                "deepseek-chat",
+                customBaseUrl = "https://api.deepseek.com/v1/"
+            )
+            val settings = com.example.data.ApiKeyManager.getSettings(app)
+            assertEquals(com.example.model.AiProvider.CUSTOM, settings.selectedProvider)
+            assertTrue(settings.hasKeyFor(com.example.model.AiProvider.GROQ))
+            assertTrue(settings.hasKeyFor(com.example.model.AiProvider.CUSTOM))
+            assertEquals("https://api.deepseek.com/v1", settings.baseUrlFor(com.example.model.AiProvider.CUSTOM))
+            assertEquals("gsk_••••5678", settings.hintFor(com.example.model.AiProvider.GROQ))
+            assertEquals("sk_c••••9999", com.example.data.ApiKeyManager.getApiKey(app, com.example.model.AiProvider.CUSTOM)?.let {
+                com.example.data.ApiKeyManager.buildMaskedHint(it)
+            })
+            com.example.data.ApiKeyManager.clearApiKey(app, com.example.model.AiProvider.GROQ)
+            com.example.data.ApiKeyManager.clearApiKey(app, com.example.model.AiProvider.CUSTOM)
+        } finally {
+            com.example.data.ApiKeyManager.setCipherForTesting(null)
+        }
+    }
 }

@@ -331,7 +331,8 @@ object EditorExporter {
         filterParts += "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[abase]"
 
         var currentVLabel = "vbase"
-        val audioMixRefs = mutableListOf("[abase]")
+        val foregroundAudioRefs = mutableListOf<String>()
+        val duckedAudioRefs = mutableListOf<String>()
 
         // Precompute outgoing tail hold durations so adjacent clips remain visible under incoming transitions
         val tailHoldMsByClipId = mutableMapOf<String, Long>()
@@ -407,7 +408,7 @@ object EditorExporter {
             if (!clip.hasDetachedAudio && !project.isTrackMuted(clip.trackId) && !clip.isImage && clip.hasAudio && !clip.muted && clip.volume > 0.001f) {
                 val aLabel = "aclip$i"
                 filterParts += buildTimelineClipAudioChain(i, clip) + "[$aLabel]"
-                audioMixRefs += "[$aLabel]"
+                foregroundAudioRefs += "[$aLabel]"
             }
         }
 
@@ -457,16 +458,19 @@ object EditorExporter {
                 steps += "adelay=$delayMs|$delayMs"
             }
             filterParts += "[$inputIdx:a]${steps.joinToString(",")}[$trLabel]"
-            audioMixRefs += "[$trLabel]"
+            if (track.duckUnderSpeech) {
+                duckedAudioRefs += "[$trLabel]"
+            } else {
+                foregroundAudioRefs += "[$trLabel]"
+            }
         }
 
-        val finalALabel: String
-        if (audioMixRefs.size == 1) {
-            finalALabel = "abase"
-        } else {
-            filterParts += "${audioMixRefs.joinToString("")}amix=inputs=${audioMixRefs.size}:duration=first:dropout_transition=0:normalize=0,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[aout]"
-            finalALabel = "aout"
-        }
+        val (audioMixParts, finalALabel) = buildAudioMixFilterGraph(
+            foregroundRefs = foregroundAudioRefs,
+            duckedRefs = duckedAudioRefs,
+            totalDurSec = totalDurSec
+        )
+        filterParts += audioMixParts
 
         args += listOf(
             "-filter_complex", filterParts.joinToString(";"),
@@ -725,6 +729,39 @@ object EditorExporter {
         }
         stages += "atempo=${fmtFloat(remaining.coerceIn(0.5f, 2.0f))}"
         return stages.joinToString(",")
+    }
+
+    internal fun buildAudioMixFilterGraph(
+        foregroundRefs: List<String>,
+        duckedRefs: List<String>,
+        totalDurSec: String
+    ): Pair<List<String>, String> {
+        if (foregroundRefs.isEmpty() && duckedRefs.isEmpty()) {
+            return emptyList<String>() to "abase"
+        }
+        val parts = mutableListOf<String>()
+        if (duckedRefs.isEmpty()) {
+            val inputs = listOf("[abase]") + foregroundRefs
+            parts += "${inputs.joinToString("")}amix=inputs=${inputs.size}:duration=first:dropout_transition=0:normalize=0,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[aout]"
+            return parts to "aout"
+        }
+        if (foregroundRefs.isEmpty()) {
+            val inputs = listOf("[abase]") + duckedRefs
+            parts += "${inputs.joinToString("")}amix=inputs=${inputs.size}:duration=first:dropout_transition=0:normalize=0,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[aout]"
+            return parts to "aout"
+        }
+        val fgInputs = listOf("[abase]") + foregroundRefs
+        parts += "${fgInputs.joinToString("")}amix=inputs=${fgInputs.size}:duration=first:dropout_transition=0:normalize=0,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[afg]"
+        val bgInputStage = if (duckedRefs.size == 1) {
+            "${duckedRefs[0]}apad,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[abg_in]"
+        } else {
+            "${duckedRefs.joinToString("")}amix=inputs=${duckedRefs.size}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[abg_in]"
+        }
+        parts += bgInputStage
+        parts += "[afg]asplit=2[afg_mix][afg_sc]"
+        parts += "[abg_in][afg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[abg_duck]"
+        parts += "[afg_mix][abg_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:$totalDurSec,asetpts=PTS-STARTPTS[aout]"
+        return parts to "aout"
     }
 
     private fun fmtSec(ms: Long): String =

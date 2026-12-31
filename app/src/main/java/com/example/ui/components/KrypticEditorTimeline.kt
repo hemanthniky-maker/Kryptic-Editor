@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
@@ -131,7 +132,8 @@ private data class TimelineDragPreview(
     val targetTrackId: String,
     val startMs: Long,
     val durationMs: Long,
-    val snappedAtMs: Long?
+    val snappedAtMs: Long?,
+    val swapTargetId: String? = null
 )
 
 private data class TrackVerticalBounds(
@@ -247,12 +249,14 @@ fun KrypticEditorTimeline(
     onToggleClipMute: (clipId: String) -> Unit,
     onDeleteClip: (clipId: String) -> Unit,
     onMoveVideoClip: (clipId: String, targetTrackId: String, newStartMs: Long) -> Unit,
+    onSwapVideoClips: (sourceClipId: String, targetClipId: String) -> Unit = { _, _ -> },
     onTrimAudioClipByDelta: (audioId: String, isLeft: Boolean, deltaMs: Long) -> Unit,
     onResetAudioClipTrim: (audioId: String) -> Unit,
     onDuplicateAudioClip: (audioId: String) -> Unit,
     onToggleAudioTrackMute: (audioId: String) -> Unit,
     onDeleteAudioTrack: (audioId: String) -> Unit,
     onMoveAudioClip: (audioId: String, targetTrackId: String, newStartMs: Long) -> Unit,
+    onSwapAudioClips: (sourceAudioId: String, targetAudioId: String) -> Unit = { _, _ -> },
     onTrimTextByDelta: (textId: String, isLeft: Boolean, deltaMs: Long) -> Unit,
     onUpdateText: (textId: String, recordUndo: Boolean, transform: (EditorTextOverlay) -> EditorTextOverlay) -> Unit,
     onDuplicateText: (textId: String) -> Unit,
@@ -342,6 +346,7 @@ fun KrypticEditorTimeline(
 
     var dragPreview by remember { mutableStateOf<TimelineDragPreview?>(null) }
     var lastHapticSnapMs by remember { mutableStateOf<Long?>(null) }
+    var lastHapticSwapId by remember { mutableStateOf<String?>(null) }
     val trackBoundsMap = remember { mutableStateMapOf<String, TrackVerticalBounds>() }
 
     var menuTrack by remember { mutableStateOf<EditorTrack?>(null) }
@@ -942,6 +947,7 @@ fun KrypticEditorTimeline(
                                             isTrackLocked = track.locked,
                                             isTrackMuted = track.muted,
                                             isDraggingSource = isBeingDragged,
+                                            isSwapTarget = dragPreview?.swapTargetId == clip.id,
                                             isReversing = clip.id in reversingClipIds,
                                             menuExpanded = contextMenuTargetKey == itemKey && !isMultiSelect,
                                             onDismissMenu = { if (contextMenuTargetKey == itemKey) contextMenuTargetKey = null },
@@ -995,54 +1001,89 @@ fun KrypticEditorTimeline(
                                                 val curClip = latestProject.clips.firstOrNull { it.id == clip.id } ?: clip
                                                 val rawStart = (curClip.timelineStartMs + (dragDelta.x / latestPxPerMs).toLong()).coerceAtLeast(0L)
                                                 val targetId = findTargetTrackAtOffsetY(EditorTrackType.VIDEO, curClip.trackId, dragDelta.y)
-                                                val (snappedStart, hitAnchor) = computeSnappedStart(
-                                                    itemId = curClip.id,
-                                                    rawStartMs = rawStart,
-                                                    durationMs = curClip.effectiveDurationMs,
-                                                    excludeLinkGroupId = curClip.linkGroupId
-                                                )
-                                                val intervals = latestProject.clips
-                                                    .filter { it.trackId == targetId && it.id != curClip.id }
-                                                    .map { it.timelineStartMs to it.timelineEndMs }
-                                                val validStart = EditorViewModel.resolveNonOverlappingStart(
-                                                    intervals = intervals,
-                                                    requestedStartMs = snappedStart,
-                                                    itemDurationMs = curClip.effectiveDurationMs
-                                                )
-                                                val finalAnchor = resolveSnapAnchorAfterClamp(
-                                                    validStart = validStart,
-                                                    durationMs = curClip.effectiveDurationMs,
-                                                    snappedStart = snappedStart,
-                                                    hitAnchor = hitAnchor,
-                                                    intervals = intervals
-                                                )
-                                                if (finalAnchor != null && finalAnchor != lastHapticSnapMs) {
-                                                    lastHapticSnapMs = finalAnchor
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                } else if (finalAnchor == null) {
-                                                    lastHapticSnapMs = null
+                                                val draggedMoved = abs(rawStart - curClip.timelineStartMs) > 120L || targetId != curClip.trackId
+                                                val rawCenterMs = rawStart + curClip.effectiveDurationMs / 2L
+                                                val swapTarget = if (draggedMoved && !latestProject.isTrackLocked(targetId)) {
+                                                    latestProject.clips.firstOrNull { other ->
+                                                        other.trackId == targetId &&
+                                                            other.id != curClip.id &&
+                                                            rawCenterMs in other.timelineStartMs..other.timelineEndMs
+                                                    }
+                                                } else null
+                                                if (swapTarget != null) {
+                                                    if (swapTarget.id != lastHapticSwapId) {
+                                                        lastHapticSwapId = swapTarget.id
+                                                        lastHapticSnapMs = null
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    dragPreview = TimelineDragPreview(
+                                                        itemId = curClip.id,
+                                                        trackType = EditorTrackType.VIDEO,
+                                                        targetTrackId = targetId,
+                                                        startMs = swapTarget.timelineStartMs,
+                                                        durationMs = swapTarget.effectiveDurationMs,
+                                                        snappedAtMs = null,
+                                                        swapTargetId = swapTarget.id
+                                                    )
+                                                } else {
+                                                    lastHapticSwapId = null
+                                                    val (snappedStart, hitAnchor) = computeSnappedStart(
+                                                        itemId = curClip.id,
+                                                        rawStartMs = rawStart,
+                                                        durationMs = curClip.effectiveDurationMs,
+                                                        excludeLinkGroupId = curClip.linkGroupId
+                                                    )
+                                                    val intervals = latestProject.clips
+                                                        .filter { it.trackId == targetId && it.id != curClip.id }
+                                                        .map { it.timelineStartMs to it.timelineEndMs }
+                                                    val validStart = EditorViewModel.resolveNonOverlappingStart(
+                                                        intervals = intervals,
+                                                        requestedStartMs = snappedStart,
+                                                        itemDurationMs = curClip.effectiveDurationMs
+                                                    )
+                                                    val finalAnchor = resolveSnapAnchorAfterClamp(
+                                                        validStart = validStart,
+                                                        durationMs = curClip.effectiveDurationMs,
+                                                        snappedStart = snappedStart,
+                                                        hitAnchor = hitAnchor,
+                                                        intervals = intervals
+                                                    )
+                                                    if (finalAnchor != null && finalAnchor != lastHapticSnapMs) {
+                                                        lastHapticSnapMs = finalAnchor
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    } else if (finalAnchor == null) {
+                                                        lastHapticSnapMs = null
+                                                    }
+                                                    dragPreview = TimelineDragPreview(
+                                                        itemId = curClip.id,
+                                                        trackType = EditorTrackType.VIDEO,
+                                                        targetTrackId = targetId,
+                                                        startMs = validStart,
+                                                        durationMs = curClip.effectiveDurationMs,
+                                                        snappedAtMs = finalAnchor,
+                                                        swapTargetId = null
+                                                    )
                                                 }
-                                                dragPreview = TimelineDragPreview(
-                                                    itemId = curClip.id,
-                                                    trackType = EditorTrackType.VIDEO,
-                                                    targetTrackId = targetId,
-                                                    startMs = validStart,
-                                                    durationMs = curClip.effectiveDurationMs,
-                                                    snappedAtMs = finalAnchor
-                                                )
                                             },
                                             onDragDrop = {
                                                 val pending = dragPreview
                                                 dragPreview = null
                                                 lastHapticSnapMs = null
+                                                lastHapticSwapId = null
                                                 if (pending != null && pending.itemId == clip.id) {
-                                                    onMoveVideoClip(clip.id, pending.targetTrackId, pending.startMs)
-                                                    onCommitContinuousEdit()
+                                                    val swapId = pending.swapTargetId
+                                                    if (swapId != null) {
+                                                        onSwapVideoClips(clip.id, swapId)
+                                                    } else {
+                                                        onMoveVideoClip(clip.id, pending.targetTrackId, pending.startMs)
+                                                        onCommitContinuousEdit()
+                                                    }
                                                 }
                                             },
                                             onDragCancel = {
                                                 dragPreview = null
                                                 lastHapticSnapMs = null
+                                                lastHapticSwapId = null
                                             },
                                             onSplitAtPlayhead = onSplitAtPlayhead,
                                             onDuplicate = { onDuplicateClip(clip.id) },
@@ -1125,6 +1166,7 @@ fun KrypticEditorTimeline(
                                             isTrackLocked = track.locked,
                                             isTrackMuted = track.muted,
                                             isDraggingSource = isBeingDragged,
+                                            isSwapTarget = dragPreview?.swapTargetId == audioClip.id,
                                             menuExpanded = contextMenuTargetKey == itemKey && !isMultiSelect,
                                             onDismissMenu = { if (contextMenuTargetKey == itemKey) contextMenuTargetKey = null },
                                             peaks = waveforms[audioClip.id].orEmpty(),
@@ -1170,54 +1212,89 @@ fun KrypticEditorTimeline(
                                                 val cur = latestProject.audioTracks.firstOrNull { it.id == audioClip.id } ?: audioClip
                                                 val rawStart = (cur.startOffsetMs + (dragDelta.x / latestPxPerMs).toLong()).coerceAtLeast(0L)
                                                 val targetId = findTargetTrackAtOffsetY(EditorTrackType.AUDIO, cur.trackId, dragDelta.y)
-                                                val (snappedStart, hitAnchor) = computeSnappedStart(
-                                                    itemId = cur.id,
-                                                    rawStartMs = rawStart,
-                                                    durationMs = cur.trimmedDurationMs,
-                                                    excludeLinkGroupId = cur.linkGroupId
-                                                )
-                                                val intervals = latestProject.audioTracks
-                                                    .filter { it.trackId == targetId && it.id != cur.id }
-                                                    .map { it.startOffsetMs to it.timelineEndMs }
-                                                val validStart = EditorViewModel.resolveNonOverlappingStart(
-                                                    intervals = intervals,
-                                                    requestedStartMs = snappedStart,
-                                                    itemDurationMs = cur.trimmedDurationMs
-                                                )
-                                                val finalAnchor = resolveSnapAnchorAfterClamp(
-                                                    validStart = validStart,
-                                                    durationMs = cur.trimmedDurationMs,
-                                                    snappedStart = snappedStart,
-                                                    hitAnchor = hitAnchor,
-                                                    intervals = intervals
-                                                )
-                                                if (finalAnchor != null && finalAnchor != lastHapticSnapMs) {
-                                                    lastHapticSnapMs = finalAnchor
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                } else if (finalAnchor == null) {
-                                                    lastHapticSnapMs = null
+                                                val draggedMoved = abs(rawStart - cur.startOffsetMs) > 120L || targetId != cur.trackId
+                                                val rawCenterMs = rawStart + cur.trimmedDurationMs / 2L
+                                                val swapTarget = if (draggedMoved && !latestProject.isTrackLocked(targetId)) {
+                                                    latestProject.audioTracks.firstOrNull { other ->
+                                                        other.trackId == targetId &&
+                                                            other.id != cur.id &&
+                                                            rawCenterMs in other.startOffsetMs..other.timelineEndMs
+                                                    }
+                                                } else null
+                                                if (swapTarget != null) {
+                                                    if (swapTarget.id != lastHapticSwapId) {
+                                                        lastHapticSwapId = swapTarget.id
+                                                        lastHapticSnapMs = null
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    dragPreview = TimelineDragPreview(
+                                                        itemId = cur.id,
+                                                        trackType = EditorTrackType.AUDIO,
+                                                        targetTrackId = targetId,
+                                                        startMs = swapTarget.startOffsetMs,
+                                                        durationMs = swapTarget.trimmedDurationMs,
+                                                        snappedAtMs = null,
+                                                        swapTargetId = swapTarget.id
+                                                    )
+                                                } else {
+                                                    lastHapticSwapId = null
+                                                    val (snappedStart, hitAnchor) = computeSnappedStart(
+                                                        itemId = cur.id,
+                                                        rawStartMs = rawStart,
+                                                        durationMs = cur.trimmedDurationMs,
+                                                        excludeLinkGroupId = cur.linkGroupId
+                                                    )
+                                                    val intervals = latestProject.audioTracks
+                                                        .filter { it.trackId == targetId && it.id != cur.id }
+                                                        .map { it.startOffsetMs to it.timelineEndMs }
+                                                    val validStart = EditorViewModel.resolveNonOverlappingStart(
+                                                        intervals = intervals,
+                                                        requestedStartMs = snappedStart,
+                                                        itemDurationMs = cur.trimmedDurationMs
+                                                    )
+                                                    val finalAnchor = resolveSnapAnchorAfterClamp(
+                                                        validStart = validStart,
+                                                        durationMs = cur.trimmedDurationMs,
+                                                        snappedStart = snappedStart,
+                                                        hitAnchor = hitAnchor,
+                                                        intervals = intervals
+                                                    )
+                                                    if (finalAnchor != null && finalAnchor != lastHapticSnapMs) {
+                                                        lastHapticSnapMs = finalAnchor
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    } else if (finalAnchor == null) {
+                                                        lastHapticSnapMs = null
+                                                    }
+                                                    dragPreview = TimelineDragPreview(
+                                                        itemId = cur.id,
+                                                        trackType = EditorTrackType.AUDIO,
+                                                        targetTrackId = targetId,
+                                                        startMs = validStart,
+                                                        durationMs = cur.trimmedDurationMs,
+                                                        snappedAtMs = finalAnchor,
+                                                        swapTargetId = null
+                                                    )
                                                 }
-                                                dragPreview = TimelineDragPreview(
-                                                    itemId = cur.id,
-                                                    trackType = EditorTrackType.AUDIO,
-                                                    targetTrackId = targetId,
-                                                    startMs = validStart,
-                                                    durationMs = cur.trimmedDurationMs,
-                                                    snappedAtMs = finalAnchor
-                                                )
                                             },
                                             onDragDrop = {
                                                 val pending = dragPreview
                                                 dragPreview = null
                                                 lastHapticSnapMs = null
+                                                lastHapticSwapId = null
                                                 if (pending != null && pending.itemId == audioClip.id) {
-                                                    onMoveAudioClip(audioClip.id, pending.targetTrackId, pending.startMs)
-                                                    onCommitContinuousEdit()
+                                                    val swapId = pending.swapTargetId
+                                                    if (swapId != null) {
+                                                        onSwapAudioClips(audioClip.id, swapId)
+                                                    } else {
+                                                        onMoveAudioClip(audioClip.id, pending.targetTrackId, pending.startMs)
+                                                        onCommitContinuousEdit()
+                                                    }
                                                 }
                                             },
                                             onDragCancel = {
                                                 dragPreview = null
                                                 lastHapticSnapMs = null
+                                                lastHapticSwapId = null
                                             },
                                             onDuplicate = { onDuplicateAudioClip(audioClip.id) },
                                             onToggleMute = { onToggleAudioTrackMute(audioClip.id) },
@@ -1408,15 +1485,20 @@ fun KrypticEditorTimeline(
                                 }
                             }
 
-                            // Ghost target placement box matching exact final drop timestamp
+                            // Ghost target placement box matching exact final drop timestamp or Swap indicator
                             val preview = dragPreview
                             if (preview != null && preview.targetTrackId == track.id) {
+                                val isSwapMode = preview.swapTargetId != null
                                 val ghostStartDp = ((preview.startMs / 1000f) * dpPerSec).dp
                                 val ghostWidthDp = ((preview.durationMs / 1000f) * dpPerSec).coerceAtLeast(24f).dp
-                                val ghostColor = when (preview.trackType) {
-                                    EditorTrackType.VIDEO -> primary
-                                    EditorTrackType.AUDIO -> tertiary
-                                    EditorTrackType.TEXT -> secondary
+                                val ghostColor = if (isSwapMode) {
+                                    secondary
+                                } else {
+                                    when (preview.trackType) {
+                                        EditorTrackType.VIDEO -> primary
+                                        EditorTrackType.AUDIO -> tertiary
+                                        EditorTrackType.TEXT -> secondary
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
@@ -1425,30 +1507,49 @@ fun KrypticEditorTimeline(
                                         .fillMaxHeight()
                                         .drawBehind {
                                             drawRoundRect(
-                                                color = ghostColor.copy(alpha = 0.22f),
+                                                color = ghostColor.copy(alpha = if (isSwapMode) 0.28f else 0.22f),
                                                 cornerRadius = CornerRadius(18f, 18f)
                                             )
                                             drawRoundRect(
                                                 color = ghostColor,
                                                 cornerRadius = CornerRadius(18f, 18f),
                                                 style = Stroke(
-                                                    width = 4f,
-                                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+                                                    width = if (isSwapMode) 5f else 4f,
+                                                    pathEffect = if (isSwapMode) null else PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
                                                 )
                                             )
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Surface(
-                                        color = Color.Black.copy(alpha = 0.84f),
+                                        color = Color.Black.copy(alpha = 0.88f),
                                         shape = RoundedCornerShape(6.dp)
                                     ) {
-                                        Text(
-                                            text = formatTimecode(preview.startMs),
-                                            style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                                            color = ghostColor,
-                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            if (isSwapMode) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.SwapHoriz,
+                                                    contentDescription = "Swap clip",
+                                                    tint = ghostColor,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                Text(
+                                                    text = "Swap",
+                                                    style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                                    color = ghostColor
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = formatTimecode(preview.startMs),
+                                                    style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                                    color = ghostColor
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1711,6 +1812,7 @@ private fun TimelineVideoClipItem(
     isTrackLocked: Boolean,
     isTrackMuted: Boolean,
     isDraggingSource: Boolean,
+    isSwapTarget: Boolean = false,
     isReversing: Boolean,
     menuExpanded: Boolean,
     onDismissMenu: () -> Unit,
@@ -1762,12 +1864,17 @@ private fun TimelineVideoClipItem(
         else -> 2.dp
     }
     val borderStrokeDp = when {
+        isSwapTarget -> 2.5.dp
         !isSelected -> if (widthDp >= 16.dp) 1.dp else 0.5.dp
         widthDp >= 36.dp -> 2.5.dp
         widthDp >= 16.dp -> 1.5.dp
         else -> 1.dp
     }
-    val borderColor = if (isSelected) primary else Color.White.copy(alpha = 0.1f)
+    val borderColor = when {
+        isSwapTarget -> secondary
+        isSelected -> primary
+        else -> Color.White.copy(alpha = 0.1f)
+    }
     val showFadeHandles = showSingleHandles && (widthDp >= 100.dp || (isFadesSheetOpen && widthDp >= 44.dp))
     val yieldTrimToFades = showSingleHandles && isFadesSheetOpen && widthDp >= 44.dp
 
@@ -2115,6 +2222,7 @@ private fun TimelineAudioClipItem(
     isTrackLocked: Boolean,
     isTrackMuted: Boolean,
     isDraggingSource: Boolean,
+    isSwapTarget: Boolean = false,
     menuExpanded: Boolean,
     onDismissMenu: () -> Unit,
     peaks: List<Float>,
@@ -2163,12 +2271,17 @@ private fun TimelineAudioClipItem(
         else -> 2.dp
     }
     val borderStrokeDp = when {
+        isSwapTarget -> 2.5.dp
         !isSelected -> if (widthDp >= 16.dp) 1.dp else 0.5.dp
         widthDp >= 36.dp -> 2.5.dp
         widthDp >= 16.dp -> 1.5.dp
         else -> 1.dp
     }
-    val borderColor = if (isSelected) tertiary else tertiary.copy(alpha = 0.45f)
+    val borderColor = when {
+        isSwapTarget -> secondary
+        isSelected -> tertiary
+        else -> tertiary.copy(alpha = 0.45f)
+    }
     val effectivelyMuted = audioClip.muted || isTrackMuted
     val showFadeHandles = showSingleHandles && (widthDp >= 100.dp || (isFadesSheetOpen && widthDp >= 44.dp))
     val yieldTrimToFades = showSingleHandles && isFadesSheetOpen && widthDp >= 44.dp

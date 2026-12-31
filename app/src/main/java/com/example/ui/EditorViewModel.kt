@@ -28,6 +28,7 @@ import com.example.data.EditorExporter
 import com.example.data.EditorStorage
 import com.example.data.MediaProcessor
 import com.example.data.SrtParser
+import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiProvider
 import com.example.model.AspectRatioPreset
@@ -1377,6 +1378,110 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Swaps two video/photo clips on the same track (preserving sequence gaps cleanly without overlap)
+     * or across two VIDEO tracks, keeping linked audio clips synchronized when unlocked.
+     */
+    fun swapClips(sourceClipId: String, targetClipId: String) {
+        if (sourceClipId == targetClipId) return
+        val project = _uiState.value.project ?: return
+        val src = project.clips.firstOrNull { it.id == sourceClipId } ?: return
+        val dst = project.clips.firstOrNull { it.id == targetClipId } ?: return
+        if (project.isTrackLocked(src.trackId) || project.isTrackLocked(dst.trackId)) return
+
+        val updatedStartByClipId = mutableMapOf<String, Long>()
+        val updatedTrackByClipId = mutableMapOf<String, String>()
+
+        if (src.trackId == dst.trackId) {
+            val lane = project.clips.filter { it.trackId == src.trackId }.sortedBy { it.timelineStartMs }
+            val srcIdx = lane.indexOfFirst { it.id == src.id }
+            val dstIdx = lane.indexOfFirst { it.id == dst.id }
+            if (srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx) return
+
+            val lo = minOf(srcIdx, dstIdx)
+            val hi = maxOf(srcIdx, dstIdx)
+            val gapsAfter = (lo until hi).map { idx ->
+                (lane[idx + 1].timelineStartMs - lane[idx].timelineEndMs).coerceAtLeast(0L)
+            }
+            val reordered = lane.toMutableList().apply {
+                val tmp = this[srcIdx]
+                this[srcIdx] = this[dstIdx]
+                this[dstIdx] = tmp
+            }
+            var cursor = lane[lo].timelineStartMs
+            for (k in lo..hi) {
+                val c = reordered[k]
+                updatedStartByClipId[c.id] = cursor
+                cursor += c.effectiveDurationMs
+                if (k < hi) cursor += gapsAfter[k - lo]
+            }
+        } else {
+            val dstIntervals = project.clips
+                .filter { it.trackId == dst.trackId && it.id != dst.id && it.id != src.id }
+                .map { it.timelineStartMs to it.timelineEndMs }
+            val srcNewStart = resolveNonOverlappingStart(
+                intervals = dstIntervals,
+                requestedStartMs = dst.timelineStartMs,
+                itemDurationMs = src.effectiveDurationMs
+            )
+            val srcIntervals = project.clips
+                .filter { it.trackId == src.trackId && it.id != src.id && it.id != dst.id }
+                .map { it.timelineStartMs to it.timelineEndMs }
+            val dstNewStart = resolveNonOverlappingStart(
+                intervals = srcIntervals,
+                requestedStartMs = src.timelineStartMs,
+                itemDurationMs = dst.effectiveDurationMs
+            )
+            updatedTrackByClipId[src.id] = dst.trackId
+            updatedStartByClipId[src.id] = srcNewStart
+            updatedTrackByClipId[dst.id] = src.trackId
+            updatedStartByClipId[dst.id] = dstNewStart
+        }
+
+        val updatedClips = project.clips.map { c ->
+            val nextTrack = updatedTrackByClipId[c.id] ?: c.trackId
+            val nextStart = updatedStartByClipId[c.id] ?: c.timelineStartMs
+            if (nextTrack != c.trackId || nextStart != c.timelineStartMs) {
+                c.copy(trackId = nextTrack, timelineStartMs = nextStart)
+            } else c
+        }
+
+        // Keep any linked audio tracks synchronized with moved clips
+        val movedLinkStarts = updatedClips
+            .filter { it.id in updatedStartByClipId && it.linkGroupId != null }
+            .associate { it.linkGroupId!! to it.timelineStartMs }
+        var workingAudios = project.audioTracks
+        if (movedLinkStarts.isNotEmpty()) {
+            movedLinkStarts.forEach { (linkId, newClipStart) ->
+                workingAudios = workingAudios.map { aud ->
+                    if (aud.linkGroupId == linkId && !project.isTrackLocked(aud.trackId)) {
+                        val otherIntervals = workingAudios
+                            .filter { it.trackId == aud.trackId && it.id != aud.id && it.linkGroupId !in movedLinkStarts.keys }
+                            .map { it.startOffsetMs to it.timelineEndMs }
+                        val resolvedAudStart = resolveNonOverlappingStart(
+                            intervals = otherIntervals,
+                            requestedStartMs = newClipStart,
+                            itemDurationMs = aud.trimmedDurationMs
+                        )
+                        aud.copy(startOffsetMs = resolvedAudStart)
+                    } else aud
+                }
+            }
+        }
+
+        val nextProj = project.copy(
+            clips = updatedClips,
+            audioTracks = workingAudios,
+            updatedAtMs = System.currentTimeMillis()
+        ).ensureTracksAndClamp()
+        commitProject(
+            nextProj,
+            activeClipId = sourceClipId,
+            activeAudioClipId = null,
+            activeTextId = null
+        )
+    }
+
     fun splitAtPlayhead() {
         flushContinuousEditIfNeeded()
         val state = _uiState.value
@@ -2410,7 +2515,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetActiveAudioVolume() {
         val active = _uiState.value.activeAudioClip ?: return
-        updateAudioTrack(active.id, recordUndo = true) { it.copy(volume = 0.85f, muted = false) }
+        updateAudioTrack(active.id, recordUndo = true) {
+            it.copy(volume = 0.85f, muted = false, duckUnderSpeech = false)
+        }
     }
 
     fun resetActiveAudioFades() {
@@ -2993,6 +3100,108 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         }
+    }
+
+    /**
+     * Swaps two audio clips on the same AUDIO track (preserving gaps cleanly) or across two AUDIO tracks.
+     */
+    fun swapAudioClips(sourceAudioId: String, targetAudioId: String) {
+        if (sourceAudioId == targetAudioId) return
+        val project = _uiState.value.project ?: return
+        val src = project.audioTracks.firstOrNull { it.id == sourceAudioId } ?: return
+        val dst = project.audioTracks.firstOrNull { it.id == targetAudioId } ?: return
+        if (project.isTrackLocked(src.trackId) || project.isTrackLocked(dst.trackId)) return
+
+        val updatedStartByAudioId = mutableMapOf<String, Long>()
+        val updatedTrackByAudioId = mutableMapOf<String, String>()
+
+        if (src.trackId == dst.trackId) {
+            val lane = project.audioTracks.filter { it.trackId == src.trackId }.sortedBy { it.startOffsetMs }
+            val srcIdx = lane.indexOfFirst { it.id == src.id }
+            val dstIdx = lane.indexOfFirst { it.id == dst.id }
+            if (srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx) return
+
+            val lo = minOf(srcIdx, dstIdx)
+            val hi = maxOf(srcIdx, dstIdx)
+            val gapsAfter = (lo until hi).map { idx ->
+                (lane[idx + 1].startOffsetMs - lane[idx].timelineEndMs).coerceAtLeast(0L)
+            }
+            val reordered = lane.toMutableList().apply {
+                val tmp = this[srcIdx]
+                this[srcIdx] = this[dstIdx]
+                this[dstIdx] = tmp
+            }
+            var cursor = lane[lo].startOffsetMs
+            for (k in lo..hi) {
+                val a = reordered[k]
+                updatedStartByAudioId[a.id] = cursor
+                cursor += a.trimmedDurationMs
+                if (k < hi) cursor += gapsAfter[k - lo]
+            }
+        } else {
+            val dstIntervals = project.audioTracks
+                .filter { it.trackId == dst.trackId && it.id != dst.id && it.id != src.id }
+                .map { it.startOffsetMs to it.timelineEndMs }
+            val srcNewStart = resolveNonOverlappingStart(
+                intervals = dstIntervals,
+                requestedStartMs = dst.startOffsetMs,
+                itemDurationMs = src.trimmedDurationMs
+            )
+            val srcIntervals = project.audioTracks
+                .filter { it.trackId == src.trackId && it.id != src.id && it.id != dst.id }
+                .map { it.startOffsetMs to it.timelineEndMs }
+            val dstNewStart = resolveNonOverlappingStart(
+                intervals = srcIntervals,
+                requestedStartMs = src.startOffsetMs,
+                itemDurationMs = dst.trimmedDurationMs
+            )
+            updatedTrackByAudioId[src.id] = dst.trackId
+            updatedStartByAudioId[src.id] = srcNewStart
+            updatedTrackByAudioId[dst.id] = src.trackId
+            updatedStartByAudioId[dst.id] = dstNewStart
+        }
+
+        val updatedAudios = project.audioTracks.map { a ->
+            val nextTrack = updatedTrackByAudioId[a.id] ?: a.trackId
+            val nextStart = updatedStartByAudioId[a.id] ?: a.startOffsetMs
+            if (nextTrack != a.trackId || nextStart != a.startOffsetMs) {
+                a.copy(trackId = nextTrack, startOffsetMs = nextStart)
+            } else a
+        }
+
+        val movedLinkStarts = updatedAudios
+            .filter { it.id in updatedStartByAudioId && it.linkGroupId != null }
+            .associate { it.linkGroupId!! to it.startOffsetMs }
+        var workingClips = project.clips
+        if (movedLinkStarts.isNotEmpty()) {
+            movedLinkStarts.forEach { (linkId, newAudioStart) ->
+                workingClips = workingClips.map { c ->
+                    if (c.linkGroupId == linkId && !project.isTrackLocked(c.trackId)) {
+                        val otherIntervals = workingClips
+                            .filter { it.trackId == c.trackId && it.id != c.id && it.linkGroupId !in movedLinkStarts.keys }
+                            .map { it.timelineStartMs to it.timelineEndMs }
+                        val resolvedClipStart = resolveNonOverlappingStart(
+                            intervals = otherIntervals,
+                            requestedStartMs = newAudioStart,
+                            itemDurationMs = c.effectiveDurationMs
+                        )
+                        c.copy(timelineStartMs = resolvedClipStart)
+                    } else c
+                }
+            }
+        }
+
+        val nextProj = project.copy(
+            clips = workingClips,
+            audioTracks = updatedAudios,
+            updatedAtMs = System.currentTimeMillis()
+        ).ensureTracksAndClamp()
+        commitProject(
+            nextProj,
+            activeClipId = null,
+            activeAudioClipId = sourceAudioId,
+            activeTextId = null
+        )
     }
 
     fun duplicateAudioClip(id: String) {
@@ -3716,40 +3925,104 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openApiKeyDialog() {
-        _uiState.update { it.copy(showApiKeyDialog = true) }
+        _uiState.update {
+            it.copy(
+                showApiKeyDialog = true,
+                aiKeyVerificationState = AiKeyVerificationState.Idle
+            )
+        }
     }
 
     fun dismissApiKeyDialog() {
+        val currentState = _uiState.value
+        val shouldOpenSheet = openAiSheetAfterKeySaved &&
+            (currentState.aiKeyVerificationState is AiKeyVerificationState.Verified ||
+                currentState.aiProviderSettings.hasActiveKey)
         openAiSheetAfterKeySaved = false
-        _uiState.update { it.copy(showApiKeyDialog = false) }
+        _uiState.update {
+            it.copy(
+                showApiKeyDialog = false,
+                aiKeyVerificationState = AiKeyVerificationState.Idle,
+                showAiMagicSheet = if (shouldOpenSheet) true else it.showAiMagicSheet
+            )
+        }
     }
 
-    fun saveAiProviderConfig(provider: AiProvider, rawKey: String?, modelId: String) {
+    fun resetAiKeyVerification() {
+        if (_uiState.value.aiKeyVerificationState != AiKeyVerificationState.Idle) {
+            _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Idle) }
+        }
+    }
+
+    fun verifyAndSaveAiProviderConfig(
+        provider: AiProvider,
+        rawKey: String?,
+        modelId: String,
+        customBaseUrl: String?
+    ) {
         viewModelScope.launch {
             val app = getApplication<Application>()
-            runCatching {
-                val hasExisting = ApiKeyManager.hasApiKey(app, provider)
-                if (rawKey.isNullOrBlank() && !hasExisting) {
-                    error("Please paste your ${provider.displayName} API key.")
+            val cleanedRaw = rawKey?.trim().orEmpty()
+            val resolvedKey = cleanedRaw.ifEmpty {
+                ApiKeyManager.getApiKey(app, provider).orEmpty()
+            }
+            if (resolvedKey.isBlank()) {
+                _uiState.update {
+                    it.copy(
+                        aiKeyVerificationState = AiKeyVerificationState.Failed(
+                            "Please paste your ${provider.displayName} API key."
+                        )
+                    )
                 }
+                return@launch
+            }
+
+            if (provider == AiProvider.CUSTOM && customBaseUrl.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        aiKeyVerificationState = AiKeyVerificationState.Failed(
+                            "Enter the Base URL for your custom OpenAI-compatible endpoint."
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Testing) }
+
+            val effectiveModel = modelId.trim().ifEmpty { provider.defaultModelId }
+            val result = AiDirectorService.verifyProviderKey(
+                provider = provider,
+                apiKey = resolvedKey,
+                modelId = effectiveModel,
+                customBaseUrl = customBaseUrl
+            )
+
+            result.onSuccess { message ->
                 ApiKeyManager.saveProviderConfig(
                     context = app,
                     provider = provider,
-                    rawKey = rawKey,
-                    modelId = modelId
+                    rawKey = cleanedRaw.ifEmpty { null },
+                    modelId = effectiveModel,
+                    customBaseUrl = customBaseUrl
                 )
-            }.onSuccess {
-                val shouldOpenSheet = openAiSheetAfterKeySaved
-                openAiSheetAfterKeySaved = false
                 _uiState.update {
                     it.copy(
-                        showApiKeyDialog = false,
-                        showAiMagicSheet = if (shouldOpenSheet) true else it.showAiMagicSheet
+                        aiKeyVerificationState = AiKeyVerificationState.Verified(
+                            provider = provider,
+                            message = message
+                        )
                     )
                 }
-                emit(EditorEvent.ShowMessage("${provider.displayName} settings saved securely on-device."))
+                emit(EditorEvent.ShowMessage("${provider.displayName} verified & saved securely on-device."))
             }.onFailure { err ->
-                emit(EditorEvent.ShowMessage(err.message ?: "Failed to save API settings."))
+                _uiState.update {
+                    it.copy(
+                        aiKeyVerificationState = AiKeyVerificationState.Failed(
+                            err.message ?: "Verification failed for ${provider.displayName}."
+                        )
+                    )
+                }
             }
         }
     }
@@ -3759,6 +4032,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val app = getApplication<Application>()
             runCatching { ApiKeyManager.clearApiKey(app, provider) }
                 .onSuccess {
+                    _uiState.update { it.copy(aiKeyVerificationState = AiKeyVerificationState.Idle) }
                     emit(EditorEvent.ShowMessage("Saved ${provider.displayName} API key cleared."))
                 }
         }
@@ -3888,6 +4162,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 provider = provider,
                 apiKey = apiKey,
                 modelId = settings.modelIdFor(provider),
+                customBaseUrl = settings.baseUrlFor(provider),
                 userPrompt = userPrompt,
                 targetClipId = targetClip.id,
                 videoPath = targetClip.effectivePlaybackPath,

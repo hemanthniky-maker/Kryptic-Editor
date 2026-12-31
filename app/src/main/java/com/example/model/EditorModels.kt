@@ -269,7 +269,8 @@ data class EditorAudioTrack(
     val linkGroupId: String? = null,
     val speed: Float = 1f,
     val isReversed: Boolean = false,
-    val reversedCachePath: String? = null
+    val reversedCachePath: String? = null,
+    val duckUnderSpeech: Boolean = false
 ) {
     val effectivePlaybackPath: String
         get() = if (isReversed && !reversedCachePath.isNullOrBlank()) reversedCachePath else cachePath
@@ -284,7 +285,7 @@ data class EditorAudioTrack(
         get() = startOffsetMs + trimmedDurationMs
 
     val isSpeedModified: Boolean get() = abs(speed - 1f) > 0.01f
-    val isVolumeModified: Boolean get() = muted || abs(volume - 0.85f) > 0.01f
+    val isVolumeModified: Boolean get() = muted || duckUnderSpeech || abs(volume - 0.85f) > 0.01f
     val isFadesModified: Boolean get() = fadeInMs > 0L || fadeOutMs > 0L
     val isTrimModified: Boolean get() = trimStartMs > 0L || trimEndMs < durationMs
 
@@ -657,6 +658,7 @@ data class EditorUiState(
     val showExportSheet: Boolean = false,
     val exportState: EditorExportState = EditorExportState.Idle,
     val aiProviderSettings: AiProviderSettings = AiProviderSettings(),
+    val aiKeyVerificationState: AiKeyVerificationState = AiKeyVerificationState.Idle,
     val showApiKeyDialog: Boolean = false,
     val showAiMagicSheet: Boolean = false,
     val aiMusicUriString: String? = null,

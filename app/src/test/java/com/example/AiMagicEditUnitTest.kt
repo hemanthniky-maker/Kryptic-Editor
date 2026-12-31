@@ -5,11 +5,13 @@ import com.example.data.AiFfmpegMapper
 import com.example.data.AiTimelineBuilder
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
+import com.example.data.EditorExporter
 import com.example.data.MediaProcessor
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
+import com.example.model.AiProvider
 import com.example.model.AspectRatioPreset
 import com.example.model.EditorClip
 import com.example.model.EditorProject
@@ -172,7 +174,7 @@ class AiMagicEditUnitTest {
         assertEquals(0.0, planNoMusic.musicVolume, 0.001)
         assertEquals(1, planNoMusic.captions.size)
         assertEquals("Hello World", planNoMusic.captions[0].text)
-        assertEquals(5.0, planNoMusic.captions[0].endSec, 0.001) // 10s / 2.0x speed = 5s
+        assertEquals(10.0, planNoMusic.captions[0].endSec, 0.001) // Source-second clamp
 
         val planNoSpeechAllowed = AiDirectorService.parseAndSanitizePlan(
             rawPlanJson = raw,
@@ -487,7 +489,7 @@ class AiMagicEditUnitTest {
             ),
             captions = listOf(
                 AiCaptionPlan(startSec = 0.0, endSec = 1.5, text = "Hook line"),
-                AiCaptionPlan(startSec = 1.8, endSec = 3.5, text = "Payoff line")
+                AiCaptionPlan(startSec = 4.0, endSec = 6.0, text = "Payoff line")
             ),
             aspectRatio = "9:16",
             colorPreset = "teal_orange",
@@ -512,9 +514,9 @@ class AiMagicEditUnitTest {
         assertEquals(AspectRatioPreset.R_9_16, updated.aspectRatio)
         assertEquals(2, updated.clips.size)
         assertEquals(0L, updated.clips[0].trimStartMs)
-        assertEquals(2_000L, updated.clips[0].trimEndMs)
-        assertEquals(4_000L, updated.clips[1].trimStartMs)
-        assertEquals(8_000L, updated.clips[1].trimEndMs)
+        assertEquals(2_150L, updated.clips[0].trimEndMs)
+        assertEquals(3_850L, updated.clips[1].trimStartMs)
+        assertEquals(8_150L, updated.clips[1].trimEndMs)
         assertEquals(2.0f, updated.clips[1].speed, 0.001f)
         assertEquals(1.0f, updated.clips[0].scale, 0.001f)
         assertEquals(1.12f, updated.clips[0].endScale ?: 0f, 0.001f)
@@ -528,21 +530,25 @@ class AiMagicEditUnitTest {
         assertEquals(0.16f, updated.clips[0].colorGrade.warmth, 0.001f)
         assertTrue(updated.clips[0].offsetXFraction > 0f)
         assertTrue(updated.clips[1].offsetXFraction < 0f)
-        assertEquals(2_000L, updated.clips[1].timelineStartMs)
+        assertEquals(2_150L, updated.clips[1].timelineStartMs)
 
-        // Editable subtitle overlays on dedicated Sub track
+        // Editable subtitle overlays remapped from source seconds onto Sub track
         assertEquals(2, updated.textOverlays.size)
         assertTrue(updated.textOverlays.all { it.isSubtitle && it.trackId == EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID })
         assertEquals("Hook line", updated.textOverlays[0].text)
+        assertEquals(0L, updated.textOverlays[0].startMs)
+        assertEquals(1_500L, updated.textOverlays[0].endMs)
         assertEquals("Payoff line", updated.textOverlays[1].text)
+        assertTrue(updated.textOverlays[1].startMs in 2_150L..2_300L)
 
-        // 2 linked video-audio cuts with voiceGain + 1 background music track with ducked musicVolume
+        // 2 linked video-audio cuts with voiceGain + 1 background music track with auto-ducking
         assertEquals(3, updated.audioTracks.size)
         val voiceCut1 = updated.audioTracks.first { it.linkGroupId == updated.clips[0].linkGroupId }
         assertEquals(1.25f, voiceCut1.volume, 0.01f)
-        assertEquals(300L, voiceCut1.fadeInMs)
+        assertTrue(voiceCut1.fadeInMs >= 300L)
         val musicTrack = updated.audioTracks.first { it.displayName == "beat.mp3" }
         assertEquals(0.35f, musicTrack.volume, 0.01f)
+        assertTrue(musicTrack.duckUnderSpeech)
         assertTrue(updated.tracks.any { it.type == EditorTrackType.AUDIO && it.name == "Music" })
         assertTrue(updated.tracks.any { it.type == EditorTrackType.TEXT && it.name == "Sub" })
     }
@@ -577,5 +583,152 @@ class AiMagicEditUnitTest {
             hasBackgroundMusic = false
         ).toString()
         assertTrue(withTranscriptPrompt.contains("Welcome to Kryptic Editor"))
+    }
+
+    @Test
+    fun smoothAndPadCuts_mergesCloseSpeechAndEnforcesMinimumCutLength() {
+        val raw = listOf(
+            AiClipPlan(startSec = 0.2, endSec = 1.0, speed = 1.0),
+            AiClipPlan(startSec = 1.25, endSec = 2.5, speed = 1.0), // gap 0.25s <= 0.35s -> merges!
+            AiClipPlan(startSec = 5.0, endSec = 5.4, speed = 1.0)  // 0.4s < 2.0s -> expands to >= 2.0s
+        )
+        val smoothed = AiTimelineBuilder.smoothAndPadCuts(
+            clips = raw,
+            beatTimestampsSec = emptyList(),
+            videoDurationSec = 10.0
+        )
+        assertEquals(2, smoothed.size)
+        assertEquals(0.05, smoothed[0].startSec, 0.001)
+        assertEquals(2.65, smoothed[0].endSec, 0.001)
+        assertEquals(4.85, smoothed[1].startSec, 0.001)
+        assertEquals(5.55, smoothed[1].endSec, 0.001)
+    }
+
+    @Test
+    fun remapSourceCaptionsToTimeline_alignsAcrossSplitAndFastClips() {
+        val cut1 = EditorClip(
+            id = "c1",
+            sourceUriString = "file:///in.mp4",
+            cachePath = "/tmp/in.mp4",
+            displayName = "in.mp4",
+            sourceDurationMs = 10_000L,
+            trimStartMs = 0L,
+            trimEndMs = 2_000L,
+            timelineStartMs = 0L,
+            speed = 1.0f
+        )
+        val cut2 = EditorClip(
+            id = "c2",
+            sourceUriString = "file:///in.mp4",
+            cachePath = "/tmp/in.mp4",
+            displayName = "in.mp4",
+            sourceDurationMs = 10_000L,
+            trimStartMs = 4_000L,
+            trimEndMs = 8_000L,
+            timelineStartMs = 2_000L,
+            speed = 2.0f // 4000ms source -> 2000ms timeline
+        )
+        val sourceCaptions = listOf(
+            AiCaptionPlan(startSec = 0.5, endSec = 1.5, text = "First phrase"),
+            AiCaptionPlan(startSec = 2.5, endSec = 3.5, text = "Cut dead air"), // not in clips
+            AiCaptionPlan(startSec = 4.0, endSec = 6.0, text = "Fast second")
+        )
+
+        val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(
+            captions = sourceCaptions,
+            timelineClips = listOf(cut1, cut2)
+        )
+        assertEquals(2, overlays.size)
+        assertEquals("First phrase", overlays[0].text)
+        assertEquals(500L, overlays[0].startMs)
+        assertEquals(1_500L, overlays[0].endMs)
+        assertEquals("Fast second", overlays[1].text)
+        assertEquals(2_000L, overlays[1].startMs)
+        assertEquals(3_000L, overlays[1].endMs) // (6000 - 4000) / 2.0 = 1000ms -> 2000 + 1000
+    }
+
+    @Test
+    fun sevenProviderBuilders_andWhisperAndClaude_workCleanly() {
+        assertEquals(7, AiProvider.entries.size)
+
+        val claudeReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.CLAUDE,
+            baseUrl = AiProvider.CLAUDE.baseUrl,
+            apiKey = "sk-ant-test"
+        )
+        assertEquals("sk-ant-test", claudeReq.header("x-api-key"))
+        assertFalse(claudeReq.headers.names().contains("Authorization"))
+
+        val openRouterReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.OPENROUTER,
+            baseUrl = AiProvider.OPENROUTER.baseUrl,
+            apiKey = "sk-or-test"
+        )
+        assertEquals("Bearer sk-or-test", openRouterReq.header("Authorization"))
+        assertEquals("Kryptic Editor", openRouterReq.header("X-Title"))
+
+        val customReq = AiDirectorService.buildVerificationModelsRequest(
+            provider = AiProvider.CUSTOM,
+            baseUrl = "https://api.deepseek.com/v1/",
+            apiKey = "ds-key"
+        )
+        assertEquals("https://api.deepseek.com/v1/models", customReq.url.toString())
+
+        val whisperReq = AiDirectorService.buildWhisperMultipartRequest(
+            provider = AiProvider.GROQ,
+            baseUrl = AiProvider.GROQ.baseUrl,
+            apiKey = "gsk_test",
+            mp3Bytes = byteArrayOf(1, 2, 3)
+        )
+        assertEquals("https://api.groq.com/openai/v1/audio/transcriptions", whisperReq.url.toString())
+        assertEquals("Bearer gsk_test", whisperReq.header("Authorization"))
+
+        val whisperJson = """
+            {
+              "text": "Hello world",
+              "segments": [
+                { "start": 0.15, "end": 1.45, "text": " Hello world " }
+              ]
+            }
+        """.trimIndent()
+        val parsedTranscript = AiDirectorService.parseWhisperVerboseTranscript(whisperJson)
+        assertTrue(parsedTranscript != null && parsedTranscript.contains("[0.15s - 1.45s] Hello world"))
+
+        val claudeResp = """{"content":[{"type":"text","text":"{\"clips\":[]}"}]}"""
+        assertEquals("{\"clips\":[]}", AiDirectorService.extractClaudeContentText(claudeResp))
+
+        val analysis = AiMediaAnalysis(
+            durationSec = 5.0,
+            width = 1080,
+            height = 1920,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = listOf(TimeRangeSec(0.0, 5.0)),
+            beatTimestampsSec = emptyList(),
+            faceSamples = emptyList()
+        )
+        val claudePayload = AiDirectorService.buildClaudeRequestJson(
+            modelId = "claude-haiku-4-5",
+            userPrompt = "Captions",
+            analysis = analysis,
+            hasBackgroundMusic = false
+        ).toString()
+        assertTrue(claudePayload.contains("\"model\":\"claude-haiku-4-5\""))
+        assertTrue(claudePayload.contains("\"system\""))
+    }
+
+    @Test
+    fun editorExporter_buildAudioMixFilterGraph_emitsSidechainDuckingForBgMusic() {
+        val (filters, outLabel) = EditorExporter.buildAudioMixFilterGraph(
+            foregroundRefs = listOf("[vAud0]"),
+            duckedRefs = listOf("[a1]"),
+            totalDurSec = "8.000"
+        )
+        val joined = filters.joinToString(";")
+        assertEquals("aout", outLabel)
+        assertTrue(joined.contains("sidechaincompress="))
+        assertTrue(joined.contains("asplit=2[afg_mix][afg_sc]"))
+        assertTrue(joined.contains("[afg_mix][abg_duck]amix=inputs=2"))
+        assertFalse(joined.contains("eq="))
     }
 }

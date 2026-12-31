@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AiProvider
+import com.example.model.AiProviderConfigEntry
 import com.example.model.AiProviderSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -35,13 +36,26 @@ object ApiKeyManager {
 
     private val KEY_SELECTED_PROVIDER = stringPreferencesKey("ai_selected_provider")
 
-    private val KEY_ENCRYPTED_GEMINI = stringPreferencesKey("encrypted_gemini_api_key")
-    private val KEY_GEMINI_HINT = stringPreferencesKey("gemini_api_key_hint")
-    private val KEY_GEMINI_MODEL = stringPreferencesKey("gemini_model_id")
+    private fun encryptedKeyPref(provider: AiProvider): Preferences.Key<String> = when (provider) {
+        AiProvider.GEMINI -> stringPreferencesKey("encrypted_gemini_api_key")
+        AiProvider.OPENCODE -> stringPreferencesKey("encrypted_opencode_api_key")
+        else -> stringPreferencesKey("encrypted_${provider.id}_api_key")
+    }
 
-    private val KEY_ENCRYPTED_OPENCODE = stringPreferencesKey("encrypted_opencode_api_key")
-    private val KEY_OPENCODE_HINT = stringPreferencesKey("opencode_api_key_hint")
-    private val KEY_OPENCODE_MODEL = stringPreferencesKey("opencode_model_id")
+    private fun keyHintPref(provider: AiProvider): Preferences.Key<String> = when (provider) {
+        AiProvider.GEMINI -> stringPreferencesKey("gemini_api_key_hint")
+        AiProvider.OPENCODE -> stringPreferencesKey("opencode_api_key_hint")
+        else -> stringPreferencesKey("${provider.id}_api_key_hint")
+    }
+
+    private fun modelIdPref(provider: AiProvider): Preferences.Key<String> = when (provider) {
+        AiProvider.GEMINI -> stringPreferencesKey("gemini_model_id")
+        AiProvider.OPENCODE -> stringPreferencesKey("opencode_model_id")
+        else -> stringPreferencesKey("${provider.id}_model_id")
+    }
+
+    private fun baseUrlPref(provider: AiProvider): Preferences.Key<String> =
+        stringPreferencesKey("${provider.id}_base_url")
 
     const val AI_STUDIO_API_KEY_URL = "https://aistudio.google.com/apikey"
 
@@ -87,18 +101,29 @@ object ApiKeyManager {
 
     fun observeSettings(context: Context): Flow<AiProviderSettings> =
         context.aiSettingsDataStore.data.map { prefs ->
+            val configs = AiProvider.entries.associateWith { provider ->
+                val hasKey = !prefs[encryptedKeyPref(provider)].isNullOrBlank()
+                val hint = prefs[keyHintPref(provider)]
+                val model = prefs[modelIdPref(provider)]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: provider.defaultModelId
+                val customUrl = if (provider == AiProvider.CUSTOM) {
+                    prefs[baseUrlPref(provider)]
+                        ?.takeIf { it.isNotBlank() }
+                        ?: provider.baseUrl
+                } else {
+                    null
+                }
+                AiProviderConfigEntry(
+                    hasKey = hasKey,
+                    keyHint = hint,
+                    modelId = model,
+                    customBaseUrl = customUrl
+                )
+            }
             AiProviderSettings(
                 selectedProvider = AiProvider.fromId(prefs[KEY_SELECTED_PROVIDER]),
-                hasGeminiKey = !prefs[KEY_ENCRYPTED_GEMINI].isNullOrBlank(),
-                geminiKeyHint = prefs[KEY_GEMINI_HINT],
-                geminiModelId = prefs[KEY_GEMINI_MODEL]
-                    ?.takeIf { it.isNotBlank() }
-                    ?: AiProvider.GEMINI.defaultModelId,
-                hasOpenCodeKey = !prefs[KEY_ENCRYPTED_OPENCODE].isNullOrBlank(),
-                openCodeKeyHint = prefs[KEY_OPENCODE_HINT],
-                openCodeModelId = prefs[KEY_OPENCODE_MODEL]
-                    ?.takeIf { it.isNotBlank() }
-                    ?: AiProvider.OPENCODE.defaultModelId
+                configs = configs
             )
         }
 
@@ -109,31 +134,25 @@ object ApiKeyManager {
         context: Context,
         provider: AiProvider,
         rawKey: String?,
-        modelId: String?
+        modelId: String?,
+        customBaseUrl: String? = null
     ) {
         val cleanedKey = rawKey?.trim()?.takeIf { it.isNotEmpty() }
         val cleanedModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
             ?: provider.defaultModelId
+        val cleanedUrl = customBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
         val encrypted = cleanedKey?.let { activeCipher().encrypt(it) }
         val hint = cleanedKey?.let { buildMaskedHint(it) }
 
         context.aiSettingsDataStore.edit { prefs ->
             prefs[KEY_SELECTED_PROVIDER] = provider.id
-            when (provider) {
-                AiProvider.GEMINI -> {
-                    prefs[KEY_GEMINI_MODEL] = cleanedModel
-                    if (encrypted != null && hint != null) {
-                        prefs[KEY_ENCRYPTED_GEMINI] = encrypted
-                        prefs[KEY_GEMINI_HINT] = hint
-                    }
-                }
-                AiProvider.OPENCODE -> {
-                    prefs[KEY_OPENCODE_MODEL] = cleanedModel
-                    if (encrypted != null && hint != null) {
-                        prefs[KEY_ENCRYPTED_OPENCODE] = encrypted
-                        prefs[KEY_OPENCODE_HINT] = hint
-                    }
-                }
+            prefs[modelIdPref(provider)] = cleanedModel
+            if (provider == AiProvider.CUSTOM && cleanedUrl != null) {
+                prefs[baseUrlPref(provider)] = cleanedUrl
+            }
+            if (encrypted != null && hint != null) {
+                prefs[encryptedKeyPref(provider)] = encrypted
+                prefs[keyHintPref(provider)] = hint
             }
         }
     }
@@ -146,10 +165,7 @@ object ApiKeyManager {
     suspend fun getApiKey(context: Context, provider: AiProvider? = null): String? {
         val prefs = context.aiSettingsDataStore.data.first()
         val resolved = provider ?: AiProvider.fromId(prefs[KEY_SELECTED_PROVIDER])
-        val encodedKey = when (resolved) {
-            AiProvider.GEMINI -> prefs[KEY_ENCRYPTED_GEMINI]
-            AiProvider.OPENCODE -> prefs[KEY_ENCRYPTED_OPENCODE]
-        }?.takeIf { it.isNotBlank() } ?: return null
+        val encodedKey = prefs[encryptedKeyPref(resolved)]?.takeIf { it.isNotBlank() } ?: return null
         return activeCipher().decrypt(encodedKey)?.trim()?.takeIf { it.isNotEmpty() }
     }
 
@@ -158,16 +174,8 @@ object ApiKeyManager {
 
     suspend fun clearApiKey(context: Context, provider: AiProvider) {
         context.aiSettingsDataStore.edit { prefs ->
-            when (provider) {
-                AiProvider.GEMINI -> {
-                    prefs.remove(KEY_ENCRYPTED_GEMINI)
-                    prefs.remove(KEY_GEMINI_HINT)
-                }
-                AiProvider.OPENCODE -> {
-                    prefs.remove(KEY_ENCRYPTED_OPENCODE)
-                    prefs.remove(KEY_OPENCODE_HINT)
-                }
-            }
+            prefs.remove(encryptedKeyPref(provider))
+            prefs.remove(keyHintPref(provider))
         }
     }
 

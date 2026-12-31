@@ -5,27 +5,89 @@ import kotlinx.serialization.Serializable
 enum class AiProvider(
     val id: String,
     val displayName: String,
+    val baseUrl: String,
     val defaultModelId: String,
     val keyPortalUrl: String,
     val keyPortalLabel: String,
-    val keyPlaceholder: String
+    val keyPlaceholder: String,
+    val supportsAudioUpload: Boolean
 ) {
     GEMINI(
         id = "gemini",
         displayName = "Google Gemini",
+        baseUrl = "https://generativelanguage.googleapis.com/v1beta",
         defaultModelId = "gemini-3.1-flash-lite",
         keyPortalUrl = "https://aistudio.google.com/apikey",
         keyPortalLabel = "Get free key at aistudio.google.com/apikey",
-        keyPlaceholder = "AIza…"
+        keyPlaceholder = "AIza…",
+        supportsAudioUpload = true
+    ),
+    OPENAI(
+        id = "openai",
+        displayName = "OpenAI (ChatGPT)",
+        baseUrl = "https://api.openai.com/v1",
+        defaultModelId = "gpt-4o-mini",
+        keyPortalUrl = "https://platform.openai.com/api-keys",
+        keyPortalLabel = "Get key at platform.openai.com/api-keys",
+        keyPlaceholder = "sk-…",
+        supportsAudioUpload = true
+    ),
+    CLAUDE(
+        id = "claude",
+        displayName = "Anthropic (Claude)",
+        baseUrl = "https://api.anthropic.com/v1",
+        defaultModelId = "claude-haiku-4-5",
+        keyPortalUrl = "https://console.anthropic.com/settings/keys",
+        keyPortalLabel = "Get key at console.anthropic.com/settings/keys",
+        keyPlaceholder = "sk-ant-…",
+        supportsAudioUpload = false
     ),
     OPENCODE(
         id = "opencode",
         displayName = "OpenCode",
+        baseUrl = "https://opencode.ai/zen/v1",
         defaultModelId = "opencode/big-pickle",
-        keyPortalUrl = "https://opencode.ai/auth",
-        keyPortalLabel = "Get key at opencode.ai/auth",
-        keyPlaceholder = "oc_… or sk-…"
+        keyPortalUrl = "https://opencode.ai",
+        keyPortalLabel = "Get key at opencode.ai",
+        keyPlaceholder = "oc_… or sk-…",
+        supportsAudioUpload = false
+    ),
+    OPENROUTER(
+        id = "openrouter",
+        displayName = "OpenRouter (100+ Models)",
+        baseUrl = "https://openrouter.ai/api/v1",
+        defaultModelId = "google/gemini-2.5-flash-lite",
+        keyPortalUrl = "https://openrouter.ai/keys",
+        keyPortalLabel = "Get key at openrouter.ai/keys",
+        keyPlaceholder = "sk-or-…",
+        supportsAudioUpload = false
+    ),
+    GROQ(
+        id = "groq",
+        displayName = "Groq (Ultra-Fast)",
+        baseUrl = "https://api.groq.com/openai/v1",
+        defaultModelId = "llama-3.3-70b-versatile",
+        keyPortalUrl = "https://console.groq.com/keys",
+        keyPortalLabel = "Get free key at console.groq.com/keys",
+        keyPlaceholder = "gsk_…",
+        supportsAudioUpload = true
+    ),
+    CUSTOM(
+        id = "custom",
+        displayName = "Custom OpenAI-Compatible",
+        baseUrl = "https://api.deepseek.com/v1",
+        defaultModelId = "deepseek-chat",
+        keyPortalUrl = "https://platform.deepseek.com",
+        keyPortalLabel = "Works with DeepSeek, Together AI, Mistral, or Ollama",
+        keyPlaceholder = "sk-…",
+        supportsAudioUpload = false
     );
+
+    val isOpenAiCompatible: Boolean
+        get() = this == OPENAI || this == OPENCODE || this == OPENROUTER || this == GROQ || this == CUSTOM
+
+    val usesWhisperTranscription: Boolean
+        get() = this == OPENAI || this == GROQ
 
     companion object {
         fun fromId(id: String?): AiProvider =
@@ -33,33 +95,60 @@ enum class AiProvider(
     }
 }
 
+data class AiProviderConfigEntry(
+    val hasKey: Boolean = false,
+    val keyHint: String? = null,
+    val modelId: String,
+    val customBaseUrl: String? = null
+)
+
 data class AiProviderSettings(
     val selectedProvider: AiProvider = AiProvider.GEMINI,
-    val hasGeminiKey: Boolean = false,
-    val geminiKeyHint: String? = null,
-    val geminiModelId: String = AiProvider.GEMINI.defaultModelId,
-    val hasOpenCodeKey: Boolean = false,
-    val openCodeKeyHint: String? = null,
-    val openCodeModelId: String = AiProvider.OPENCODE.defaultModelId
+    val configs: Map<AiProvider, AiProviderConfigEntry> = defaultConfigs()
 ) {
-    fun hasKeyFor(provider: AiProvider): Boolean = when (provider) {
-        AiProvider.GEMINI -> hasGeminiKey
-        AiProvider.OPENCODE -> hasOpenCodeKey
-    }
+    fun entryFor(provider: AiProvider): AiProviderConfigEntry =
+        configs[provider] ?: AiProviderConfigEntry(
+            modelId = provider.defaultModelId,
+            customBaseUrl = if (provider == AiProvider.CUSTOM) provider.baseUrl else null
+        )
 
-    fun hintFor(provider: AiProvider): String? = when (provider) {
-        AiProvider.GEMINI -> geminiKeyHint
-        AiProvider.OPENCODE -> openCodeKeyHint
-    }
+    fun hasKeyFor(provider: AiProvider): Boolean = entryFor(provider).hasKey
+    fun hintFor(provider: AiProvider): String? = entryFor(provider).keyHint
+    fun modelIdFor(provider: AiProvider): String =
+        entryFor(provider).modelId.ifBlank { provider.defaultModelId }
 
-    fun modelIdFor(provider: AiProvider): String = when (provider) {
-        AiProvider.GEMINI -> geminiModelId.ifBlank { AiProvider.GEMINI.defaultModelId }
-        AiProvider.OPENCODE -> openCodeModelId.ifBlank { AiProvider.OPENCODE.defaultModelId }
+    fun baseUrlFor(provider: AiProvider): String {
+        val raw = if (provider == AiProvider.CUSTOM) {
+            entryFor(provider).customBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: provider.baseUrl
+        } else {
+            provider.baseUrl
+        }
+        return raw.trimEnd('/')
     }
 
     val hasActiveKey: Boolean get() = hasKeyFor(selectedProvider)
     val activeKeyHint: String? get() = hintFor(selectedProvider)
     val activeModelId: String get() = modelIdFor(selectedProvider)
+    val activeBaseUrl: String get() = baseUrlFor(selectedProvider)
+
+    companion object {
+        fun defaultConfigs(): Map<AiProvider, AiProviderConfigEntry> =
+            AiProvider.entries.associateWith { provider ->
+                AiProviderConfigEntry(
+                    hasKey = false,
+                    keyHint = null,
+                    modelId = provider.defaultModelId,
+                    customBaseUrl = if (provider == AiProvider.CUSTOM) provider.baseUrl else null
+                )
+            }
+    }
+}
+
+sealed interface AiKeyVerificationState {
+    data object Idle : AiKeyVerificationState
+    data object Testing : AiKeyVerificationState
+    data class Verified(val provider: AiProvider, val message: String) : AiKeyVerificationState
+    data class Failed(val message: String) : AiKeyVerificationState
 }
 
 @Serializable
@@ -115,6 +204,7 @@ data class AiMediaAnalysis(
     val beatTimestampsSec: List<Double>,
     val faceSamples: List<FaceSample>,
     val audioMp3Base64: String? = null,
+    val audioMp3Bytes: ByteArray? = null,
     val spokenTranscript: String? = null
 )
 
@@ -124,11 +214,11 @@ enum class AiMagicPreset(
 ) {
     VIRAL_REEL(
         label = "Viral 9:16 Reel + Captions",
-        prompt = "Create a punchy vertical 9:16 reel with tight cuts removing dead air, face-centered framing, crisp energetic captions for key moments, and teal_orange color grading."
+        prompt = "Create a punchy vertical 9:16 reel with natural cuts removing dead air, face-centered framing, 3-5 word energetic captions for real spoken words, and teal_orange color grading."
     ),
     REMOVE_SILENCES(
         label = "Remove Silences",
-        prompt = "Keep all active speech segments tightly trimmed with zero silence gaps, keep natural 1.0x speed, preserve framing around detected faces, and use no color filter."
+        prompt = "Keep all active speech segments cleanly without mid-word chops, keep natural 1.0x speed, preserve framing around detected faces, and use no color filter."
     ),
     BEAT_SYNC(
         label = "Beat-Sync Montage",

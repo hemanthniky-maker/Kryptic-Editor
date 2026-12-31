@@ -152,12 +152,15 @@ object AiVideoAnalyzer {
 
             coroutineContext.ensureActive()
 
-            // 3. Real audio listening: compact 16kHz mono MP3 for Gemini multimodal audio,
-            //    or zero-mic pipe SpeechRecognizer transcript for text-only OpenCode.
+            // 3. Real audio listening:
+            //    - Gemini / OpenAI / Groq: extract compact 16kHz mono MP3
+            //      (Gemini attaches MP3 inlineData; OpenAI & Groq transcribe via Whisper endpoint)
+            //    - Claude / OpenCode / OpenRouter / Custom: extract speech via Android SpeechRecognizer pipe
             var audioMp3Base64: String? = null
+            var audioMp3Bytes: ByteArray? = null
             var spokenTranscript: String? = null
-            if (hasAudio && speechRanges.isNotEmpty()) {
-                if (provider == AiProvider.GEMINI) {
+            if (hasAudio && (speechRanges.isNotEmpty() || provider.supportsAudioUpload)) {
+                if (provider.supportsAudioUpload) {
                     onProgress(0.28f, "Extracting speech audio…")
                     val mp3File = File(tempDir, "temp_audio.mp3")
                     val mp3Args = buildMp3ExtractionArgs(
@@ -172,10 +175,14 @@ object AiVideoAnalyzer {
                     )
                     if (mp3Run.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
                     if (mp3Run.succeeded && mp3File.exists() && mp3File.length() in 1L..MAX_AUDIO_MP3_BYTES.toLong()) {
-                        audioMp3Base64 = Base64.encodeToString(mp3File.readBytes(), Base64.NO_WRAP)
+                        val bytes = mp3File.readBytes()
+                        audioMp3Bytes = bytes
+                        if (provider == AiProvider.GEMINI) {
+                            audioMp3Base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        }
                     }
                     runCatching { mp3File.delete() }
-                } else {
+                } else if (speechRanges.isNotEmpty()) {
                     onProgress(0.28f, "Transcribing spoken audio…")
                     val pcmForSpeech = videoPcmBytes ?: extractMonoPcmBytes(
                         videoPath = videoPath,
@@ -211,6 +218,7 @@ object AiVideoAnalyzer {
                 beatTimestampsSec = beats,
                 faceSamples = faceSamples,
                 audioMp3Base64 = audioMp3Base64,
+                audioMp3Bytes = audioMp3Bytes,
                 spokenTranscript = spokenTranscript
             )
         } finally {
