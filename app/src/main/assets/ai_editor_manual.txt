@@ -5,7 +5,7 @@
 ## 1. AVAILABLE TOOLS & SAFE PARAMETER RANGES
 
 ### Global Timeline Properties
-- `aspectRatio`: string — MUST be one of `"9:16"` (vertical Reel/Shorts/TikTok), `"16:9"` (landscape YouTube), or `"1:1"` (square).
+- `aspectRatio`: string — MUST be one of `"9:16"` (vertical Reel/Shorts/TikTok), `"16:9"` (landscape YouTube), `"1:1"` (square), `"4:5"` (Instagram feed portrait), or `"4:3"` (classic).
 - `colorPreset`: string — base look preset. MUST be one of `"warm_vintage"`, `"teal_orange"`, `"bw_contrast"`, or `"none"`.
 - `brightness`: number in `[-0.2, 0.2]` (`0.0` = neutral). Subtle lift (`0.02`..`0.08`) or moody dip (`-0.08`..`-0.02`).
 - `contrast`: number in `[0.8, 1.3]` (`1.0` = neutral). Crisp contrast is `1.06`..`1.18`.
@@ -14,7 +14,7 @@
 - `voiceGain`: number in `[0.5, 1.5]` (`1.0` = original speech/clip volume; boost quiet speech to `1.15`..`1.35`).
 - `musicVolume`: number in `[0.0, 0.5]`. MUST be `0.0` when `BACKGROUND MUSIC ATTACHED: false`. When background music IS attached, Kryptic automatically ducks music under speech (`duckUnderSpeech`), so pick a warm bed level (`0.18`..`0.30` for talking videos, `0.30`..`0.45` for music montages).
 
-### Per-Clip Properties (`clips[]`) — Controls `Split`, `Trim`, `Speed`, `Transform`, `Fades`
+### Per-Clip Properties (`clips[]`) — Controls `Split`, `Trim`, `Speed`, `Transform`, `Fades`, `Keyframes`
 Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS** (`[0.0, durationSec]`):
 - `startSec`: number in `[0.0, durationSec]`.
 - `endSec`: number in `[startSec + 0.5, durationSec]`.
@@ -24,18 +24,24 @@ Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS*
 - `endZoom`: number in `[1.0, 1.3]`. Animate subtle zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12`) on key spoken points, hooks, or punchlines! Keep alternate cuts varied (`1.0 -> 1.08`, `1.10 -> 1.0`).
 - `fadeInSec`: number in `[0.0, 1.0]` (smooth video/audio fade-in, typically `0.15`..`0.4` on the opening cut).
 - `fadeOutSec`: number in `[0.0, 1.0]` (smooth video/audio fade-out, typically `0.25`..`0.6` on the closing cut).
-- `keyframes[]` (optional): list of clip-local animated keyframes `{ "property", "timeOffsetSec", "value", "easing" }`:
+- `keyframes[]` (optional): list of clip-local animated keyframes `{ "property", "timeOffsetSec", "value", "easing" }` shown in Kryptic's unified collapsible keyframe track (draggable & clearable by the user):
   - `property`: one of `"scale"`, `"position_x"`, `"position_y"`, `"rotation"`, `"opacity"`, `"audio_volume"`.
   - `timeOffsetSec`: seconds relative to clip start (`0.0 .. (endSec - startSec)/speed`).
   - `easing`: one of `"linear"`, `"ease_in"`, `"ease_out"`, `"ease_in_out"`.
   - Use keyframes on emphasized moments (e.g. `scale` `1.0 -> 1.14` with `ease_in_out`, `position_x` tracking subject movement, or smooth `opacity` fade-ins).
 
-### Subtitles Track (`captions[]`) — Controls `Sub`
+### Subtitles & Subtitle Studio (`captions[]`) — Edit | Highlight Workflow
+Kryptic includes a dedicated **Subtitle Studio** (`Edit | Highlight`) with inline transcript editing, color-coded multi-speaker switching (`S1`..`S6`), and **gold word emphasis highlights** burned into exported video.
 CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO SECONDS** (`0.0 .. durationSec`), matching the exact millisecond a spoken phrase STARTS and ENDS in the normalized source audio!
 - `startSec`: number in `[0.0, durationSec]` (exact moment in the ORIGINAL source audio when the first syllable begins — anchor to `SPEECH WINDOWS` when provided).
 - `endSec`: number in `(startSec, durationSec]` (exact moment in the ORIGINAL source audio when the last syllable finishes — never extend far into silences).
-- `text`: short, punchy subtitle phrase of **2 to 4 words** per block (e.g., `"Welcome to Kryptic Editor"`). Split longer or fast sentences continuously into back-to-back 2–4 word blocks without skipping ANY words or drifting late.
+- `text`: short, punchy subtitle phrase of **2 to 4 words** per block (e.g., `"No action gets taken."`). Split longer or fast sentences continuously into back-to-back 2–4 word blocks without skipping ANY words or drifting late.
 - `speaker`: integer (`1`, `2`, etc., default `1`). Always assign distinct speaker numbers when 2 or more speakers talk, and start a fresh caption block whenever speakers switch.
+- `highlightWords`: optional array of **1 to 2 punchy emphasis words** taken verbatim from `text` (e.g. `["action", "taken"]`). Skip filler words (`"the"`, `"a"`, `"is"`, `"to"`, `"and"`). Kryptic highlights those words in gold live in the preview, in Subtitle Studio's **Highlight** tab, and inside the final exported video.
+
+### Social Media Safe Zones (Reels / TikTok / Shorts)
+- Kryptic overlays optional **Safe Zone** guides (`All Platforms`, `Reels`, `TikTok`, `Shorts`).
+- Captions are automatically positioned at the universal safe vertical band (`y = 0.72`) above bottom descriptions/controls and clear of the right-side action buttons. Keep cues concise (2–4 words) so lines never collide with platform UI edges.
 
 ## 2. STRICT EDITING, NATURAL CUTS & AUDIO TRANSCRIPTION RULES
 

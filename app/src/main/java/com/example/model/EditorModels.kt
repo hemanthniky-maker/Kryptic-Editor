@@ -13,6 +13,34 @@ enum class AspectRatioPreset(val label: String, val ratio: Float?) {
     R_4_3("4:3", 4f / 3f)
 }
 
+enum class PreviewQuality(val label: String, val shortLabel: String, val maxImageSidePx: Int, val maxTailSidePx: Int) {
+    FAST("Fast (540p)", "540p", 640, 480),
+    BALANCED("Balanced (720p)", "720p", 960, 720),
+    FULL("Full", "Full", 1280, 960);
+
+    fun next(): PreviewQuality = when (this) {
+        FAST -> BALANCED
+        BALANCED -> FULL
+        FULL -> FAST
+    }
+}
+
+enum class SafeZonePreset(val label: String, val shortLabel: String) {
+    OFF("Off", "Zones"),
+    UNIVERSAL("All Platforms", "All"),
+    REELS("Reels", "Reels"),
+    TIKTOK("TikTok", "TikTok"),
+    SHORTS("Shorts", "Shorts");
+
+    fun next(): SafeZonePreset = when (this) {
+        OFF -> UNIVERSAL
+        UNIVERSAL -> REELS
+        REELS -> TIKTOK
+        TIKTOK -> SHORTS
+        SHORTS -> OFF
+    }
+}
+
 enum class EditorToolTab(val label: String) {
     EDIT("Edit"),
     TRANSFORM("Transform"),
@@ -855,7 +883,10 @@ data class EditorUiState(
     val cachedAiSrtInfo: CachedAiSrtInfo? = null,
     val aiForceRetranscribe: Boolean = false,
     val pending4kImportPrompt: Pending4kImportPrompt? = null,
-    val fourKTranscodeState: FourKTranscodeState = FourKTranscodeState.Idle
+    val fourKTranscodeState: FourKTranscodeState = FourKTranscodeState.Idle,
+    val previewQuality: PreviewQuality = PreviewQuality.FULL,
+    val safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
+    val isScrubbing: Boolean = false
 ) {
     val activeClip: EditorClip?
         get() = if (activeClipId != null) project?.clips?.firstOrNull { it.id == activeClipId } else null

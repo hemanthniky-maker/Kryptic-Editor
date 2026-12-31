@@ -63,6 +63,7 @@ import com.example.model.Keyframe
 import com.example.model.KeyframeInterpolator
 import com.example.model.NewProjectConfig
 import com.example.model.Pending4kImportPrompt
+import com.example.model.PreviewQuality
 import com.example.model.evaluateProperty
 import com.example.model.timelineItemKey
 import com.example.util.FileHelper
@@ -144,10 +145,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
+        val am = getApplication<Application>().getSystemService(android.app.ActivityManager::class.java)
+        val initialQuality = if (am?.isLowRamDevice == true) {
+            PreviewQuality.FAST
+        } else {
+            PreviewQuality.FULL
+        }
+        _uiState.update { it.copy(previewQuality = initialQuality) }
         refreshDrafts()
         observeAiProviderSettings()
         observeAiUsage()
         bindAiServiceIfNeeded(startForeground = false)
+    }
+
+    fun cyclePreviewQuality() {
+        _uiState.update { it.copy(previewQuality = it.previewQuality.next()) }
+    }
+
+    fun cycleSafeZonePreset() {
+        _uiState.update { it.copy(safeZonePreset = it.safeZonePreset.next()) }
+    }
+
+    fun setScrubbing(scrubbing: Boolean) {
+        if (_uiState.value.isScrubbing != scrubbing) {
+            _uiState.update { it.copy(isScrubbing = scrubbing) }
+        }
     }
 
     private fun observeAiUsage() {
@@ -3079,6 +3101,114 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     activeTextId = text.id
                 )
             }
+        }
+    }
+
+    fun moveKeyframe(
+        property: AnimatableProperty,
+        oldOffsetSec: Double,
+        newOffsetSec: Double,
+        recordUndo: Boolean
+    ) {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val tol = KeyframeInterpolator.MATCH_TOLERANCE_SEC
+
+        fun shiftMap(
+            map: Map<AnimatableProperty, List<Keyframe>>,
+            maxDurSec: Double
+        ): Map<AnimatableProperty, List<Keyframe>> {
+            val list = map[property].orEmpty()
+            val idx = list.indexOfFirst { abs(it.timeOffsetSec - oldOffsetSec) <= tol }
+            if (idx < 0) return map
+            val clampedNew = newOffsetSec.coerceIn(0.0, maxDurSec.coerceAtLeast(0.1))
+            val updated = list.toMutableList().also {
+                it[idx] = it[idx].copy(timeOffsetSec = clampedNew)
+            }.sortedBy { it.timeOffsetSec }
+            return map + (property to updated)
+        }
+
+        val clip = state.activeClip
+        if (clip != null && !project.isTrackLocked(clip.trackId)) {
+            val maxSec = clip.effectiveDurationMs / 1000.0
+            val nextMap = shiftMap(clip.keyframes, maxSec)
+            if (nextMap != clip.keyframes || recordUndo) {
+                val nextProj = project.copy(
+                    clips = project.clips.map { if (it.id == clip.id) it.copy(keyframes = nextMap) else it }
+                )
+                if (recordUndo) {
+                    commitProject(nextProj, activeClipId = clip.id)
+                } else {
+                    _uiState.update { it.copy(project = nextProj, hasUnsavedChanges = true) }
+                }
+            }
+            return
+        }
+        val audio = state.activeAudioClip
+        if (audio != null && !project.isTrackLocked(audio.trackId)) {
+            val maxSec = audio.trimmedDurationMs / 1000.0
+            val nextMap = shiftMap(audio.keyframes, maxSec)
+            if (nextMap != audio.keyframes || recordUndo) {
+                val nextProj = project.copy(
+                    audioTracks = project.audioTracks.map { if (it.id == audio.id) it.copy(keyframes = nextMap) else it }
+                )
+                if (recordUndo) {
+                    commitProject(nextProj, activeClipId = null, activeAudioClipId = audio.id)
+                } else {
+                    _uiState.update { it.copy(project = nextProj, hasUnsavedChanges = true) }
+                }
+            }
+            return
+        }
+        val text = state.activeText
+        if (text != null && !project.isTrackLocked(text.trackId)) {
+            val maxSec = text.durationMs / 1000.0
+            val nextMap = shiftMap(text.keyframes, maxSec)
+            if (nextMap != text.keyframes || recordUndo) {
+                val nextProj = project.copy(
+                    textOverlays = project.textOverlays.map { if (it.id == text.id) it.copy(keyframes = nextMap) else it }
+                )
+                if (recordUndo) {
+                    commitProject(nextProj, activeClipId = null, activeAudioClipId = null, activeTextId = text.id)
+                } else {
+                    _uiState.update { it.copy(project = nextProj, hasUnsavedChanges = true) }
+                }
+            }
+        }
+    }
+
+    fun clearKeyframes(property: AnimatableProperty?) {
+        val state = _uiState.value
+        val project = state.project ?: return
+
+        fun clearMap(map: Map<AnimatableProperty, List<Keyframe>>): Map<AnimatableProperty, List<Keyframe>> =
+            if (property == null) emptyMap() else map - property
+
+        val clip = state.activeClip
+        if (clip != null && !project.isTrackLocked(clip.trackId) && clip.keyframes.isNotEmpty()) {
+            val nextClips = project.clips.map {
+                if (it.id == clip.id) it.copy(keyframes = clearMap(it.keyframes)) else it
+            }
+            commitProject(project.copy(clips = nextClips), activeClipId = clip.id)
+            emit(EditorEvent.ShowMessage(if (property == null) "Cleared all keyframes" else "Cleared ${property.label} keyframes"))
+            return
+        }
+        val audio = state.activeAudioClip
+        if (audio != null && !project.isTrackLocked(audio.trackId) && audio.keyframes.isNotEmpty()) {
+            val nextAuds = project.audioTracks.map {
+                if (it.id == audio.id) it.copy(keyframes = clearMap(it.keyframes)) else it
+            }
+            commitProject(project.copy(audioTracks = nextAuds), activeClipId = null, activeAudioClipId = audio.id)
+            emit(EditorEvent.ShowMessage(if (property == null) "Cleared all keyframes" else "Cleared ${property.label} keyframes"))
+            return
+        }
+        val text = state.activeText
+        if (text != null && !project.isTrackLocked(text.trackId) && text.keyframes.isNotEmpty()) {
+            val nextTexts = project.textOverlays.map {
+                if (it.id == text.id) it.copy(keyframes = clearMap(it.keyframes)) else it
+            }
+            commitProject(project.copy(textOverlays = nextTexts), activeClipId = null, activeAudioClipId = null, activeTextId = text.id)
+            emit(EditorEvent.ShowMessage(if (property == null) "Cleared all keyframes" else "Cleared ${property.label} keyframes"))
         }
     }
 

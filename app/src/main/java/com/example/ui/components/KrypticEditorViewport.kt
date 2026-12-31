@@ -15,6 +15,7 @@ import android.view.ViewGroup
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
@@ -22,8 +23,11 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -89,6 +93,14 @@ import com.example.model.EditorFonts
 import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
+import com.example.model.PreviewQuality
+import com.example.model.SafeZonePreset
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material3.Icon
 import com.example.ui.theme.KrypticMonoStyle
 import com.example.util.SubtitleHighlightUtil
 import kotlinx.coroutines.Dispatchers
@@ -120,6 +132,10 @@ fun KrypticEditorViewport(
     onSelectText: (String?) -> Unit,
     onUpdateText: (String, Boolean, (EditorTextOverlay) -> EditorTextOverlay) -> Unit,
     onCommitContinuousEdit: () -> Unit,
+    previewQuality: PreviewQuality = PreviewQuality.FULL,
+    safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
+    onCyclePreviewQuality: () -> Unit = {},
+    onCycleSafeZonePreset: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val activeVisuals = remember(project, playheadMs) {
@@ -326,7 +342,7 @@ fun KrypticEditorViewport(
                         ) {
                             if (value == null) {
                                 value = withContext(Dispatchers.IO) {
-                                    preloadTransitionTailFrame(outgoingClip)
+                                    preloadTransitionTailFrame(outgoingClip, maxSide = previewQuality.maxTailSidePx)
                                 }
                             }
                         }
@@ -477,7 +493,11 @@ fun KrypticEditorViewport(
                     }
 
                     if (clip != null && clip.isImage && track.visible && alphaVal > 0.005f) {
-                        val decodeSide = if (activeVisuals.size >= 3) 960 else 1280
+                        val decodeSide = if (activeVisuals.size >= 3) {
+                            minOf(previewQuality.maxImageSidePx, 960)
+                        } else {
+                            previewQuality.maxImageSidePx
+                        }
                         val imageBitmap by produceState<Bitmap?>(initialValue = null, clip.effectivePlaybackPath, decodeSide) {
                             value = withContext(Dispatchers.IO) {
                                 decodeScaledBitmap(clip.effectivePlaybackPath, maxSide = decodeSide)
@@ -986,6 +1006,13 @@ fun KrypticEditorViewport(
                 }
             }
 
+            if (safeZonePreset != SafeZonePreset.OFF) {
+                SafeZoneOverlay(
+                    preset = safeZonePreset,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
             if (isLoadingMedia) {
                 Box(
                     modifier = Modifier
@@ -996,6 +1023,152 @@ fun KrypticEditorViewport(
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
             }
+        }
+
+        // Compact non-intrusive Preview Quality & Safe Zone pills anchored outside the video frame
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(bottom = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalAlignment = Alignment.End
+        ) {
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .background(
+                        if (safeZonePreset != SafeZonePreset.OFF) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
+                        }
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (safeZonePreset != SafeZonePreset.OFF) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        },
+                        shape = CircleShape
+                    )
+                    .clickable(onClick = onCycleSafeZonePreset)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("viewport_safe_zone_toggle"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CropFree,
+                        contentDescription = "Cycle social media safe zones",
+                        tint = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = safeZonePreset.shortLabel,
+                        style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                        color = if (safeZonePreset != SafeZonePreset.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f))
+                    .border(
+                        width = 1.dp,
+                        color = if (previewQuality != PreviewQuality.FULL) {
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        },
+                        shape = CircleShape
+                    )
+                    .clickable(onClick = onCyclePreviewQuality)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("viewport_preview_quality_toggle"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.HighQuality,
+                        contentDescription = "Cycle preview quality",
+                        tint = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = previewQuality.shortLabel,
+                        style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                        color = if (previewQuality != PreviewQuality.FULL) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafeZoneOverlay(
+    preset: SafeZonePreset,
+    modifier: Modifier = Modifier
+) {
+    // Fractional UI danger margins based on real Reels, TikTok, and Shorts layouts
+    val (topFrac, bottomFrac, rightFrac, leftFrac) = remember(preset) {
+        when (preset) {
+            SafeZonePreset.REELS -> floatArrayOf(0.11f, 0.24f, 0.16f, 0.05f)
+            SafeZonePreset.TIKTOK -> floatArrayOf(0.10f, 0.26f, 0.17f, 0.05f)
+            SafeZonePreset.SHORTS -> floatArrayOf(0.10f, 0.22f, 0.16f, 0.05f)
+            SafeZonePreset.UNIVERSAL -> floatArrayOf(0.12f, 0.26f, 0.18f, 0.05f)
+            SafeZonePreset.OFF -> floatArrayOf(0f, 0f, 0f, 0f)
+        }
+    }
+    Box(modifier = modifier.testTag("viewport_safe_zone_overlay")) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val safeLeft = w * leftFrac
+            val safeTop = h * topFrac
+            val safeRight = w * (1f - rightFrac)
+            val safeBottom = h * (1f - bottomFrac)
+            val dangerColor = Color(0x55FF3B30)
+            // Top / bottom / side UI danger bands
+            drawRect(dangerColor, topLeft = Offset.Zero, size = androidx.compose.ui.geometry.Size(w, safeTop))
+            drawRect(dangerColor, topLeft = Offset(0f, safeBottom), size = androidx.compose.ui.geometry.Size(w, h - safeBottom))
+            drawRect(dangerColor, topLeft = Offset(safeRight, safeTop), size = androidx.compose.ui.geometry.Size(w - safeRight, safeBottom - safeTop))
+            drawRect(dangerColor, topLeft = Offset(0f, safeTop), size = androidx.compose.ui.geometry.Size(safeLeft, safeBottom - safeTop))
+            // Dashed inner safe frame
+            drawRect(
+                color = Color(0xCCFFD54F),
+                topLeft = Offset(safeLeft, safeTop),
+                size = androidx.compose.ui.geometry.Size(safeRight - safeLeft, safeBottom - safeTop),
+                style = Stroke(
+                    width = 1.5.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                )
+            )
+        }
+        Surface(
+            color = Color.Black.copy(alpha = 0.65f),
+            shape = CircleShape,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+        ) {
+            Text(
+                text = "${preset.label} safe zone",
+                style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                color = Color(0xFFFFD54F),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
         }
     }
 }
@@ -1149,11 +1322,11 @@ internal fun getCachedTransitionTailFrame(clip: EditorClip): Bitmap? {
     }
 }
 
-internal fun preloadTransitionTailFrame(clip: EditorClip): Bitmap? {
+internal fun preloadTransitionTailFrame(clip: EditorClip, maxSide: Int = 720): Bitmap? {
     val path = clip.effectivePlaybackPath
     if (path.isBlank()) return null
     if (clip.isImage) {
-        return decodeScaledBitmap(path, maxSide = 720)
+        return decodeScaledBitmap(path, maxSide = maxSide)
     }
     val cacheKey = transitionTailCacheKey(clip)
     transitionTailCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return it }
@@ -1168,7 +1341,6 @@ internal fun preloadTransitionTailFrame(clip: EditorClip): Bitmap? {
             ?: retriever.getFrameAtTime(targetUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
             ?: retriever.frameAtTime
             ?: return null
-        val maxSide = 720
         val maxDim = maxOf(raw.width, raw.height)
         val result = if (maxDim > maxSide) {
             val scale = maxSide.toFloat() / maxDim.toFloat()

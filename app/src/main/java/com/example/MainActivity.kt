@@ -329,9 +329,14 @@ private fun KrypticEditorApp(
                 onCancel4kTranscode = editorViewModel::cancel4kTranscode,
                 onToggleFillAspectFrame = editorViewModel::toggleActiveFillAspectFrame,
                 onToggleKeyframe = editorViewModel::toggleKeyframeAtPlayhead,
+                onMoveKeyframe = editorViewModel::moveKeyframe,
+                onClearKeyframes = editorViewModel::clearKeyframes,
                 onSetKeyframeEasing = editorViewModel::setKeyframeEasingAtPlayhead,
                 onJumpAdjacentKeyframe = editorViewModel::jumpToAdjacentKeyframe,
-                onSeekToClipRelativeSec = editorViewModel::seekToClipRelativeSec
+                onSeekToClipRelativeSec = editorViewModel::seekToClipRelativeSec,
+                onCyclePreviewQuality = editorViewModel::cyclePreviewQuality,
+                onCycleSafeZonePreset = editorViewModel::cycleSafeZonePreset,
+                onSetScrubbing = editorViewModel::setScrubbing
             )
         }
     }

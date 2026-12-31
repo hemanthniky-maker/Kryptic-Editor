@@ -10,6 +10,7 @@ import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
 import com.example.model.EditorProject
+import com.example.util.SubtitleHighlightUtil
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
@@ -193,16 +194,18 @@ object AiTimelineBuilder {
                 if (safeEnd - safeStart < 150L) continue
 
                 val speakerId = cap.speaker.coerceIn(1, 6)
+                val highlightIndices = SubtitleHighlightUtil.indicesForHighlightWords(text, cap.highlightWords)
                 rawOverlays += EditorTextOverlay(
                     trackId = subtitleTrackId,
                     text = text,
                     startMs = safeStart,
                     endMs = safeEnd,
                     normalizedX = 0.5f,
-                    normalizedY = 0.78f,
+                    normalizedY = 0.72f,
                     colorHex = if (hasMultiSpeakers) SrtParser.speakerColorFor(speakerId) else 0xFFFFFFFFL,
                     isSubtitle = true,
-                    speakerId = speakerId
+                    speakerId = speakerId,
+                    highlightedWordIndices = highlightIndices
                 )
             }
         }

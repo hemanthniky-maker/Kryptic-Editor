@@ -88,6 +88,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -287,10 +289,14 @@ fun KrypticEditorTimeline(
     onDeleteSelected: () -> Unit = {},
     onSeekToClipRelativeSec: (timelineStartMs: Long, localSec: Double) -> Unit = { _, _ -> },
     onToggleKeyframe: (AnimatableProperty) -> Unit = {},
+    onMoveKeyframe: (AnimatableProperty, Double, Double, Boolean) -> Unit = { _, _, _, _ -> },
+    onClearKeyframes: (AnimatableProperty?) -> Unit = {},
     onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
     onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
+    onSetScrubbing: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val latestOnSetScrubbing by rememberUpdatedState(onSetScrubbing)
     val isMultiSelect = selectedTimelineKeys.size >= 2
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
@@ -400,18 +406,10 @@ fun KrypticEditorTimeline(
     } else {
         keyframeTarget?.supportedProperties?.firstOrNull() ?: AnimatableProperty.SCALE
     }
-    val displayedKfProperties: List<AnimatableProperty> = if (keyframeTarget != null && kfStripExpanded) {
-        val animatedProps = keyframeTarget.supportedProperties.filter {
-            !keyframeTarget.keyframes[it].isNullOrEmpty()
-        }
-        if (animatedProps.isEmpty()) listOf(effectiveKfProperty) else animatedProps
-    } else emptyList()
-
-    val kfStripHeightDp = if (displayedKfProperties.isNotEmpty()) {
-        (displayedKfProperties.size * 52).dp
-    } else 0.dp
+    val showUnifiedKfLane = keyframeTarget != null && kfStripExpanded
+    val kfStripHeightDp = if (showUnifiedKfLane) KeyframeLaneHeightDp + 4.dp else 0.dp
     val naturalHeightDp = timelineNaturalHeightDp(orderedTracks) + kfStripHeightDp +
-        if (keyframeTarget != null) 48.dp else 0.dp
+        if (keyframeTarget != null) KeyframeToolbarHeightDp else 0.dp
     val extraHeightDp = if (timelineHeightDp != null) {
         (timelineHeightDp - naturalHeightDp).coerceAtLeast(0.dp)
     } else 0.dp
@@ -586,7 +584,8 @@ fun KrypticEditorTimeline(
                     if (!kfStripExpanded) kfStripExpanded = true
                 },
                 onSetKeyframeEasing = onSetKeyframeEasing,
-                onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
+                onJumpAdjacentKeyframe = onJumpAdjacentKeyframe,
+                onClearKeyframes = onClearKeyframes
             )
         }
         Box(
@@ -666,11 +665,14 @@ fun KrypticEditorTimeline(
                     .padding(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Ruler-aligned "+ Track" header control
+                // Sticky ruler-aligned "+ Track" header control (floats above vertically scrolled tracks)
                 Box(
                     modifier = Modifier
+                        .zIndex(10f)
+                        .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
                         .fillMaxWidth()
                         .height(30.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                         .clickable { showAddTrackMenu = true }
                         .testTag("timeline_add_track_button"),
                     contentAlignment = Alignment.Center
@@ -896,18 +898,18 @@ fun KrypticEditorTimeline(
                     }
                 }
 
-                if (keyframeTarget != null && displayedKfProperties.isNotEmpty()) {
-                    displayedKfProperties.forEach { prop ->
-                        val propKfs = keyframeTarget.keyframes[prop].orEmpty()
-                        val hasAtPlayhead = KeyframeInterpolator.findNear(propKfs, keyframeTarget.localSec) != null
-                        KeyframeStripHeaderCell(
-                            property = prop,
-                            count = propKfs.size,
-                            isActiveProperty = prop == effectiveKfProperty,
-                            hasKeyframeAtPlayhead = hasAtPlayhead,
-                            onSelect = { selectedKfProperty = prop }
-                        )
+                if (keyframeTarget != null && showUnifiedKfLane) {
+                    val hasAnyAtPlayhead = keyframeTarget.keyframes.values.flatten().any {
+                        abs(it.timeOffsetSec - keyframeTarget.localSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
                     }
+                    KeyframeStripHeaderCell(
+                        propertyLabel = "KF·${effectiveKfProperty.shortLaneLabel()}",
+                        count = keyframeTarget.totalCount,
+                        hasKeyframeAtPlayhead = hasAnyAtPlayhead,
+                        isLocked = keyframeTarget.isLocked,
+                        onSelect = { kfStripExpanded = !kfStripExpanded },
+                        onDeleteAll = { onClearKeyframes(null) }
+                    )
                 }
 
                 // Blank filler cells matching extra expanded timeline height (no icons or labels)
@@ -935,11 +937,22 @@ fun KrypticEditorTimeline(
                     modifier = Modifier.width(canvasWidthDp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Time Ruler with major, half, and minor subdivisions
+                    // Floating sticky Time Ruler with major, half, and minor subdivisions
                     Box(
                         modifier = Modifier
+                            .zIndex(10f)
+                            .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
                             .fillMaxWidth()
                             .height(30.dp)
+                            .background(surfaceLow)
+                            .drawBehind {
+                                drawLine(
+                                    color = outlineVariant.copy(alpha = 0.45f),
+                                    start = Offset(0f, size.height - 0.5f),
+                                    end = Offset(size.width, size.height - 0.5f),
+                                    strokeWidth = 1.dp.toPx()
+                                )
+                            }
                             .pointerInput(Unit) {
                                 detectTapGestures { offset ->
                                     val targetMs = ((offset.x / latestCanvasWidthPx) * latestCanvasDurMs)
@@ -949,13 +962,18 @@ fun KrypticEditorTimeline(
                                 }
                             }
                             .pointerInput(Unit) {
-                                detectHorizontalDragGestures { change, _ ->
-                                    change.consume()
-                                    val targetMs = ((change.position.x / latestCanvasWidthPx) * latestCanvasDurMs)
-                                        .toLong()
-                                        .coerceIn(0L, latestTotalMs)
-                                    latestOnSeek(targetMs)
-                                }
+                                detectHorizontalDragGestures(
+                                    onDragStart = { latestOnSetScrubbing(true) },
+                                    onDragEnd = { latestOnSetScrubbing(false) },
+                                    onDragCancel = { latestOnSetScrubbing(false) },
+                                    onHorizontalDrag = { change, _ ->
+                                        change.consume()
+                                        val targetMs = ((change.position.x / latestCanvasWidthPx) * latestCanvasDurMs)
+                                            .toLong()
+                                            .coerceIn(0L, latestTotalMs)
+                                        latestOnSeek(targetMs)
+                                    }
+                                )
                             }
                     ) {
                         val (stepMs, subdivisions) = when {
@@ -1687,20 +1705,16 @@ fun KrypticEditorTimeline(
                         }
                     }
 
-                    if (keyframeTarget != null && displayedKfProperties.isNotEmpty()) {
-                        displayedKfProperties.forEach { prop ->
-                            KeyframeStripLane(
-                                property = prop,
-                                keyframes = keyframeTarget.keyframes[prop].orEmpty(),
-                                target = keyframeTarget,
-                                dpPerSec = dpPerSec,
-                                isActiveProperty = prop == effectiveKfProperty,
-                                onSelectProperty = { selectedKfProperty = prop },
-                                onSeekToRelativeSec = { sec ->
-                                    onSeekToClipRelativeSec(keyframeTarget.timelineStartMs, sec)
-                                }
-                            )
-                        }
+                    if (keyframeTarget != null && showUnifiedKfLane) {
+                        KeyframeStripLane(
+                            target = keyframeTarget,
+                            selectedProperty = effectiveKfProperty,
+                            dpPerSec = dpPerSec,
+                            onSeekToRelativeSec = { sec ->
+                                onSeekToClipRelativeSec(keyframeTarget.timelineStartMs, sec)
+                            },
+                            onMoveKeyframe = onMoveKeyframe
+                        )
                     }
 
                     // Blank filler lanes matching extra expanded timeline height (no icons or labels)
@@ -1747,11 +1761,17 @@ fun KrypticEditorTimeline(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
+                                .graphicsLayer { translationY = verticalScrollState.value.toFloat() }
                                 .width(48.dp)
                                 .height(30.dp)
                                 .pointerInput(Unit) {
                                     detectHorizontalDragGestures(
-                                        onDragStart = { needleDragStartMs = latestPlayheadMs.toFloat() },
+                                        onDragStart = {
+                                            latestOnSetScrubbing(true)
+                                            needleDragStartMs = latestPlayheadMs.toFloat()
+                                        },
+                                        onDragEnd = { latestOnSetScrubbing(false) },
+                                        onDragCancel = { latestOnSetScrubbing(false) },
                                         onHorizontalDrag = { change, dragAmount ->
                                             change.consume()
                                             val curPxPerMs = latestPxPerMs.coerceAtLeast(0.001f)

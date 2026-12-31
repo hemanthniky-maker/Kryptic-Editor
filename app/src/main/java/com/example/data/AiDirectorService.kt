@@ -8,6 +8,7 @@ import com.example.model.AiKeyframePlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
 import com.example.model.AnimatableProperty
+import com.example.model.FaceSample
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,7 +79,7 @@ object AiDirectorService {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val mp3MediaType = "audio/mpeg".toMediaType()
     private val octetStreamMediaType = "application/octet-stream".toMediaType()
-    private val validAspectRatios = setOf("9:16", "16:9", "1:1")
+    private val validAspectRatios = setOf("9:16", "16:9", "1:1", "4:5", "4:3")
     private val validColorPresets = setOf("warm_vintage", "teal_orange", "bw_contrast", "none")
 
     private val jsonCodec = Json {
@@ -164,12 +165,13 @@ object AiDirectorService {
 Return ONLY a valid JSON object matching the schema.
 Rules:
 1. Both clips[] and captions[] timestamps MUST be in ORIGINAL SOURCE AUDIO SECONDS [0.0, durationSec]. Kryptic remaps and speed-scales captions automatically onto edited timeline clips.
-2. Natural Cuts: NEVER cut mid-word or mid-sentence. Keep cohesive cuts >= 2.0s whenever source permits. Use speed = 1.0 during speech.
-3. Transform: cropCenterX in [0.0, 1.0] from face tracking; startZoom and endZoom in [1.0, 1.3] (subtle 1.0 -> 1.12 punch-ins on key points).
-4. Fades: fadeInSec and fadeOutSec in [0.0, 1.0].
-5. Color: colorPreset in (warm_vintage, teal_orange, bw_contrast, none), brightness in [-0.2, 0.2], contrast in [0.8, 1.3], saturation in [0.0, 1.5], warmth in [-0.3, 0.3].
-6. Audio: voiceGain in [0.5, 1.5], musicVolume in [0.0, 0.5] (0.0 if no music attached).
-7. Captions: split spoken speech into punchy 3-5 word blocks with zero gaps during active sentences. Transcribe ONLY real spoken words verbatim from attached audio or SPEECH TRANSCRIPT; return [] if no speech."""
+2. Aspect ratios: 9:16, 16:9, 1:1, 4:5, 4:3.
+3. Natural Cuts: NEVER cut mid-word or mid-sentence. Keep cohesive cuts >= 2.0s whenever source permits. Use speed = 1.0 during speech.
+4. Transform & Keyframes: cropCenterX in [0.0, 1.0] from face tracking; startZoom and endZoom in [1.0, 1.3]; optional keyframes[] for scale, position_x, position_y, rotation, opacity, audio_volume with easing (linear, ease_in, ease_out, ease_in_out).
+5. Fades: fadeInSec and fadeOutSec in [0.0, 1.0].
+6. Color: colorPreset in (warm_vintage, teal_orange, bw_contrast, none), brightness in [-0.2, 0.2], contrast in [0.8, 1.3], saturation in [0.0, 1.5], warmth in [-0.3, 0.3].
+7. Audio: voiceGain in [0.5, 1.5], musicVolume in [0.0, 0.5] (0.0 if no music attached; auto-ducked under speech).
+8. Subtitle Studio (Edit | Highlight): split spoken speech into punchy 2-4 word blocks with speaker IDs (1..4) and optional highlightWords (1-2 key verbatim words per cue rendered in gold in preview and export). Keep captions safe for Reels/TikTok/Shorts UI edges. Transcribe ONLY real spoken words verbatim; return [] if no speech."""
 
     fun loadEditorManual(context: Context?): String {
         cachedManualText?.let { return it }
@@ -2259,11 +2261,12 @@ Rules:
         val turnHints = buildPauseAndTurnHints(analysis).take(800)
         val systemText = """You are an ultra-accurate speech transcription and speaker diarization engine.
 Listen carefully to the attached audio (0.0s .. ${fmt2(analysis.durationSec)}s) and output ONLY valid JSON:
-{"speakerCount": <int>, "cues": [{"startSec": <number>, "endSec": <number>, "speaker": <int 1..4>, "text": "<verbatim 2-4 words>"}]}
+{"speakerCount": <int>, "cues": [{"startSec": <number>, "endSec": <number>, "speaker": <int 1..4>, "text": "<verbatim 2-4 words>", "highlightWords": ["<1-2 punchy verbatim words>"]}]}
 STRICT RULES:
 1. FAST SPEECH: Never drop, skip, or paraphrase rapid speech, short words ("I", "a", "the", "to", "and", "like", "just"), or trailing syllables. Split fast talking into crisp 2-4 word blocks with exact millisecond startSec/endSec anchored to speech onset/offset.
 2. MULTI-SPEAKER DIARIZATION (CRITICAL): Actively listen for voice timbre, pitch, gender, accent, and conversational turn shifts (question -> reply, interruption, agreement). Tag the first voice as 1, the second distinct voice as 2, etc. NEVER collapse two different speakers into speaker 1. Always start a fresh cue when the speaker changes.
-3. ZERO HALLUCINATION: Transcribe ONLY real spoken words actually heard in the audio; return cues: [] if silent/music-only."""
+3. EMPHASIS HIGHLIGHTS (SUBTITLE STUDIO): Include highlightWords with 1-2 meaningful verbatim words from text (nouns, verbs, numbers, strong adjectives — skip filler like "the", "is", "to", "and") so Kryptic highlights them in gold.
+4. ZERO HALLUCINATION: Transcribe ONLY real spoken words actually heard in the audio; return cues: [] if silent/music-only."""
 
         val userText = buildString {
             appendLine("SOURCE DURATION: ${fmt2(analysis.durationSec)}s")
@@ -2312,6 +2315,10 @@ STRICT RULES:
                                     putJsonObject("endSec") { put("type", "NUMBER") }
                                     putJsonObject("speaker") { put("type", "INTEGER") }
                                     putJsonObject("text") { put("type", "STRING") }
+                                    putJsonObject("highlightWords") {
+                                        put("type", "ARRAY")
+                                        putJsonObject("items") { put("type", "STRING") }
+                                    }
                                 }
                             }
                         }
@@ -2336,7 +2343,16 @@ STRICT RULES:
             val st = (obj["startSec"]?.jsonPrimitive?.doubleOrNull ?: return@mapNotNull null).coerceIn(0.0, (safeDur - 0.12).coerceAtLeast(0.0))
             val en = (obj["endSec"]?.jsonPrimitive?.doubleOrNull ?: (st + 0.5)).coerceIn(st + 0.12, safeDur)
             val spk = (obj["speaker"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 6)
-            AiCaptionPlan(startSec = round2(st), endSec = round2(en), text = txt.take(120), speaker = spk)
+            val highlights = obj["highlightWords"]?.jsonArray?.mapNotNull { h ->
+                h.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }?.take(2).orEmpty()
+            AiCaptionPlan(
+                startSec = round2(st),
+                endSec = round2(en),
+                text = txt.take(120),
+                speaker = spk,
+                highlightWords = highlights
+            )
         }.sortedBy { it.startSec }
         val spkCount = maxOf(
             root["speakerCount"]?.jsonPrimitive?.intOrNull ?: 1,
@@ -2690,11 +2706,16 @@ STRICT RULES:
                     val end = cap.endSec.coerceIn(start + 0.12, safeDur)
                     if (end <= start) return@mapNotNull null
                     val resolvedSpeaker = if (cap.speaker > 1) cap.speaker.coerceIn(1, 6) else parsedSpeaker
+                    val cleanHighlights = cap.highlightWords
+                        .map { it.trim().take(32) }
+                        .filter { it.isNotEmpty() }
+                        .take(2)
                     AiCaptionPlan(
                         startSec = round2(start),
                         endSec = round2(end),
                         text = cleanText.take(120),
-                        speaker = resolvedSpeaker
+                        speaker = resolvedSpeaker,
+                        highlightWords = cleanHighlights
                     )
                 }
                 .sortedBy { it.startSec }
@@ -2807,7 +2828,7 @@ STRICT RULES:
                             var finalCues = rawCues
                             if (detectMultiSpeaker && rawCues.size >= 2) {
                                 onStageProgress?.invoke(0.78f, "Detecting speakers…")
-                                delay(450L)
+                                delay(350L)
                                 val diarized = diarizeCaptionsIfPossible(
                                     provider = provider,
                                     baseUrl = baseUrl,
@@ -2816,8 +2837,11 @@ STRICT RULES:
                                     cues = rawCues,
                                     analysis = analysis
                                 )
-                                if (diarized != null && diarized.isNotEmpty()) {
+                                if (diarized != null && diarized.map { it.speaker }.distinct().size > 1) {
                                     finalCues = diarized
+                                } else {
+                                    // Simple, zero-extra-API-call fallback using on-device face-side camera cuts
+                                    finalCues = applyFaceCutSpeakerHeuristic(rawCues, analysis)
                                 }
                             }
                             val spkCount = finalCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
@@ -2958,50 +2982,102 @@ STRICT RULES:
         val userText = buildDiarizationUserPrompt(cues, analysis)
 
         for (candidateModel in candidates.take(3)) {
-            val payload = buildJsonObject {
-                put("model", candidateModel)
-                put("temperature", 0.0)
-                put("max_tokens", 2048)
-                putJsonObject("response_format") { put("type", "json_object") }
-                put("messages", buildJsonArray {
-                    add(buildJsonObject {
-                        put("role", "system")
-                        put("content", systemText)
-                    })
-                    add(buildJsonObject {
-                        put("role", "user")
-                        put("content", userText)
-                    })
-                })
-            }.toString()
-
-            val req = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/chat/completions")
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer $apiKey")
-                .apply {
-                    if (provider == AiProvider.OPENROUTER) {
-                        header("HTTP-Referer", "https://krypticeditor.app")
-                        header("X-Title", "Kryptic Editor")
-                    }
-                }
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
-
-            val parsed = runCatching {
-                httpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) return@use null
-                    trackResponseUsage(provider, resp.headers, body)
-                    val content = extractOpenAiContentText(body) ?: return@use null
-                    parseSpeakerAssignmentsJson(content, cues)
-                }
-            }.getOrNull()
+            val parsed = executeDiarizationRequest(provider, baseUrl, apiKey, candidateModel, systemText, userText, includeJsonMode = true, cues = cues)
+                ?: executeDiarizationRequest(provider, baseUrl, apiKey, candidateModel, systemText, userText, includeJsonMode = false, cues = cues)
 
             if (parsed != null) return parsed
-            delay(450L)
+            delay(350L)
         }
         return null
+    }
+
+    private fun executeDiarizationRequest(
+        provider: AiProvider,
+        baseUrl: String,
+        apiKey: String,
+        candidateModel: String,
+        systemText: String,
+        userText: String,
+        includeJsonMode: Boolean,
+        cues: List<AiCaptionPlan>
+    ): List<AiCaptionPlan>? {
+        val payload = buildJsonObject {
+            put("model", candidateModel)
+            put("temperature", 0.0)
+            put("max_tokens", 2048)
+            if (includeJsonMode) {
+                putJsonObject("response_format") { put("type", "json_object") }
+            }
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "system")
+                    put("content", systemText)
+                })
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", userText)
+                })
+            })
+        }.toString()
+
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/chat/completions")
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer $apiKey")
+            .apply {
+                if (provider == AiProvider.OPENROUTER) {
+                    header("HTTP-Referer", "https://krypticeditor.app")
+                    header("X-Title", "Kryptic Editor")
+                }
+            }
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return@use null
+                trackResponseUsage(provider, resp.headers, body)
+                val content = extractOpenAiContentText(body) ?: return@use null
+                parseSpeakerAssignmentsJson(content, cues)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Lightweight on-device multi-speaker heuristic for text-only transcription providers:
+     * assigns speaker 1 vs 2 when a single-face shot clearly flips left/right across the frame
+     * (classic podcast/interview camera cut) between cues. Zero extra network calls.
+     */
+    internal fun applyFaceCutSpeakerHeuristic(
+        cues: List<AiCaptionPlan>,
+        analysis: AiMediaAnalysis
+    ): List<AiCaptionPlan> {
+        if (cues.size < 2 || analysis.faceSamples.size < 2) return cues
+        val singleFaceSamples = analysis.faceSamples.filter { it.faces.size <= 1 }
+        if (singleFaceSamples.size < 2) return cues
+
+        val xs = singleFaceSamples.map { it.centerX }
+        val minX = xs.minOrNull() ?: return cues
+        val maxX = xs.maxOrNull() ?: return cues
+        // Only trigger when the camera clearly switches between left and right subjects
+        if (maxX - minX < 0.24f) return cues
+
+        val midpoint = (minX + maxX) / 2f
+        val firstCueX = nearestFaceX(singleFaceSamples, (cues.first().startSec + cues.first().endSec) / 2.0)
+        val firstSideIsLeft = firstCueX < midpoint
+
+        return cues.map { cue ->
+            val midTime = (cue.startSec + cue.endSec) / 2.0
+            val fx = nearestFaceX(singleFaceSamples, midTime)
+            val isLeft = fx < midpoint
+            val speaker = if (isLeft == firstSideIsLeft) 1 else 2
+            cue.copy(speaker = speaker)
+        }
+    }
+
+    private fun nearestFaceX(samples: List<FaceSample>, timeSec: Double): Float {
+        return samples.minByOrNull { kotlin.math.abs(it.timeSec - timeSec) }?.centerX ?: 0.5f
     }
 
     private fun fmt2(value: Double): String = String.format(Locale.US, "%.2f", value)

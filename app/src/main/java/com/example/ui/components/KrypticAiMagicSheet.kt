@@ -1080,37 +1080,6 @@ fun KrypticAiMagicBottomSheet(
                             Text(if (aiMusicName != null) "Change" else "Add")
                         }
                     }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
-
-                    // Privacy / Metadata toggle
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Strip metadata on export",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Removes EXIF, location & device info",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = stripMetadata,
-                            enabled = !isRunning,
-                            onCheckedChange = onToggleStripMetadata,
-                            modifier = Modifier.testTag("ai_magic_strip_metadata_switch")
-                        )
-                    }
                 }
             }
 
@@ -1271,7 +1240,11 @@ fun KrypticAiSubtitlesBottomSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Separates voices with distinct speaker colors",
+                                text = if (activeProvider == AiProvider.GEMINI) {
+                                    "Uses audio voice tone + pauses for speaker colors"
+                                } else {
+                                    "Uses text + camera cuts — tap S1 in Studio to adjust"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

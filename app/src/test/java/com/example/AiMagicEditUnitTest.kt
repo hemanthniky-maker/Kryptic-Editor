@@ -139,7 +139,7 @@ class AiMagicEditUnitTest {
                 { "startSec": 0.0, "endSec": 99.0, "text": "Hello\nWorld" },
                 { "startSec": 1.0, "endSec": 2.0, "text": "   " }
               ],
-              "aspectRatio": "4:3",
+              "aspectRatio": "21:9",
               "colorPreset": "invalid_lut",
               "brightness": 0.8,
               "contrast": 2.5,

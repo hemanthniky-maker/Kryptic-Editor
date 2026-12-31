@@ -95,7 +95,9 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import android.util.Log
 import com.example.R
 import com.example.model.AiProvider
@@ -285,9 +287,14 @@ fun EditorScreen(
     onCancel4kTranscode: () -> Unit = {},
     onToggleFillAspectFrame: () -> Unit = {},
     onToggleKeyframe: (AnimatableProperty) -> Unit = {},
+    onMoveKeyframe: (AnimatableProperty, Double, Double, Boolean) -> Unit = { _, _, _, _ -> },
+    onClearKeyframes: (AnimatableProperty?) -> Unit = {},
     onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
     onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
     onSeekToClipRelativeSec: (Long, Double) -> Unit = { _, _ -> },
+    onCyclePreviewQuality: () -> Unit = {},
+    onCycleSafeZonePreset: () -> Unit = {},
+    onSetScrubbing: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Kryptic4kImportOverlay(
@@ -364,6 +371,8 @@ fun EditorScreen(
     val lastAppliedSpeedPerTrack = remember { mutableMapOf<String, Float>() }
     val lastSeekAtPerTrack = remember { mutableMapOf<String, Long>() }
     val lastSeekTargetPerTrack = remember { mutableMapOf<String, Long>() }
+    val pendingSeekTargetPerTrack = remember { mutableMapOf<String, Long>() }
+    val pendingSeekAtPerTrack = remember { mutableMapOf<String, Long>() }
     val extraAudioPlayers = remember { mutableStateMapOf<String, ExoPlayer>() }
     val loadedAudioPathPerId = remember { mutableMapOf<String, String>() }
     val lastAppliedSpeedPerAudio = remember { mutableMapOf<String, Float>() }
@@ -378,6 +387,8 @@ fun EditorScreen(
             lastAppliedSpeedPerTrack.clear()
             lastSeekAtPerTrack.clear()
             lastSeekTargetPerTrack.clear()
+            pendingSeekTargetPerTrack.clear()
+            pendingSeekAtPerTrack.clear()
             extraAudioPlayers.values.forEach { runCatching { it.release() } }
             extraAudioPlayers.clear()
             loadedAudioPathPerId.clear()
@@ -448,15 +459,29 @@ fun EditorScreen(
         currentIds.forEach { trackId ->
             if (!trackPlayers.containsKey(trackId)) {
                 runCatching {
-                    ExoPlayer.Builder(context).build().apply {
-                        repeatMode = Player.REPEAT_MODE_OFF
-                        addListener(object : Player.Listener {
-                            override fun onPlayerError(error: PlaybackException) {
-                                Log.w("EditorScreen", "Video track $trackId playback error: ${error.errorCodeName}")
-                                playWhenReady = false
-                            }
-                        })
-                    }
+                    val loadControl = DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(
+                            /* minBufferMs = */ 1_500,
+                            /* maxBufferMs = */ 12_000,
+                            /* bufferForPlaybackMs = */ 250,
+                            /* bufferForPlaybackAfterRebufferMs = */ 500
+                        )
+                        // Retain decoded buffer behind playhead for instant backward scrubbing
+                        .setBackBuffer(10_000, true)
+                        .build()
+                    ExoPlayer.Builder(context)
+                        .setLoadControl(loadControl)
+                        .build()
+                        .apply {
+                            repeatMode = Player.REPEAT_MODE_OFF
+                            setSeekParameters(SeekParameters.EXACT)
+                            addListener(object : Player.Listener {
+                                override fun onPlayerError(error: PlaybackException) {
+                                    Log.w("EditorScreen", "Video track $trackId playback error: ${error.errorCodeName}")
+                                    playWhenReady = false
+                                }
+                            })
+                        }
                 }.onSuccess { ep ->
                     trackPlayers[trackId] = ep
                 }.onFailure { err ->
@@ -577,6 +602,15 @@ fun EditorScreen(
             val targetSrcMs = (clip.trimStartMs + (localTimelineMs * spd).toLong())
                 .coerceIn(clip.trimStartMs, clip.trimEndMs)
 
+            val desiredSeekParams = if (uiState.isScrubbing && !playing) {
+                SeekParameters.CLOSEST_SYNC
+            } else {
+                SeekParameters.EXACT
+            }
+            if (ep.seekParameters != desiredSeekParams) {
+                ep.setSeekParameters(desiredSeekParams)
+            }
+
             val lastSeekAt = lastSeekAtPerTrack[track.id] ?: 0L
             val lastTarget = lastSeekTargetPerTrack[track.id] ?: Long.MIN_VALUE
             val isMaster = playing && track.id == masterTrackId
@@ -584,22 +618,23 @@ fun EditorScreen(
                 true
             } else if (playing) {
                 if (isMaster) {
-                    // Never fight the master video player with drift seeks while it plays normally.
-                    // Only seek when starting playback from a materially different position.
-                    lastSeekAt == 0L && abs(ep.currentPosition - targetSrcMs) > 350L
+                    // Always honor exact start position on Play transition (fixes scrub-to-0 jump to stale 4-5s frame)
+                    (lastSeekAt == 0L && abs(ep.currentPosition - targetSrcMs) > 120L)
                 } else {
                     (nowElapsed - lastSeekAt > 950L) &&
                         ep.playbackState == Player.STATE_READY &&
                         abs(ep.currentPosition - targetSrcMs) > 450L
                 }
             } else {
-                (abs(targetSrcMs - lastTarget) > 25L && nowElapsed - lastSeekAt > 80L) ||
+                (abs(targetSrcMs - lastTarget) > 25L && nowElapsed - lastSeekAt > (if (uiState.isScrubbing) 45L else 80L)) ||
                     (nowElapsed - lastSeekAt > 180L && abs(ep.currentPosition - targetSrcMs) > 100L)
             }
             if (shouldSeek) {
                 ep.seekTo(targetSrcMs)
                 lastSeekAtPerTrack[track.id] = nowElapsed
                 lastSeekTargetPerTrack[track.id] = targetSrcMs
+                pendingSeekTargetPerTrack[track.id] = targetSrcMs
+                pendingSeekAtPerTrack[track.id] = nowElapsed
             } else if (playing && lastSeekAt == 0L) {
                 lastSeekAtPerTrack[track.id] = nowElapsed
                 lastSeekTargetPerTrack[track.id] = targetSrcMs
@@ -749,11 +784,32 @@ fun EditorScreen(
                     }
                     Player.STATE_READY -> {
                         val spd = mClip.speed.coerceIn(0.25f, 4f)
-                        val derived = mClip.timelineStartMs + ((mPlayer.currentPosition - mClip.trimStartMs) / spd).toLong()
-                        if (derived in (cursorMs - 40L)..(mClip.timelineEndMs + 100L)) {
-                            maxOf(cursorMs, derived.coerceAtMost(total))
+                        val pendingTarget = pendingSeekTargetPerTrack[mClip.trackId]
+                        val pendingAt = pendingSeekAtPerTrack[mClip.trackId] ?: 0L
+                        val nowElapsedMs = SystemClock.elapsedRealtime()
+                        val holdForSeek = if (pendingTarget != null) {
+                            if (abs(mPlayer.currentPosition - pendingTarget) <= 220L || nowElapsedMs - pendingAt > 650L) {
+                                pendingSeekTargetPerTrack.remove(mClip.trackId)
+                                pendingSeekAtPerTrack.remove(mClip.trackId)
+                                false
+                            } else {
+                                // Hold playhead steady while async seek catches up (prevents jumping back to stale 4-5s frame)
+                                true
+                            }
                         } else {
-                            (cursorMs + dtMs).coerceAtMost(total)
+                            false
+                        }
+                        if (holdForSeek) {
+                            cursorMs
+                        } else {
+                            val derived = mClip.timelineStartMs + ((mPlayer.currentPosition - mClip.trimStartMs) / spd).toLong()
+                            val maxTrustedAdvance = maxOf(250L, dtMs * 5L)
+                            if (derived in (cursorMs - 40L)..(cursorMs + maxTrustedAdvance)) {
+                                maxOf(cursorMs, derived.coerceAtMost(total))
+                            } else {
+                                // Never snap forward across a stale pre-seek frame reading
+                                cursorMs
+                            }
                         }
                     }
                     else -> (cursorMs + dtMs).coerceAtMost(total)
@@ -827,6 +883,10 @@ fun EditorScreen(
             onSelectText = onSelectText,
             onUpdateText = onUpdateText,
             onCommitContinuousEdit = onCommitContinuousEdit,
+            previewQuality = uiState.previewQuality,
+            safeZonePreset = uiState.safeZonePreset,
+            onCyclePreviewQuality = onCyclePreviewQuality,
+            onCycleSafeZonePreset = onCycleSafeZonePreset,
             modifier = stageMod
         )
     }
@@ -910,8 +970,11 @@ fun EditorScreen(
             onDeleteSelected = onDeleteSelected,
             onSeekToClipRelativeSec = onSeekToClipRelativeSec,
             onToggleKeyframe = onToggleKeyframe,
+            onMoveKeyframe = onMoveKeyframe,
+            onClearKeyframes = onClearKeyframes,
             onSetKeyframeEasing = onSetKeyframeEasing,
-            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
+            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe,
+            onSetScrubbing = onSetScrubbing
         )
     }
 

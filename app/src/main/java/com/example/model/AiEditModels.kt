@@ -281,7 +281,8 @@ data class AiCaptionPlan(
     val startSec: Double,
     val endSec: Double,
     val text: String,
-    val speaker: Int = 1
+    val speaker: Int = 1,
+    val highlightWords: List<String> = emptyList()
 )
 
 @Serializable

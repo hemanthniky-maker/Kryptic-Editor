@@ -30,4 +30,29 @@ object SubtitleHighlightUtil {
         if (index < 0) return current
         return if (index in current) current - index else current + index
     }
+
+    /**
+     * Maps AI-suggested emphasis words (case-insensitive, punctuation-trimmed)
+     * to exact word indices in [text], capped at 2 words per cue for readability.
+     */
+    fun indicesForHighlightWords(text: String, highlightWords: List<String>): Set<Int> {
+        if (text.isBlank() || highlightWords.isEmpty()) return emptySet()
+        val targets = highlightWords
+            .map { it.trim().trim(*PUNCTUATION_CHARS).lowercase() }
+            .filter { it.length >= 2 }
+            .toSet()
+        if (targets.isEmpty()) return emptySet()
+        val spans = extractWordSpans(text)
+        val matched = linkedSetOf<Int>()
+        for (ws in spans) {
+            val norm = ws.word.trim(*PUNCTUATION_CHARS).lowercase()
+            if (norm in targets) {
+                matched.add(ws.index)
+                if (matched.size >= 2) break
+            }
+        }
+        return matched
+    }
+
+    private val PUNCTUATION_CHARS = charArrayOf('.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']', '—', '–', '-')
 }

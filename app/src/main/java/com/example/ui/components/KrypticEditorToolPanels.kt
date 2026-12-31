@@ -255,6 +255,23 @@ fun KrypticEditorToolBottomRail(
                             },
                             modifier = Modifier.testTag("bar_subtitles_import_srt")
                         )
+                        if (project.textOverlays.any { it.isSubtitle }) {
+                            DropdownMenuItem(
+                                text = { Text("Edit Subtitles") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                onClick = {
+                                    showSubtitlesMenu = false
+                                    onOpenSubtitleStudio()
+                                },
+                                modifier = Modifier.testTag("bar_subtitles_open_studio")
+                            )
+                        }
                     }
                 }
             }
@@ -381,6 +398,7 @@ fun KrypticEditorToolBottomRail(
                         .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                 )
 
+                val showTimelineActions = !isToolSheetExpanded
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -391,83 +409,123 @@ fun KrypticEditorToolBottomRail(
                 ) {
                     when {
                         activeClip != null && !activeClip.isImage -> {
-                            // Mode 1: Video clip selected
+                            // Mode 1: Video clip selected (timeline-blind actions hidden while expanded sheet covers timeline)
                             val isReversing = activeClip.id in reversingClipIds
-                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_split", barGuard(onSplit))
+                            if (showTimelineActions) {
+                                DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_split", barGuard(onSplit))
+                            }
                             DynamicBarItem("Speed", Icons.Rounded.Speed, isToolSheetExpanded && activeSheet == EditorSheetType.SPEED, isLocked, "bar_speed", barGuard { onOpenSheet(EditorSheetType.SPEED) }, hasDot = activeClip.isSpeedModified)
                             DynamicBarItem("Color", Icons.Rounded.Palette, isToolSheetExpanded && activeSheet == EditorSheetType.COLOR, isLocked, "bar_color", barGuard { onOpenSheet(EditorSheetType.COLOR) }, hasDot = activeClip.isColorModified)
                             DynamicBarItem("Transform", Icons.Rounded.OpenWith, isToolSheetExpanded && activeSheet == EditorSheetType.TRANSFORM, isLocked, "bar_transform", barGuard { onOpenSheet(EditorSheetType.TRANSFORM) }, hasDot = !activeClip.isTransformDefault)
                             DynamicBarItem("Audio", Icons.AutoMirrored.Rounded.VolumeUp, isToolSheetExpanded && activeSheet == EditorSheetType.AUDIO, isLocked, "bar_audio", barGuard { onOpenSheet(EditorSheetType.AUDIO) }, hasDot = activeClip.isAudioModified)
                             DynamicBarItem("Fades", Icons.Rounded.Gradient, isToolSheetExpanded && activeSheet == EditorSheetType.FADES, isLocked, "bar_fades", barGuard { onOpenSheet(EditorSheetType.FADES) }, hasDot = activeClip.isFadesModified)
                             DynamicBarItem("Trim", Icons.Rounded.Timer, isToolSheetExpanded && activeSheet == EditorSheetType.TRIM, isLocked, "bar_trim", barGuard { onOpenSheet(EditorSheetType.TRIM) }, hasDot = activeClip.isTrimModified)
-                            DynamicBarItem(
-                                label = when {
-                                    isReversing -> "Rev…"
-                                    activeClip.isReversed -> "Reversed"
-                                    else -> "Reverse"
-                                },
-                                icon = Icons.Rounded.FastRewind,
-                                selected = activeClip.isReversed,
-                                dimmed = isLocked,
-                                isBusy = isReversing,
-                                testTag = "bar_reverse",
-                                onClick = barGuard { if (!isReversing) onToggleReverse() }
-                            )
-                            if (activeClip.linkGroupId != null) {
-                                DynamicBarItem("Unlink", Icons.Rounded.LinkOff, false, isLocked, "bar_unlink", barGuard { onUnlinkClip(activeClip.id) })
+                            if (showTimelineActions) {
+                                DynamicBarItem(
+                                    label = when {
+                                        isReversing -> "Rev…"
+                                        activeClip.isReversed -> "Reversed"
+                                        else -> "Reverse"
+                                    },
+                                    icon = Icons.Rounded.FastRewind,
+                                    selected = activeClip.isReversed,
+                                    dimmed = isLocked,
+                                    isBusy = isReversing,
+                                    testTag = "bar_reverse",
+                                    onClick = barGuard { if (!isReversing) onToggleReverse() }
+                                )
+                                if (activeClip.linkGroupId != null) {
+                                    DynamicBarItem("Unlink", Icons.Rounded.LinkOff, false, isLocked, "bar_unlink", barGuard { onUnlinkClip(activeClip.id) })
+                                }
+                                DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_duplicate", barGuard(onDuplicateClip))
                             }
-                            DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_duplicate", barGuard(onDuplicateClip))
-                            DynamicBarItem("Delete", Icons.Rounded.Delete, false, isLocked, "bar_delete", barGuard(onDeleteClip), isDestructive = true)
                         }
 
                         activeClip != null && activeClip.isImage -> {
-                            // Mode 2: Photo clip selected (no video-only Speed/Reverse/Audio/Unlink)
-                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_split", barGuard(onSplit))
+                            // Mode 2: Photo clip selected
+                            if (showTimelineActions) {
+                                DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_split", barGuard(onSplit))
+                            }
                             DynamicBarItem("Duration", Icons.Rounded.Schedule, isToolSheetExpanded && activeSheet == EditorSheetType.DURATION, isLocked, "bar_duration", barGuard { onOpenSheet(EditorSheetType.DURATION) }, hasDot = activeClip.isDurationModified)
                             DynamicBarItem("Color", Icons.Rounded.Palette, isToolSheetExpanded && activeSheet == EditorSheetType.COLOR, isLocked, "bar_color", barGuard { onOpenSheet(EditorSheetType.COLOR) }, hasDot = activeClip.isColorModified)
                             DynamicBarItem("Transform", Icons.Rounded.OpenWith, isToolSheetExpanded && activeSheet == EditorSheetType.TRANSFORM, isLocked, "bar_transform", barGuard { onOpenSheet(EditorSheetType.TRANSFORM) }, hasDot = !activeClip.isTransformDefault)
                             DynamicBarItem("Fades", Icons.Rounded.Gradient, isToolSheetExpanded && activeSheet == EditorSheetType.FADES, isLocked, "bar_fades", barGuard { onOpenSheet(EditorSheetType.FADES) }, hasDot = activeClip.isFadesModified)
-                            DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_duplicate", barGuard(onDuplicateClip))
-                            DynamicBarItem("Delete", Icons.Rounded.Delete, false, isLocked, "bar_delete", barGuard(onDeleteClip), isDestructive = true)
+                            if (showTimelineActions) {
+                                DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_duplicate", barGuard(onDuplicateClip))
+                            }
                         }
 
                         activeAudioClip != null -> {
-                            // Mode 3: Audio clip selected (includes Split and Speed)
-                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_audio_split", barGuard(onSplit))
+                            // Mode 3: Audio clip selected
+                            if (showTimelineActions) {
+                                DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_audio_split", barGuard(onSplit))
+                            }
                             DynamicBarItem("Speed", Icons.Rounded.Speed, isToolSheetExpanded && activeSheet == EditorSheetType.SPEED, isLocked, "bar_audio_speed", barGuard { onOpenSheet(EditorSheetType.SPEED) }, hasDot = activeAudioClip.isSpeedModified)
                             DynamicBarItem("Volume", Icons.AutoMirrored.Rounded.VolumeUp, isToolSheetExpanded && activeSheet == EditorSheetType.AUDIO, isLocked, "bar_audio_volume", barGuard { onOpenSheet(EditorSheetType.AUDIO) }, hasDot = activeAudioClip.isVolumeModified)
                             DynamicBarItem("Fades", Icons.Rounded.Gradient, isToolSheetExpanded && activeSheet == EditorSheetType.FADES, isLocked, "bar_audio_fades", barGuard { onOpenSheet(EditorSheetType.FADES) }, hasDot = activeAudioClip.isFadesModified)
                             DynamicBarItem("Trim", Icons.Rounded.Timer, isToolSheetExpanded && activeSheet == EditorSheetType.TRIM, isLocked, "bar_audio_trim", barGuard { onOpenSheet(EditorSheetType.TRIM) }, hasDot = activeAudioClip.isTrimModified)
-                            if (activeAudioClip.linkGroupId != null) {
-                                DynamicBarItem("Unlink", Icons.Rounded.LinkOff, false, isLocked, "bar_audio_unlink", barGuard { onUnlinkAudio(activeAudioClip.id) })
+                            if (showTimelineActions) {
+                                if (activeAudioClip.linkGroupId != null) {
+                                    DynamicBarItem("Unlink", Icons.Rounded.LinkOff, false, isLocked, "bar_audio_unlink", barGuard { onUnlinkAudio(activeAudioClip.id) })
+                                }
+                                DynamicBarItem(
+                                    label = if (activeAudioClip.muted) "Unmute" else "Mute",
+                                    icon = if (activeAudioClip.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                    selected = activeAudioClip.muted,
+                                    dimmed = isLocked,
+                                    testTag = "bar_audio_mute",
+                                    onClick = barGuard { onToggleAudioMute(activeAudioClip.id) }
+                                )
+                                DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_audio_duplicate", barGuard { onDuplicateAudio(activeAudioClip.id) })
                             }
-                            DynamicBarItem(
-                                label = if (activeAudioClip.muted) "Unmute" else "Mute",
-                                icon = if (activeAudioClip.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                selected = activeAudioClip.muted,
-                                dimmed = isLocked,
-                                testTag = "bar_audio_mute",
-                                onClick = barGuard { onToggleAudioMute(activeAudioClip.id) }
-                            )
-                            DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_audio_duplicate", barGuard { onDuplicateAudio(activeAudioClip.id) })
-                            DynamicBarItem("Delete", Icons.Rounded.Delete, false, isLocked, "bar_audio_delete", barGuard { onDeleteAudio(activeAudioClip.id) }, isDestructive = true)
                         }
 
                         activeText != null -> {
-                            // Mode 4: Text or Subtitle (.srt) selected (Split supported; Studio for subtitle Edit | Highlight)
+                            // Mode 4: Text or Subtitle (.srt) selected
                             DynamicBarItem("Style", Icons.Rounded.Palette, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_STYLE, isLocked, "bar_text_style", barGuard { onOpenSheet(EditorSheetType.TEXT_STYLE) }, hasDot = activeText.isStyleModified)
                             if (activeText.isSubtitle) {
-                                DynamicBarItem("Edit", Icons.Rounded.Subtitles, false, isLocked, "bar_text_studio", barGuard(onOpenSubtitleStudio))
+                                DynamicBarItem("Edit Subtitles", Icons.Rounded.Subtitles, false, isLocked, "bar_text_studio", barGuard(onOpenSubtitleStudio))
                             } else {
                                 DynamicBarItem("Edit", Icons.Rounded.Edit, false, isLocked, "bar_text_edit", barGuard { onEditText(activeText) })
                             }
                             DynamicBarItem("Transform", Icons.Rounded.OpenWith, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_TRANSFORM, isLocked, "bar_text_transform", barGuard { onOpenSheet(EditorSheetType.TEXT_TRANSFORM) }, hasDot = !activeText.isTransformDefault)
                             DynamicBarItem("Timing", Icons.Rounded.Schedule, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_TIMING, isLocked, "bar_text_timing", barGuard { onOpenSheet(EditorSheetType.TEXT_TIMING) })
-                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_text_split", barGuard(onSplit))
-                            DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_text_duplicate", barGuard { onDuplicateText(activeText.id) })
-                            DynamicBarItem("Delete", Icons.Rounded.Delete, false, isLocked, "bar_text_delete", barGuard { onDeleteText(activeText.id) }, isDestructive = true)
+                            if (showTimelineActions) {
+                                DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_text_split", barGuard(onSplit))
+                                DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_text_duplicate", barGuard { onDuplicateText(activeText.id) })
+                            }
                         }
                     }
+                }
+
+                // Pinned Delete icon on far right edge (always reachable without horizontal scrolling when timeline is visible)
+                if (showTimelineActions) {
+                    val deleteTestTag = when {
+                        activeClip != null -> "bar_delete"
+                        activeAudioClip != null -> "bar_audio_delete"
+                        else -> "bar_text_delete"
+                    }
+                    val deleteAction: () -> Unit = when {
+                        activeClip != null -> barGuard(onDeleteClip)
+                        activeAudioClip != null -> barGuard { onDeleteAudio(activeAudioClip.id) }
+                        activeText != null -> barGuard { onDeleteText(activeText.id) }
+                        else -> ({})
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(26.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    )
+                    DynamicBarItem(
+                        label = "Delete",
+                        icon = Icons.Rounded.Delete,
+                        selected = false,
+                        dimmed = isLocked,
+                        testTag = deleteTestTag,
+                        onClick = deleteAction,
+                        isDestructive = true
+                    )
                 }
             }
         }

@@ -196,4 +196,69 @@ class SubtitleStudioAndUsageUnitTest {
         assertEquals(2, overlays[1].speakerId)
         assertTrue(overlays[0].colorHex != overlays[1].colorHex)
     }
+
+    @Test
+    fun subtitleHighlight_indicesForHighlightWords_mapsAndCapsAtTwo() {
+        val text = "No action gets taken today!"
+        val indices = SubtitleHighlightUtil.indicesForHighlightWords(text, listOf("ACTION", "taken,", "today!"))
+        assertEquals(setOf(1, 3), indices)
+        assertTrue(SubtitleHighlightUtil.indicesForHighlightWords(text, listOf("a", " ")).isEmpty())
+    }
+
+    @Test
+    fun faceCutSpeakerHeuristic_switchesSpeakersWhenSingleFaceFlipsSides() {
+        val cues = listOf(
+            AiCaptionPlan(startSec = 0.0, endSec = 2.0, text = "First speaker talking", speaker = 1),
+            AiCaptionPlan(startSec = 2.5, endSec = 4.5, text = "Second speaker replying", speaker = 1),
+            AiCaptionPlan(startSec = 5.0, endSec = 7.0, text = "Back to first speaker", speaker = 1)
+        )
+        val analysis = AiMediaAnalysis(
+            durationSec = 8.0,
+            width = 1080,
+            height = 1920,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = emptyList(),
+            beatTimestampsSec = emptyList(),
+            faceSamples = listOf(
+                com.example.model.FaceSample(timeSec = 1.0, centerX = 0.25f),
+                com.example.model.FaceSample(timeSec = 3.5, centerX = 0.78f),
+                com.example.model.FaceSample(timeSec = 6.0, centerX = 0.28f)
+            )
+        )
+        val result = AiDirectorService.applyFaceCutSpeakerHeuristic(cues, analysis)
+        assertEquals(listOf(1, 2, 1), result.map { it.speaker })
+    }
+
+    @Test
+    fun previewQualityAndSafeZone_cycleThroughAllPresets() {
+        assertEquals(com.example.model.PreviewQuality.BALANCED, com.example.model.PreviewQuality.FAST.next())
+        assertEquals(com.example.model.PreviewQuality.FULL, com.example.model.PreviewQuality.BALANCED.next())
+        assertEquals(com.example.model.PreviewQuality.FAST, com.example.model.PreviewQuality.FULL.next())
+
+        assertEquals(com.example.model.SafeZonePreset.UNIVERSAL, com.example.model.SafeZonePreset.OFF.next())
+        assertEquals(com.example.model.SafeZonePreset.REELS, com.example.model.SafeZonePreset.UNIVERSAL.next())
+        assertEquals(com.example.model.SafeZonePreset.OFF, com.example.model.SafeZonePreset.SHORTS.next())
+    }
+
+    @Test
+    fun remapSourceCaptions_appliesAiHighlightWordsAndSafeZoneY() {
+        val clip = EditorClip(
+            sourceUriString = "file:///tmp/test.mp4",
+            cachePath = "/tmp/test.mp4",
+            displayName = "test.mp4",
+            sourceDurationMs = 5000L,
+            trimStartMs = 0L,
+            trimEndMs = 5000L,
+            timelineStartMs = 0L,
+            trackId = "v1"
+        )
+        val captions = listOf(
+            AiCaptionPlan(startSec = 0.5, endSec = 2.0, text = "No action taken", speaker = 1, highlightWords = listOf("action"))
+        )
+        val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(captions, listOf(clip))
+        assertEquals(1, overlays.size)
+        assertEquals(setOf(1), overlays[0].highlightedWordIndices)
+        assertEquals(0.72f, overlays[0].normalizedY, 0.001f)
+    }
 }

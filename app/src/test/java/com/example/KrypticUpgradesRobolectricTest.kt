@@ -378,13 +378,11 @@ class KrypticUpgradesRobolectricTest {
                         onJumpAdjacentKeyframe = { _, _ -> }
                     )
                     KeyframeStripLane(
-                        property = AnimatableProperty.SCALE,
-                        keyframes = kfList,
                         target = target,
+                        selectedProperty = AnimatableProperty.SCALE,
                         dpPerSec = 80f,
-                        isActiveProperty = true,
-                        onSelectProperty = {},
-                        onSeekToRelativeSec = { jumpedToSec = it }
+                        onSeekToRelativeSec = { jumpedToSec = it },
+                        onMoveKeyframe = { _, _, _, _ -> }
                     )
                 }
             }
