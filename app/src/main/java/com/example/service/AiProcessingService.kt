@@ -111,6 +111,7 @@ class AiProcessingService : Service() {
                     width = request.width,
                     height = request.height,
                     hasAudio = request.hasAudio,
+                    provider = request.provider,
                     musicPath = request.musicCachePath,
                     onSessionCreated = { activeFfmpegSessionId = it },
                     onProgress = { pct, stage ->
@@ -122,6 +123,7 @@ class AiProcessingService : Service() {
                 updateProgress(0.68f, "Directing edit with $providerName…")
 
                 val planResult = AiDirectorService.generateEditPlan(
+                    context = applicationContext,
                     provider = request.provider,
                     apiKey = request.apiKey,
                     modelId = request.modelId,
@@ -141,7 +143,7 @@ class AiProcessingService : Service() {
                 updateProgress(0.96f, "Applying timeline edits…")
                 _jobState.value = AiServiceJobState.Completed(
                     plan = plan,
-                    analysis = analysis,
+                    analysis = analysis.copy(audioMp3Base64 = null),
                     targetClipId = request.targetClipId,
                     musicCachePath = request.musicCachePath,
                     musicUriString = request.musicUriString,

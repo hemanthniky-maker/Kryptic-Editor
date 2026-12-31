@@ -226,13 +226,18 @@ fun KrypticEditorViewport(
                     val isQuarterTurn = (clip?.rotationDeg ?: 0) % 180 != 0
                     val sX = if (clip?.flipH == true) -1f else 1f
                     val sY = if (clip?.flipV == true) -1f else 1f
-                    val userScale = clip?.scale?.coerceIn(0.20f, 4.0f) ?: 1f
-                    val tx = (clip?.offsetXFraction ?: 0f) * stageSize.width.toFloat()
-                    val ty = (clip?.offsetYFraction ?: 0f) * stageSize.height.toFloat()
-
                     val localEffMs = if (clip != null) {
                         (playheadMs - clip.timelineStartMs).coerceIn(0L, clip.effectiveDurationMs)
                     } else 0L
+                    val baseScale = clip?.scale?.coerceIn(0.20f, 4.0f) ?: 1f
+                    val endZoom = (clip?.endScale ?: baseScale).coerceIn(0.20f, 4.0f)
+                    val clipFrac = if (clip != null && clip.effectiveDurationMs > 0L) {
+                        (localEffMs.toFloat() / clip.effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    val userScale = baseScale + (endZoom - baseScale) * clipFrac
+                    val tx = (clip?.offsetXFraction ?: 0f) * stageSize.width.toFloat()
+                    val ty = (clip?.offsetYFraction ?: 0f) * stageSize.height.toFloat()
+
                     val fadeMult = clip?.let { computeFadeMultiplier(it, localEffMs) } ?: 1f
 
                     // Live transition-in interpolation for clip start

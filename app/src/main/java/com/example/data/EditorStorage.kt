@@ -463,6 +463,7 @@ object EditorStorage {
                     put("offsetXFraction", c.offsetXFraction.toDouble())
                     put("offsetYFraction", c.offsetYFraction.toDouble())
                     put("scale", c.scale.toDouble())
+                    c.endScale?.let { put("endScale", it.toDouble()) }
                     put("freeRotationDeg", c.freeRotationDeg.toDouble())
                     put("fadeInMs", c.fadeInMs)
                     put("fadeOutMs", c.fadeOutMs)
@@ -602,6 +603,7 @@ object EditorStorage {
                     offsetXFraction = c.optDouble("offsetXFraction", 0.0).toFloat(),
                     offsetYFraction = c.optDouble("offsetYFraction", 0.0).toFloat(),
                     scale = c.optDouble("scale", 1.0).toFloat(),
+                    endScale = if (c.has("endScale")) c.optDouble("endScale", 1.0).toFloat() else null,
                     freeRotationDeg = c.optDouble("freeRotationDeg", 0.0).toFloat(),
                     fadeInMs = c.optLong("fadeInMs", 0L),
                     fadeOutMs = c.optLong("fadeOutMs", 0L),

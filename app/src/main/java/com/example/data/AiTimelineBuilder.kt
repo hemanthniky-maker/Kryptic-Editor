@@ -77,13 +77,14 @@ object AiTimelineBuilder {
                 )
             }
 
-        val colorGrade = mapColorPresetToGrade(plan.colorPreset)
+        val colorGrade = buildColorGradeFromPlan(plan)
         val aspectPreset = when (plan.aspectRatio) {
             "9:16" -> AspectRatioPreset.R_9_16
             "16:9" -> AspectRatioPreset.R_16_9
             "1:1" -> AspectRatioPreset.R_1_1
             else -> baseProject.aspectRatio
         }
+        val voiceVol = plan.voiceGain.toFloat().coerceIn(0.5f, 1.5f)
 
         val newClips = mutableListOf<EditorClip>()
         val newAudios = mutableListOf<EditorAudioTrack>()
@@ -94,10 +95,19 @@ object AiTimelineBuilder {
                 .coerceIn(0L, (sourceClip.sourceDurationMs - 250L).coerceAtLeast(0L))
             val trimEndMs = (cut.endSec * 1000.0).roundToLong()
                 .coerceIn(trimStartMs + 250L, sourceClip.sourceDurationMs.coerceAtLeast(trimStartMs + 250L))
-            val speed = cut.speed.toFloat().coerceIn(0.5f, 2.5f)
+            val speed = cut.speed.toFloat().coerceIn(0.5f, 2.0f)
             val cropOffsetX = ((0.5 - cut.cropCenterX.coerceIn(0.0, 1.0)) * 0.8)
                 .toFloat()
                 .coerceIn(-0.45f, 0.45f)
+            val startScale = cut.startZoom.toFloat().coerceIn(1.0f, 1.3f)
+            val endZoomVal = cut.endZoom.toFloat().coerceIn(1.0f, 1.3f)
+            val resolvedEndScale = endZoomVal.takeIf {
+                kotlin.math.abs(it - startScale) > 0.005f || kotlin.math.abs(it - 1.0f) > 0.005f
+            }
+            val effDurMs = (((trimEndMs - trimStartMs).coerceAtLeast(250L)) / speed).toLong().coerceAtLeast(250L)
+            val maxFadeMs = (effDurMs / 2L).coerceAtLeast(0L)
+            val fadeInMs = (cut.fadeInSec.coerceIn(0.0, 1.0) * 1000.0).roundToLong().coerceIn(0L, maxFadeMs)
+            val fadeOutMs = (cut.fadeOutSec.coerceIn(0.0, 1.0) * 1000.0).roundToLong().coerceIn(0L, maxFadeMs)
             val linkId = if (sourceClip.hasAudio) UUID.randomUUID().toString() else null
 
             val cutClip = EditorClip(
@@ -115,7 +125,12 @@ object AiTimelineBuilder {
                 fps = sourceClip.fps,
                 hasAudio = sourceClip.hasAudio,
                 speed = speed,
+                volume = voiceVol,
                 offsetXFraction = cropOffsetX,
+                scale = startScale,
+                endScale = resolvedEndScale,
+                fadeInMs = fadeInMs,
+                fadeOutMs = fadeOutMs,
                 colorGrade = colorGrade,
                 linkGroupId = linkId,
                 hasDetachedAudio = sourceClip.hasAudio
@@ -132,8 +147,10 @@ object AiTimelineBuilder {
                     trimStartMs = trimStartMs,
                     trimEndMs = trimEndMs,
                     startOffsetMs = cursorMs,
-                    volume = 1f,
+                    volume = voiceVol,
                     muted = false,
+                    fadeInMs = fadeInMs,
+                    fadeOutMs = fadeOutMs,
                     linkGroupId = linkId,
                     speed = speed
                 )
@@ -180,6 +197,7 @@ object AiTimelineBuilder {
 
             val safeMusicDur = musicDurationMs.coerceAtLeast(400L)
             val musicTrimEnd = safeMusicDur.coerceAtMost(totalTimelineMs).coerceAtLeast(250L)
+            val musicFadeOut = if (musicTrimEnd >= 2_000L) 700L else 0L
             newAudios += EditorAudioTrack(
                 trackId = musicTrackId,
                 sourceUriString = musicUriString,
@@ -189,8 +207,10 @@ object AiTimelineBuilder {
                 trimStartMs = 0L,
                 trimEndMs = musicTrimEnd,
                 startOffsetMs = 0L,
-                volume = plan.musicVolume.toFloat().coerceIn(0.05f, 1.0f),
-                muted = false
+                volume = plan.musicVolume.toFloat().coerceIn(0.05f, 0.5f),
+                muted = false,
+                fadeInMs = if (musicTrimEnd >= 1_500L) 400L else 0L,
+                fadeOutMs = musicFadeOut
             )
         }
 
@@ -204,12 +224,27 @@ object AiTimelineBuilder {
         ).ensureTracksAndClamp()
     }
 
+    fun buildColorGradeFromPlan(plan: AiEditPlan): EditorColorGrade {
+        val base = mapColorPresetToGrade(plan.colorPreset)
+        val hasCustomBrightness = kotlin.math.abs(plan.brightness) > 0.005
+        val hasCustomContrast = kotlin.math.abs(plan.contrast - 1.0) > 0.005
+        val hasCustomSat = kotlin.math.abs(plan.saturation - 1.0) > 0.005
+        val hasCustomWarmth = kotlin.math.abs(plan.warmth) > 0.005
+
+        return base.copy(
+            brightness = if (hasCustomBrightness) plan.brightness.toFloat().coerceIn(-0.2f, 0.2f) else base.brightness,
+            contrast = if (hasCustomContrast) plan.contrast.toFloat().coerceIn(0.8f, 1.3f) else base.contrast,
+            saturation = if (hasCustomSat) plan.saturation.toFloat().coerceIn(0.0f, 1.5f) else base.saturation,
+            warmth = if (hasCustomWarmth) plan.warmth.toFloat().coerceIn(-0.3f, 0.3f) else base.warmth
+        )
+    }
+
     fun mapColorPresetToGrade(colorPreset: String): EditorColorGrade = when (colorPreset.lowercase()) {
         "warm_vintage" -> EditorColorGrade(
             brightness = 0.02f,
             contrast = 1.08f,
             saturation = 0.92f,
-            warmth = 0.30f,
+            warmth = 0.28f,
             vignette = 0.25f,
             presetName = "Warm Vintage"
         )

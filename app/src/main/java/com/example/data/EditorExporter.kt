@@ -577,7 +577,13 @@ object EditorExporter {
         steps += "fps=$renderFps"
 
         val userScale = clip.scale.coerceIn(0.20f, 4.0f)
-        if (abs(userScale - 1f) > 0.01f) {
+        val endScale = (clip.endScale ?: userScale).coerceIn(0.20f, 4.0f)
+        if (abs(endScale - userScale) > 0.005f) {
+            val s0 = fmtFloat(userScale)
+            val s1 = fmtFloat(endScale)
+            val durSec = fmtFloat((clip.effectiveDurationMs / 1000f).coerceAtLeast(0.25f))
+            steps += "scale=w='max(16,trunc(iw*($s0+($s1-$s0)*min(1,t/$durSec))/2)*2)':h='max(16,trunc(ih*($s0+($s1-$s0)*min(1,t/$durSec))/2)*2)':eval=frame"
+        } else if (abs(userScale - 1f) > 0.01f) {
             val sf = fmtFloat(userScale)
             steps += "scale='max(16,trunc(iw*$sf/2)*2)':'max(16,trunc(ih*$sf/2)*2)'"
         }

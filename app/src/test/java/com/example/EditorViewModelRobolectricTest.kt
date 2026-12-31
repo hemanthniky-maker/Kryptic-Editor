@@ -914,4 +914,29 @@ class EditorViewModelRobolectricTest {
         // Linked audio aud3 stays synced at 8000ms
         assertEquals(8_000L, after.audioTracks.first { it.id == "aud3" }.startOffsetMs)
     }
+
+    @Test
+    fun `ai_editor_manual asset loads at runtime and endScale persists in drafts`() = runBlocking {
+        val manual = com.example.data.AiDirectorService.loadEditorManual(app)
+        assertTrue(manual.contains("Kryptic Editor"))
+        assertTrue(manual.contains("startZoom"))
+        assertTrue(manual.contains("ZERO HALLUCINATED CAPTIONS"))
+
+        val vPath = dummyFile("zoom_clip.mp4")
+        val proj = baseProject().let { base ->
+            base.copy(
+                clips = listOf(
+                    base.clips.first().copy(
+                        cachePath = vPath,
+                        scale = 1.0f,
+                        endScale = 1.15f
+                    )
+                )
+            )
+        }
+        EditorStorage.saveDraft(app, proj)
+        val loaded = EditorStorage.loadDraft(app, proj.id)
+        assertNotNull(loaded)
+        assertEquals(1.15f, loaded!!.clips.first().endScale ?: 0f, 0.001f)
+    }
 }

@@ -97,7 +97,8 @@ object AiFfmpegMapper {
         val clips = plan.clips.ifEmpty {
             listOf(AiClipPlan(startSec = 0.0, endSec = 5.0, cropCenterX = 0.5, speed = 1.0))
         }
-        val hasMusic = !backgroundMusicPath.isNullOrBlank() && plan.musicVolume > 0.005
+        val safeMusicPath = backgroundMusicPath?.takeIf { it.isNotBlank() }
+        val hasMusic = safeMusicPath != null && plan.musicVolume > 0.005
         val (outW, outH) = targetDimensions(plan.aspectRatio)
 
         val args = mutableListOf(
@@ -109,18 +110,20 @@ object AiFfmpegMapper {
         var musicInputIndex = -1
         if (hasMusic) {
             musicInputIndex = 1
-            args += listOf("-stream_loop", "-1", "-i", backgroundMusicPath!!)
+            args += listOf("-stream_loop", "-1", "-i", safeMusicPath)
         }
 
         val filterParts = mutableListOf<String>()
         val concatInputs = mutableListOf<String>()
-        val totalOutputSec = clips.sumOf { ((it.endSec - it.startSec).coerceAtLeast(0.25)) / it.speed.coerceIn(0.5, 2.5) }
+        val totalOutputSec = clips.sumOf { ((it.endSec - it.startSec).coerceAtLeast(0.25)) / it.speed.coerceIn(0.5, 2.0) }
+        val voiceGain = plan.voiceGain.coerceIn(0.5, 1.5)
 
         clips.forEachIndexed { idx, clip ->
             val start = fmt3(clip.startSec.coerceAtLeast(0.0))
             val end = fmt3(clip.endSec.coerceAtLeast(clip.startSec + 0.25))
-            val speed = clip.speed.coerceIn(0.5, 2.5)
+            val speed = clip.speed.coerceIn(0.5, 2.0)
             val setPtsFactor = fmt4(1.0 / speed)
+            val clipOutDurSec = ((clip.endSec - clip.startSec).coerceAtLeast(0.25)) / speed
 
             val cropExpr = buildCropFilter(
                 aspectRatio = plan.aspectRatio,
@@ -128,16 +131,55 @@ object AiFfmpegMapper {
                 srcWidth = inputWidth,
                 srcHeight = inputHeight
             )
+            val z0 = clip.startZoom.coerceIn(1.0, 1.3)
+            val z1 = clip.endZoom.coerceIn(1.0, 1.3)
+            val zoomStage = buildZoomPunchFilter(z0, z1, outW, outH, clipOutDurSec)
+
+            val fadeStages = mutableListOf<String>()
+            val fadeIn = clip.fadeInSec.coerceIn(0.0, minOf(1.0, clipOutDurSec * 0.45))
+            val fadeOut = clip.fadeOutSec.coerceIn(0.0, minOf(1.0, clipOutDurSec * 0.45))
+            if (fadeIn > 0.05) {
+                fadeStages += "fade=t=in:st=0:d=${fmt3(fadeIn)}"
+            }
+            if (fadeOut > 0.05) {
+                val stOut = (clipOutDurSec - fadeOut).coerceAtLeast(0.0)
+                fadeStages += "fade=t=out:st=${fmt3(stOut)}:d=${fmt3(fadeOut)}"
+            }
+
             val vLabel = "v$idx"
             val aLabel = "a$idx"
 
-            filterParts += "[0:v]trim=start=$start:end=$end,setpts=$setPtsFactor*(PTS-STARTPTS),$cropExpr,scale=$outW:$outH,setsar=1[$vLabel]"
+            val vPipeline = buildList {
+                add("trim=start=$start:end=$end")
+                add("setpts=$setPtsFactor*(PTS-STARTPTS)")
+                add(cropExpr)
+                add("scale=$outW:$outH")
+                if (zoomStage != null) add(zoomStage)
+                add("setsar=1")
+                addAll(fadeStages)
+            }.joinToString(",")
+            filterParts += "[0:v]$vPipeline[$vLabel]"
 
             if (inputHasAudio) {
-                val atempo = buildAtempoChain(speed).joinToString(",")
-                filterParts += "[0:a]atrim=start=$start:end=$end,asetpts=PTS-STARTPTS,$atempo,aformat=sample_rates=48000:channel_layouts=stereo[$aLabel]"
+                val audioSteps = mutableListOf(
+                    "atrim=start=$start:end=$end",
+                    "asetpts=PTS-STARTPTS"
+                )
+                audioSteps += buildAtempoChain(speed)
+                if (abs(voiceGain - 1.0) > 0.01) {
+                    audioSteps += "volume=${fmt2(voiceGain)}"
+                }
+                if (fadeIn > 0.05) {
+                    audioSteps += "afade=t=in:st=0:d=${fmt3(fadeIn)}"
+                }
+                if (fadeOut > 0.05) {
+                    val stOut = (clipOutDurSec - fadeOut).coerceAtLeast(0.0)
+                    audioSteps += "afade=t=out:st=${fmt3(stOut)}:d=${fmt3(fadeOut)}"
+                }
+                audioSteps += "aformat=sample_rates=48000:channel_layouts=stereo"
+                filterParts += "[0:a]${audioSteps.joinToString(",")}[$aLabel]"
             } else {
-                val clipOutDur = fmt3(((clip.endSec - clip.startSec).coerceAtLeast(0.25)) / speed)
+                val clipOutDur = fmt3(clipOutDurSec)
                 filterParts += "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=$clipOutDur,asetpts=PTS-STARTPTS[$aLabel]"
             }
             concatInputs += "[$vLabel][$aLabel]"
@@ -151,7 +193,7 @@ object AiFfmpegMapper {
         }
 
         val postVideoFilters = mutableListOf<String>()
-        buildColorPresetFilter(plan.colorPreset)?.let { postVideoFilters += it }
+        buildPlanColorFilter(plan)?.let { postVideoFilters += it }
         if (includeSubtitlesFilter && !srtFilePath.isNullOrBlank()) {
             val escaped = escapeFilterPath(srtFilePath)
             postVideoFilters += "subtitles='$escaped'"
@@ -165,7 +207,7 @@ object AiFfmpegMapper {
         }
 
         val finalALabel = if (hasMusic && musicInputIndex >= 0) {
-            val vol = fmt2(plan.musicVolume.coerceIn(0.0, 1.0))
+            val vol = fmt2(plan.musicVolume.coerceIn(0.0, 0.5))
             val durStr = fmt3(totalOutputSec.coerceAtLeast(0.25))
             filterParts += "[$musicInputIndex:a]atrim=duration=$durStr,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume=$vol[bgmusic]"
             if (inputHasAudio) {
@@ -204,6 +246,21 @@ object AiFfmpegMapper {
         )
 
         return args.toTypedArray()
+    }
+
+    fun buildZoomPunchFilter(
+        startZoom: Double,
+        endZoom: Double,
+        outW: Int,
+        outH: Int,
+        clipDurSec: Double
+    ): String? {
+        val z0 = startZoom.coerceIn(1.0, 1.3)
+        val z1 = endZoom.coerceIn(1.0, 1.3)
+        if (abs(z0 - 1.0) <= 0.005 && abs(z1 - 1.0) <= 0.005) return null
+        val dur = fmt3(clipDurSec.coerceAtLeast(0.25))
+        val expr = "${fmt3(z0)}+(${fmt3(z1 - z0)})*min(1,t/$dur)"
+        return "scale=w='max(16,trunc($outW*($expr)/2)*2)':h='max(16,trunc($outH*($expr)/2)*2)':eval=frame,crop=$outW:$outH:(iw-$outW)/2:(ih-$outH)/2"
     }
 
     /**
@@ -252,6 +309,35 @@ object AiFfmpegMapper {
                 }
             }
         }
+    }
+
+    /**
+     * LGPL-safe built-in FFmpeg color grading filters combining preset + fine Color adjustments
+     * (colorbalance, hue, curves) — strictly avoids the missing/GPL 'eq' filter.
+     */
+    fun buildPlanColorFilter(plan: AiEditPlan): String? {
+        val grade = AiTimelineBuilder.buildColorGradeFromPlan(plan)
+        if (grade.isNeutral) {
+            return buildColorPresetFilter(plan.colorPreset)
+        }
+        val stages = mutableListOf<String>()
+        if (abs(grade.brightness) > 0.005f || abs(grade.contrast - 1f) > 0.005f) {
+            val points = listOf(0.0, 0.25, 0.5, 0.75, 1.0).joinToString(" ") { x ->
+                val y = ((x - 0.5) * grade.contrast + 0.5 + grade.brightness).coerceIn(0.0, 1.0)
+                String.format(Locale.US, "%.2f/%.3f", x, y)
+            }
+            stages += "curves=m='$points'"
+        }
+        if (abs(grade.saturation - 1f) > 0.005f) {
+            stages += "hue=s=${fmt2(grade.saturation.toDouble())}"
+        }
+        if (abs(grade.warmth) > 0.005f || abs(grade.tint) > 0.005f) {
+            val rs = fmt2((grade.warmth * 0.22f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
+            val gs = fmt2((-grade.tint * 0.18f).toDouble().coerceIn(-0.45, 0.45))
+            val bs = fmt2((-grade.warmth * 0.22f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
+            stages += "colorbalance=rs=$rs:gs=$gs:bs=$bs"
+        }
+        return stages.takeIf { it.isNotEmpty() }?.joinToString(",")
     }
 
     /**

@@ -80,7 +80,7 @@ class AiMagicEditUnitTest {
     }
 
     @Test
-    fun buildRequestJson_usesStructuredOutputSchema() {
+    fun buildRequestJson_usesStructuredOutputSchemaAndAttachesAudioInlineData() {
         val analysis = AiMediaAnalysis(
             durationSec = 12.5,
             width = 1920,
@@ -89,7 +89,8 @@ class AiMagicEditUnitTest {
             silenceRanges = listOf(TimeRangeSec(2.0, 3.0)),
             speechRanges = listOf(TimeRangeSec(0.0, 2.0), TimeRangeSec(3.0, 12.5)),
             beatTimestampsSec = listOf(0.5, 1.0, 1.5),
-            faceSamples = listOf(FaceSample(0.0, 0.35f), FaceSample(1.0, 0.65f))
+            faceSamples = listOf(FaceSample(0.0, 0.35f), FaceSample(1.0, 0.65f)),
+            audioMp3Base64 = "SUQzBAAAAAA="
         )
 
         val payload = AiDirectorService.buildRequestJson(
@@ -100,18 +101,34 @@ class AiMagicEditUnitTest {
 
         assertTrue(payload.contains("\"responseMimeType\":\"application/json\""))
         assertTrue(payload.contains("\"responseSchema\""))
+        assertTrue(payload.contains("\"startZoom\""))
+        assertTrue(payload.contains("\"endZoom\""))
+        assertTrue(payload.contains("\"fadeInSec\""))
+        assertTrue(payload.contains("\"voiceGain\""))
+        assertTrue(payload.contains("\"brightness\""))
+        assertTrue(payload.contains("\"mimeType\":\"audio/mp3\""))
+        assertTrue(payload.contains("SUQzBAAAAAA="))
         assertTrue(payload.contains("\"9:16\""))
         assertTrue(payload.contains("\"teal_orange\""))
         assertTrue(payload.contains("0.35"))
     }
 
     @Test
-    fun parseAndSanitizePlan_clampsBoundsAndValidatesEnums() {
+    fun parseAndSanitizePlan_clampsBoundsValidatesEnumsAndGuardsHallucinatedCaptions() {
         val raw = """
             ```json
             {
               "clips": [
-                { "startSec": -1.0, "endSec": 25.0, "cropCenterX": 1.4, "speed": 9.0 }
+                {
+                  "startSec": -1.0,
+                  "endSec": 25.0,
+                  "cropCenterX": 1.4,
+                  "speed": 9.0,
+                  "startZoom": 0.6,
+                  "endZoom": 1.9,
+                  "fadeInSec": 2.5,
+                  "fadeOutSec": -0.5
+                }
               ],
               "captions": [
                 { "startSec": 0.0, "endSec": 99.0, "text": "Hello\nWorld" },
@@ -119,6 +136,11 @@ class AiMagicEditUnitTest {
               ],
               "aspectRatio": "4:3",
               "colorPreset": "invalid_lut",
+              "brightness": 0.8,
+              "contrast": 2.5,
+              "saturation": 3.0,
+              "warmth": -0.9,
+              "voiceGain": 4.0,
               "musicVolume": 0.8
             }
             ```
@@ -127,20 +149,39 @@ class AiMagicEditUnitTest {
         val planNoMusic = AiDirectorService.parseAndSanitizePlan(
             rawPlanJson = raw,
             videoDurationSec = 10.0,
-            hasBackgroundMusic = false
+            hasBackgroundMusic = false,
+            allowCaptions = true
         )
 
         assertEquals(1, planNoMusic.clips.size)
         assertEquals(0.0, planNoMusic.clips[0].startSec, 0.001)
         assertEquals(10.0, planNoMusic.clips[0].endSec, 0.001)
         assertEquals(1.0, planNoMusic.clips[0].cropCenterX, 0.001)
-        assertEquals(2.5, planNoMusic.clips[0].speed, 0.001)
+        assertEquals(2.0, planNoMusic.clips[0].speed, 0.001)
+        assertEquals(1.0, planNoMusic.clips[0].startZoom, 0.001)
+        assertEquals(1.3, planNoMusic.clips[0].endZoom, 0.001)
+        assertEquals(1.0, planNoMusic.clips[0].fadeInSec, 0.001)
+        assertEquals(0.0, planNoMusic.clips[0].fadeOutSec, 0.001)
         assertEquals("9:16", planNoMusic.aspectRatio)
         assertEquals("none", planNoMusic.colorPreset)
+        assertEquals(0.2, planNoMusic.brightness, 0.001)
+        assertEquals(1.3, planNoMusic.contrast, 0.001)
+        assertEquals(1.5, planNoMusic.saturation, 0.001)
+        assertEquals(-0.3, planNoMusic.warmth, 0.001)
+        assertEquals(1.5, planNoMusic.voiceGain, 0.001)
         assertEquals(0.0, planNoMusic.musicVolume, 0.001)
         assertEquals(1, planNoMusic.captions.size)
         assertEquals("Hello World", planNoMusic.captions[0].text)
-        assertEquals(4.0, planNoMusic.captions[0].endSec, 0.001) // 10s / 2.5x speed = 4s
+        assertEquals(5.0, planNoMusic.captions[0].endSec, 0.001) // 10s / 2.0x speed = 5s
+
+        val planNoSpeechAllowed = AiDirectorService.parseAndSanitizePlan(
+            rawPlanJson = raw,
+            videoDurationSec = 10.0,
+            hasBackgroundMusic = true,
+            allowCaptions = false
+        )
+        assertTrue(planNoSpeechAllowed.captions.isEmpty())
+        assertEquals(0.5, planNoSpeechAllowed.musicVolume, 0.001)
     }
 
     @Test
@@ -159,15 +200,32 @@ class AiMagicEditUnitTest {
     }
 
     @Test
-    fun buildCommand_usesLgplFiltersHardwareEncoderAndMetadataStrip() {
+    fun buildCommand_usesLgplFiltersZoomFadesVoiceGainHardwareEncoderAndMetadataStrip() {
         val plan = AiEditPlan(
             clips = listOf(
-                AiClipPlan(startSec = 0.0, endSec = 2.0, cropCenterX = 0.30, speed = 1.0),
-                AiClipPlan(startSec = 3.5, endSec = 6.0, cropCenterX = 0.70, speed = 2.5)
+                AiClipPlan(
+                    startSec = 0.0,
+                    endSec = 2.0,
+                    cropCenterX = 0.30,
+                    speed = 1.0,
+                    startZoom = 1.0,
+                    endZoom = 1.15,
+                    fadeInSec = 0.3,
+                    fadeOutSec = 0.0
+                ),
+                AiClipPlan(
+                    startSec = 3.5,
+                    endSec = 6.0,
+                    cropCenterX = 0.70,
+                    speed = 2.0,
+                    fadeInSec = 0.0,
+                    fadeOutSec = 0.4
+                )
             ),
             captions = listOf(AiCaptionPlan(0.0, 2.0, "Hook line")),
             aspectRatio = "9:16",
             colorPreset = "teal_orange",
+            voiceGain = 1.25,
             musicVolume = 0.30
         )
 
@@ -186,14 +244,21 @@ class AiMagicEditUnitTest {
 
         assertTrue(joined.contains("crop=ih*9/16:ih:(iw-ih*9/16)*0.3000:0"))
         assertTrue(joined.contains("crop=ih*9/16:ih:(iw-ih*9/16)*0.7000:0"))
+        assertTrue(joined.contains(":eval=frame"))
+        assertTrue(joined.contains("fade=t=in:st=0:d=0.300"))
+        assertTrue(joined.contains("afade=t=in:st=0:d=0.300"))
+        assertTrue(joined.contains("fade=t=out:"))
+        assertTrue(joined.contains("afade=t=out:"))
+        assertTrue(joined.contains("volume=1.25"))
         assertTrue(joined.contains("concat=n=2:v=1:a=1"))
         assertTrue(joined.contains("colorbalance="))
         assertTrue(joined.contains("subtitles='/tmp/captions.srt'"))
         assertTrue(joined.contains("amix=inputs=2"))
-        assertTrue(joined.contains("atempo=2.0,atempo=1.250"))
+        assertTrue(joined.contains("atempo=2.000"))
         assertTrue(joined.contains("-map_metadata -1"))
         assertTrue(joined.contains("-c:v h264_mediacodec -b:v 8M"))
         assertTrue(joined.contains("-c:a aac"))
+        assertFalse(joined.contains("eq="))
         assertFalse(joined.contains("libx264"))
         assertFalse(joined.contains("libx265"))
         assertFalse(joined.contains("vidstab"))
@@ -399,8 +464,26 @@ class AiMagicEditUnitTest {
 
         val plan = AiEditPlan(
             clips = listOf(
-                AiClipPlan(startSec = 0.0, endSec = 2.0, cropCenterX = 0.25, speed = 1.0),
-                AiClipPlan(startSec = 4.0, endSec = 8.0, cropCenterX = 0.75, speed = 2.0)
+                AiClipPlan(
+                    startSec = 0.0,
+                    endSec = 2.0,
+                    cropCenterX = 0.25,
+                    speed = 1.0,
+                    startZoom = 1.0,
+                    endZoom = 1.12,
+                    fadeInSec = 0.3,
+                    fadeOutSec = 0.0
+                ),
+                AiClipPlan(
+                    startSec = 4.0,
+                    endSec = 8.0,
+                    cropCenterX = 0.75,
+                    speed = 2.0,
+                    startZoom = 1.1,
+                    endZoom = 1.0,
+                    fadeInSec = 0.0,
+                    fadeOutSec = 0.4
+                )
             ),
             captions = listOf(
                 AiCaptionPlan(startSec = 0.0, endSec = 1.5, text = "Hook line"),
@@ -408,7 +491,12 @@ class AiMagicEditUnitTest {
             ),
             aspectRatio = "9:16",
             colorPreset = "teal_orange",
-            musicVolume = 0.4
+            brightness = 0.05,
+            contrast = 1.18,
+            saturation = 1.22,
+            warmth = 0.16,
+            voiceGain = 1.25,
+            musicVolume = 0.35
         )
 
         val updated = AiTimelineBuilder.applyPlanToProject(
@@ -428,7 +516,16 @@ class AiMagicEditUnitTest {
         assertEquals(4_000L, updated.clips[1].trimStartMs)
         assertEquals(8_000L, updated.clips[1].trimEndMs)
         assertEquals(2.0f, updated.clips[1].speed, 0.001f)
+        assertEquals(1.0f, updated.clips[0].scale, 0.001f)
+        assertEquals(1.12f, updated.clips[0].endScale ?: 0f, 0.001f)
+        assertEquals(300L, updated.clips[0].fadeInMs)
+        assertEquals(400L, updated.clips[1].fadeOutMs)
+        assertEquals(1.25f, updated.clips[0].volume, 0.001f)
         assertEquals("Teal & Orange", updated.clips[0].colorGrade.presetName)
+        assertEquals(0.05f, updated.clips[0].colorGrade.brightness, 0.001f)
+        assertEquals(1.18f, updated.clips[0].colorGrade.contrast, 0.001f)
+        assertEquals(1.22f, updated.clips[0].colorGrade.saturation, 0.001f)
+        assertEquals(0.16f, updated.clips[0].colorGrade.warmth, 0.001f)
         assertTrue(updated.clips[0].offsetXFraction > 0f)
         assertTrue(updated.clips[1].offsetXFraction < 0f)
         assertEquals(2_000L, updated.clips[1].timelineStartMs)
@@ -439,11 +536,46 @@ class AiMagicEditUnitTest {
         assertEquals("Hook line", updated.textOverlays[0].text)
         assertEquals("Payoff line", updated.textOverlays[1].text)
 
-        // 2 linked video-audio cuts + 1 background music track
+        // 2 linked video-audio cuts with voiceGain + 1 background music track with ducked musicVolume
         assertEquals(3, updated.audioTracks.size)
+        val voiceCut1 = updated.audioTracks.first { it.linkGroupId == updated.clips[0].linkGroupId }
+        assertEquals(1.25f, voiceCut1.volume, 0.01f)
+        assertEquals(300L, voiceCut1.fadeInMs)
         val musicTrack = updated.audioTracks.first { it.displayName == "beat.mp3" }
-        assertEquals(0.4f, musicTrack.volume, 0.01f)
+        assertEquals(0.35f, musicTrack.volume, 0.01f)
         assertTrue(updated.tracks.any { it.type == EditorTrackType.AUDIO && it.name == "Music" })
         assertTrue(updated.tracks.any { it.type == EditorTrackType.TEXT && it.name == "Sub" })
+    }
+
+    @Test
+    fun mp3ExtractionArgs_andOpenCodeTranscriptGuard_workCleanly() {
+        val args = AiVideoAnalyzer.buildMp3ExtractionArgs("/tmp/clip.mp4", "/tmp/temp_audio.mp3", 90).joinToString(" ")
+        assertTrue(args.contains("-vn -ac 1 -ar 16000 -b:a 32k /tmp/temp_audio.mp3"))
+
+        val baseAnalysis = AiMediaAnalysis(
+            durationSec = 6.0,
+            width = 1080,
+            height = 1920,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = listOf(TimeRangeSec(0.0, 6.0)),
+            beatTimestampsSec = emptyList(),
+            faceSamples = emptyList()
+        )
+        val noTranscriptPrompt = AiDirectorService.buildOpenCodeRequestJson(
+            modelId = "big-pickle",
+            userPrompt = "Add captions",
+            analysis = baseAnalysis,
+            hasBackgroundMusic = false
+        ).toString()
+        assertTrue(noTranscriptPrompt.contains("NONE DETECTED"))
+
+        val withTranscriptPrompt = AiDirectorService.buildOpenCodeRequestJson(
+            modelId = "big-pickle",
+            userPrompt = "Add captions",
+            analysis = baseAnalysis.copy(spokenTranscript = "Welcome to Kryptic Editor"),
+            hasBackgroundMusic = false
+        ).toString()
+        assertTrue(withTranscriptPrompt.contains("Welcome to Kryptic Editor"))
     }
 }

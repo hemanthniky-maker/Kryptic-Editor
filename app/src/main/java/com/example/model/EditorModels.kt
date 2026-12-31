@@ -154,6 +154,7 @@ data class EditorClip(
     val offsetXFraction: Float = 0f,
     val offsetYFraction: Float = 0f,
     val scale: Float = 1f,
+    val endScale: Float? = null,
     val freeRotationDeg: Float = 0f,
     val fadeInMs: Long = 0L,
     val fadeOutMs: Long = 0L,
@@ -169,6 +170,7 @@ data class EditorClip(
         get() = offsetXFraction == 0f &&
             offsetYFraction == 0f &&
             scale == 1f &&
+            (endScale == null || abs(endScale - 1f) < 0.005f) &&
             freeRotationDeg == 0f &&
             rotationDeg == 0 &&
             !flipH &&
@@ -497,6 +499,7 @@ data class EditorProject(
                 offsetXFraction = temp.offsetXFraction.coerceIn(-1f, 1f),
                 offsetYFraction = temp.offsetYFraction.coerceIn(-1f, 1f),
                 scale = temp.scale.coerceIn(0.20f, 4.0f),
+                endScale = temp.endScale?.coerceIn(0.20f, 4.0f),
                 freeRotationDeg = temp.freeRotationDeg.coerceIn(-180f, 180f),
                 fadeInMs = temp.fadeInMs.coerceIn(0L, maxFade),
                 fadeOutMs = temp.fadeOutMs.coerceIn(0L, maxFade),

@@ -1,10 +1,19 @@
 package com.example.data
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.media.AudioFormat
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.Base64
 import com.example.model.AiMediaAnalysis
+import com.example.model.AiProvider
 import com.example.model.FaceSample
 import com.example.model.TimeRangeSec
 import com.google.mlkit.vision.common.InputImage
@@ -12,8 +21,10 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -30,14 +41,33 @@ object AiVideoAnalyzer {
 
     private const val PCM_SAMPLE_RATE = 16_000
     private const val MAX_PCM_SECONDS = 180
+    private const val MAX_AUDIO_MP3_BYTES = 8 * 1024 * 1024
     private const val MAX_BEATS_RETURNED = 160
     private const val MAX_FACE_SAMPLES = 90
 
     private val silenceStartRegex = Regex("""silence_start:\s*([0-9]+(?:\.[0-9]+)?)""")
     private val silenceEndRegex = Regex("""silence_end:\s*([0-9]+(?:\.[0-9]+)?)""")
 
+    fun buildMp3ExtractionArgs(
+        inputVideoPath: String,
+        outputMp3Path: String,
+        maxDurationSec: Int = MAX_PCM_SECONDS
+    ): Array<String> = arrayOf(
+        "-hide_banner",
+        "-nostats",
+        "-y",
+        "-i", inputVideoPath,
+        "-t", maxDurationSec.coerceIn(1, MAX_PCM_SECONDS).toString(),
+        "-vn",
+        "-ac", "1",
+        "-ar", PCM_SAMPLE_RATE.toString(),
+        "-b:a", "32k",
+        outputMp3Path
+    )
+
     /**
-     * Extracts speech vs. silence ranges, music beat timestamps, and sampled face X positions.
+     * Extracts speech vs. silence ranges, compact MP3/transcript audio context,
+     * music beat timestamps, and sampled face X positions.
      */
     suspend fun analyze(
         context: Context,
@@ -46,6 +76,7 @@ object AiVideoAnalyzer {
         width: Int,
         height: Int,
         hasAudio: Boolean,
+        provider: AiProvider = AiProvider.GEMINI,
         musicPath: String? = null,
         onSessionCreated: (Long) -> Unit = {},
         onProgress: (Float, String) -> Unit = { _, _ -> }
@@ -79,13 +110,15 @@ object AiVideoAnalyzer {
 
             coroutineContext.ensureActive()
 
+            val maxSec = min(MAX_PCM_SECONDS, max(1, ceil(durationSec).toInt()))
+
             // 2. Beat detection via mono 16kHz PCM audio extraction + energy flux peak picking
             val beatSourcePath = musicPath?.takeIf { File(it).exists() }
                 ?: videoPath.takeIf { hasAudio }
+            var videoPcmBytes: ByteArray? = null
             val beats = if (beatSourcePath != null) {
-                onProgress(0.22f, "Analyzing audio beats…")
+                onProgress(0.18f, "Analyzing audio beats…")
                 val pcmFile = File(tempDir, "audio_mono.pcm")
-                val maxSec = min(MAX_PCM_SECONDS, max(1, ceil(durationSec).toInt()))
                 val pcmArgs = arrayOf(
                     "-hide_banner",
                     "-nostats",
@@ -105,6 +138,9 @@ object AiVideoAnalyzer {
                 if (pcmRun.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
                 if (pcmRun.succeeded && pcmFile.exists() && pcmFile.length() > 0L) {
                     val bytes = pcmFile.readBytes()
+                    if (beatSourcePath == videoPath) {
+                        videoPcmBytes = bytes
+                    }
                     runCatching { pcmFile.delete() }
                     detectBeatsFromPcm(bytes, sampleRateHz = PCM_SAMPLE_RATE)
                 } else {
@@ -116,13 +152,52 @@ object AiVideoAnalyzer {
 
             coroutineContext.ensureActive()
 
-            // 3. Smart subject framing: sample frames every ~1 second + ML Kit Face Detection
-            onProgress(0.36f, "Tracking subject faces…")
+            // 3. Real audio listening: compact 16kHz mono MP3 for Gemini multimodal audio,
+            //    or zero-mic pipe SpeechRecognizer transcript for text-only OpenCode.
+            var audioMp3Base64: String? = null
+            var spokenTranscript: String? = null
+            if (hasAudio && speechRanges.isNotEmpty()) {
+                if (provider == AiProvider.GEMINI) {
+                    onProgress(0.28f, "Extracting speech audio…")
+                    val mp3File = File(tempDir, "temp_audio.mp3")
+                    val mp3Args = buildMp3ExtractionArgs(
+                        inputVideoPath = videoPath,
+                        outputMp3Path = mp3File.absolutePath,
+                        maxDurationSec = maxSec
+                    )
+                    val mp3Run = MediaProcessor.executeCommand(
+                        arguments = mp3Args,
+                        expectedDurationMs = durationMs,
+                        onSessionCreated = onSessionCreated
+                    )
+                    if (mp3Run.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
+                    if (mp3Run.succeeded && mp3File.exists() && mp3File.length() in 1L..MAX_AUDIO_MP3_BYTES.toLong()) {
+                        audioMp3Base64 = Base64.encodeToString(mp3File.readBytes(), Base64.NO_WRAP)
+                    }
+                    runCatching { mp3File.delete() }
+                } else {
+                    onProgress(0.28f, "Transcribing spoken audio…")
+                    val pcmForSpeech = videoPcmBytes ?: extractMonoPcmBytes(
+                        videoPath = videoPath,
+                        tempDir = tempDir,
+                        maxSec = min(60, maxSec),
+                        onSessionCreated = onSessionCreated
+                    )
+                    if (pcmForSpeech != null && pcmForSpeech.isNotEmpty()) {
+                        spokenTranscript = transcribeSpeechFromPcm(context, pcmForSpeech)
+                    }
+                }
+            }
+
+            coroutineContext.ensureActive()
+
+            // 4. Smart subject framing: sample frames every ~1 second + ML Kit Face Detection
+            onProgress(0.38f, "Tracking subject faces…")
             val faceSamples = detectFaceCenters(
                 videoPath = videoPath,
                 durationMs = durationMs,
                 onProgress = { pct ->
-                    onProgress(0.36f + pct * 0.24f, "Tracking subject faces…")
+                    onProgress(0.38f + pct * 0.24f, "Tracking subject faces…")
                 }
             )
 
@@ -134,10 +209,135 @@ object AiVideoAnalyzer {
                 silenceRanges = silenceRanges,
                 speechRanges = speechRanges,
                 beatTimestampsSec = beats,
-                faceSamples = faceSamples
+                faceSamples = faceSamples,
+                audioMp3Base64 = audioMp3Base64,
+                spokenTranscript = spokenTranscript
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    private suspend fun extractMonoPcmBytes(
+        videoPath: String,
+        tempDir: File,
+        maxSec: Int,
+        onSessionCreated: (Long) -> Unit
+    ): ByteArray? {
+        val pcmFile = File(tempDir, "speech_mono.pcm")
+        val args = arrayOf(
+            "-hide_banner",
+            "-nostats",
+            "-y",
+            "-i", videoPath,
+            "-t", maxSec.coerceAtLeast(1).toString(),
+            "-vn",
+            "-ac", "1",
+            "-ar", PCM_SAMPLE_RATE.toString(),
+            "-f", "s16le",
+            pcmFile.absolutePath
+        )
+        val run = MediaProcessor.executeCommand(arguments = args, onSessionCreated = onSessionCreated)
+        if (run.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
+        return if (run.succeeded && pcmFile.exists() && pcmFile.length() > 0L) {
+            pcmFile.readBytes().also { runCatching { pcmFile.delete() } }
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Streams 16kHz 16-bit mono PCM bytes through Android 13+ EXTRA_AUDIO_SOURCE pipe
+     * without requiring microphone permissions. Returns null cleanly when unsupported.
+     */
+    private suspend fun transcribeSpeechFromPcm(
+        context: Context,
+        pcmBytes: ByteArray
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || pcmBytes.isEmpty()) {
+            return null
+        }
+        return withTimeoutOrNull(10_000L) {
+            withContext(Dispatchers.Main) {
+                val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+                    ?: return@withContext null
+                val readEnd = pipe[0]
+                val writeEnd = pipe[1]
+
+                val recognizer = runCatching {
+                    if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                    } else if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                        SpeechRecognizer.createSpeechRecognizer(context)
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+
+                if (recognizer == null) {
+                    runCatching { readEnd.close() }
+                    runCatching { writeEnd.close() }
+                    return@withContext null
+                }
+
+                // Limit stream to first 45 seconds so SpeechRecognizer finishes briskly
+                val maxBytes = min(pcmBytes.size, PCM_SAMPLE_RATE * 2 * 45)
+                val writerJob = launch(Dispatchers.IO) {
+                    runCatching {
+                        ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
+                            out.write(pcmBytes, 0, maxBytes)
+                            out.flush()
+                        }
+                    }
+                }
+
+                try {
+                    suspendCancellableCoroutine<String?> { cont ->
+                        recognizer.setRecognitionListener(object : RecognitionListener {
+                            override fun onReadyForSpeech(params: Bundle?) {}
+                            override fun onBeginningOfSpeech() {}
+                            override fun onRmsChanged(rmsdB: Float) {}
+                            override fun onBufferReceived(buffer: ByteArray?) {}
+                            override fun onEndOfSpeech() {}
+                            override fun onPartialResults(partialResults: Bundle?) {}
+                            override fun onEvent(eventType: Int, params: Bundle?) {}
+                            override fun onError(error: Int) {
+                                if (cont.isActive) cont.resume(null)
+                            }
+                            override fun onResults(results: Bundle?) {
+                                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                val top = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                                if (cont.isActive) cont.resume(top)
+                            }
+                        })
+
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(
+                                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                            )
+                            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
+                            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, PCM_SAMPLE_RATE)
+                            putExtra(
+                                RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING,
+                                AudioFormat.ENCODING_PCM_16BIT
+                            )
+                        }
+                        recognizer.startListening(intent)
+                        cont.invokeOnCancellation {
+                            runCatching { recognizer.cancel() }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    writerJob.cancel()
+                    runCatching { recognizer.destroy() }
+                    runCatching { readEnd.close() }
+                    runCatching { writeEnd.close() }
+                }
+            }
         }
     }
 

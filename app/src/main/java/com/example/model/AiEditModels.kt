@@ -67,7 +67,11 @@ data class AiClipPlan(
     val startSec: Double,
     val endSec: Double,
     val cropCenterX: Double = 0.5,
-    val speed: Double = 1.0
+    val speed: Double = 1.0,
+    val startZoom: Double = 1.0,
+    val endZoom: Double = 1.0,
+    val fadeInSec: Double = 0.0,
+    val fadeOutSec: Double = 0.0
 )
 
 @Serializable
@@ -83,6 +87,11 @@ data class AiEditPlan(
     val captions: List<AiCaptionPlan> = emptyList(),
     val aspectRatio: String = "9:16",
     val colorPreset: String = "none",
+    val brightness: Double = 0.0,
+    val contrast: Double = 1.0,
+    val saturation: Double = 1.0,
+    val warmth: Double = 0.0,
+    val voiceGain: Double = 1.0,
     val musicVolume: Double = 0.25
 )
 
@@ -104,7 +113,9 @@ data class AiMediaAnalysis(
     val silenceRanges: List<TimeRangeSec>,
     val speechRanges: List<TimeRangeSec>,
     val beatTimestampsSec: List<Double>,
-    val faceSamples: List<FaceSample>
+    val faceSamples: List<FaceSample>,
+    val audioMp3Base64: String? = null,
+    val spokenTranscript: String? = null
 )
 
 enum class AiMagicPreset(

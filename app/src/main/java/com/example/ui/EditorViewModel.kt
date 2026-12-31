@@ -2471,10 +2471,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (project.isTrackLocked(active.trackId)) return
         updateClipById(active.id, recordUndo) { clip ->
             val next = transform(clip)
+            val resolvedEndScale = if (abs(next.scale - clip.scale) > 0.002f && next.endScale == clip.endScale) {
+                null
+            } else {
+                next.endScale?.coerceIn(0.20f, 4.0f)
+            }
             next.copy(
                 offsetXFraction = next.offsetXFraction.coerceIn(-1f, 1f),
                 offsetYFraction = next.offsetYFraction.coerceIn(-1f, 1f),
                 scale = next.scale.coerceIn(0.20f, 4.0f),
+                endScale = resolvedEndScale,
                 freeRotationDeg = next.freeRotationDeg.coerceIn(-180f, 180f),
                 opacity = next.opacity.coerceIn(0.15f, 1f)
             )
@@ -2490,6 +2496,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 offsetXFraction = 0f,
                 offsetYFraction = 0f,
                 scale = 1f,
+                endScale = null,
                 freeRotationDeg = 0f,
                 rotationDeg = 0,
                 flipH = false,
@@ -3952,9 +3959,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val cutCount = updatedProject.clips.size
         val subCount = updatedProject.textOverlays.size
+        val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
         emit(
             EditorEvent.ShowMessage(
-                "Applied $cutCount editable cuts & $subCount captions (${result.plan.aspectRatio})."
+                "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})."
             )
         )
     }

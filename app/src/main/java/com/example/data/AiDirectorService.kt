@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.content.Context
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
@@ -57,7 +58,37 @@ object AiDirectorService {
             .build()
     }
 
+    @Volatile
+    private var cachedManualText: String? = null
+
+    private const val FALLBACK_EDITOR_MANUAL = """You are the AI Video Editor Director for Kryptic Editor.
+Return ONLY a valid JSON object matching the schema.
+Rules:
+1. Clip startSec/endSec must stay within source duration, with endSec - startSec >= 0.35 and speed in [0.5, 2.0].
+2. Transform: cropCenterX in [0.0, 1.0] from face tracking; startZoom and endZoom in [1.0, 1.3] (subtle 1.0 -> 1.12 punch-ins on key points).
+3. Fades: fadeInSec and fadeOutSec in [0.0, 1.0].
+4. Color: colorPreset in (warm_vintage, teal_orange, bw_contrast, none), brightness in [-0.2, 0.2], contrast in [0.8, 1.3], saturation in [0.0, 1.5], warmth in [-0.3, 0.3].
+5. Audio: voiceGain in [0.5, 1.5], musicVolume in [0.0, 0.5] (0.0 if no music attached).
+6. Captions: transcribe ONLY real spoken words verbatim from the attached audio or SPEECH TRANSCRIPT. Never invent placeholder quotes; return [] if no speech."""
+
+    fun loadEditorManual(context: Context?): String {
+        cachedManualText?.let { return it }
+        val loaded = if (context != null) {
+            runCatching {
+                context.assets.open("ai_editor_manual.txt").bufferedReader(Charsets.UTF_8).use {
+                    it.readText().trim()
+                }
+            }.getOrNull()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        return (loaded ?: FALLBACK_EDITOR_MANUAL).also {
+            if (loaded != null) cachedManualText = it
+        }
+    }
+
     suspend fun generateEditPlan(
+        context: Context? = null,
         provider: AiProvider = AiProvider.GEMINI,
         apiKey: String,
         modelId: String? = null,
@@ -71,16 +102,32 @@ object AiDirectorService {
                 IllegalArgumentException("Please enter your ${provider.displayName} API key in AI API Key Settings first.")
             )
         }
+        val manualText = loadEditorManual(context)
 
         when (provider) {
-            AiProvider.GEMINI -> generateWithGemini(cleanedKey, modelId, userPrompt, analysis, hasBackgroundMusic)
-            AiProvider.OPENCODE -> generateWithOpenCode(cleanedKey, modelId, userPrompt, analysis, hasBackgroundMusic)
+            AiProvider.GEMINI -> generateWithGemini(
+                apiKey = cleanedKey,
+                customModelId = modelId,
+                manualText = manualText,
+                userPrompt = userPrompt,
+                analysis = analysis,
+                hasBackgroundMusic = hasBackgroundMusic
+            )
+            AiProvider.OPENCODE -> generateWithOpenCode(
+                apiKey = cleanedKey,
+                customModelId = modelId,
+                manualText = manualText,
+                userPrompt = userPrompt,
+                analysis = analysis,
+                hasBackgroundMusic = hasBackgroundMusic
+            )
         }
     }
 
     private fun generateWithGemini(
         apiKey: String,
         customModelId: String?,
+        manualText: String,
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
@@ -88,7 +135,8 @@ object AiDirectorService {
         val requestPayload = buildRequestJson(
             userPrompt = userPrompt,
             analysis = analysis,
-            hasBackgroundMusic = hasBackgroundMusic
+            hasBackgroundMusic = hasBackgroundMusic,
+            manualText = manualText
         ).toString()
 
         val candidates = buildList {
@@ -136,6 +184,7 @@ object AiDirectorService {
     private fun generateWithOpenCode(
         apiKey: String,
         customModelId: String?,
+        manualText: String,
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
@@ -147,18 +196,27 @@ object AiDirectorService {
             if (stripped.isNotBlank()) add(stripped)
             if (requested !in this) add(requested)
         }
+        val allowCaptions = !analysis.spokenTranscript.isNullOrBlank()
 
         val triedModels = mutableSetOf<String>()
         var lastError: String? = null
 
         for (modelId in normalizedCandidates) {
             triedModels += modelId
-            val attempt = callOpenCodeChat(modelId, apiKey, userPrompt, analysis, hasBackgroundMusic)
+            val attempt = callOpenCodeChat(
+                modelId = modelId,
+                apiKey = apiKey,
+                manualText = manualText,
+                userPrompt = userPrompt,
+                analysis = analysis,
+                hasBackgroundMusic = hasBackgroundMusic
+            )
             if (attempt.succeeded) {
                 return@runCatching parseAndSanitizePlan(
                     rawPlanJson = attempt.candidateText!!,
                     videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic
+                    hasBackgroundMusic = hasBackgroundMusic,
+                    allowCaptions = allowCaptions
                 )
             }
             if (attempt.httpCode != 404 && attempt.httpCode != 400) {
@@ -169,12 +227,20 @@ object AiDirectorService {
 
         val discovered = discoverAvailableOpenCodeModel(apiKey, exclude = triedModels)
         if (discovered != null) {
-            val attempt = callOpenCodeChat(discovered, apiKey, userPrompt, analysis, hasBackgroundMusic)
+            val attempt = callOpenCodeChat(
+                modelId = discovered,
+                apiKey = apiKey,
+                manualText = manualText,
+                userPrompt = userPrompt,
+                analysis = analysis,
+                hasBackgroundMusic = hasBackgroundMusic
+            )
             if (attempt.succeeded) {
                 return@runCatching parseAndSanitizePlan(
                     rawPlanJson = attempt.candidateText!!,
                     videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic
+                    hasBackgroundMusic = hasBackgroundMusic,
+                    allowCaptions = allowCaptions
                 )
             }
             throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
@@ -229,6 +295,7 @@ object AiDirectorService {
     private fun callOpenCodeChat(
         modelId: String,
         apiKey: String,
+        manualText: String,
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
@@ -237,7 +304,8 @@ object AiDirectorService {
             modelId = modelId,
             userPrompt = userPrompt,
             analysis = analysis,
-            hasBackgroundMusic = hasBackgroundMusic
+            hasBackgroundMusic = hasBackgroundMusic,
+            manualText = manualText
         ).toString()
 
         val request = Request.Builder()
@@ -351,16 +419,17 @@ object AiDirectorService {
         modelId: String,
         userPrompt: String,
         analysis: AiMediaAnalysis,
-        hasBackgroundMusic: Boolean
+        hasBackgroundMusic: Boolean,
+        manualText: String? = null
     ): JsonObject {
-        val systemText = buildSystemPrompt(analysis.durationSec) + "\n" +
+        val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
             "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
-            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0}],"captions":[{"startSec":0.0,"endSec":2.0,"text":"Caption"}],"aspectRatio":"9:16","colorPreset":"teal_orange","musicVolume":0.25}"""
-        val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic)
+            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.3,"fadeOutSec":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"text":"Caption"}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25}"""
+        val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
             put("model", modelId)
-            put("temperature", 0.35)
+            put("temperature", 0.3)
             putJsonObject("response_format") {
                 put("type", "json_object")
             }
@@ -380,10 +449,17 @@ object AiDirectorService {
     fun buildRequestJson(
         userPrompt: String,
         analysis: AiMediaAnalysis,
-        hasBackgroundMusic: Boolean
+        hasBackgroundMusic: Boolean,
+        manualText: String? = null
     ): JsonObject {
-        val systemText = buildSystemPrompt(analysis.durationSec)
-        val userDataText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic)
+        val systemText = buildSystemPrompt(analysis.durationSec, manualText)
+        val hasAudioPart = !analysis.audioMp3Base64.isNullOrBlank()
+        val userDataText = buildUserPrompt(
+            userPrompt = userPrompt,
+            analysis = analysis,
+            hasBackgroundMusic = hasBackgroundMusic,
+            includeSpeechTranscript = !hasAudioPart
+        )
 
         return buildJsonObject {
             putJsonObject("systemInstruction") {
@@ -396,35 +472,36 @@ object AiDirectorService {
                     put("role", "user")
                     put("parts", buildJsonArray {
                         add(buildJsonObject { put("text", userDataText) })
+                        analysis.audioMp3Base64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                            add(buildJsonObject {
+                                putJsonObject("inlineData") {
+                                    put("mimeType", "audio/mp3")
+                                    put("data", b64)
+                                }
+                            })
+                        }
                     })
                 })
             })
             putJsonObject("generationConfig") {
-                put("temperature", 0.35)
+                put("temperature", 0.3)
                 put("responseMimeType", "application/json")
                 put("responseSchema", buildResponseSchema())
             }
         }
     }
 
-    private fun buildSystemPrompt(durationSec: Double): String = buildString {
-        appendLine("You are an expert mobile video editor AI director for Kryptic Editor.")
-        appendLine("Return ONLY a valid JSON object matching the required response schema.")
-        appendLine("Rules:")
-        appendLine("1. All clip startSec/endSec must stay strictly within [0.0, ${fmt2(durationSec)}], with endSec - startSec >= 0.35.")
-        appendLine("2. Set cropCenterX between 0.0 (left) and 1.0 (right) using the provided face X coordinates so the subject stays framed.")
-        appendLine("3. Keep speed between 0.5 and 2.5 (default 1.0).")
-        appendLine("4. Align cuts tightly to speech ranges (removing silence dead air) or music beats when requested.")
-        appendLine("5. Caption startSec/endSec refer to the FINAL concatenated output timeline starting at 0.0.")
-        appendLine("6. Choose aspectRatio strictly from: 9:16, 16:9, 1:1.")
-        appendLine("7. Choose colorPreset strictly from: warm_vintage, teal_orange, bw_contrast, none.")
-        appendLine("8. Set musicVolume between 0.0 and 1.0 (0.0 if no background music is attached).")
+    private fun buildSystemPrompt(durationSec: Double, manualText: String?): String = buildString {
+        appendLine((manualText?.takeIf { it.isNotBlank() } ?: FALLBACK_EDITOR_MANUAL))
+        appendLine()
+        appendLine("SOURCE DURATION BOUNDARY: Keep all clip startSec/endSec strictly within [0.0, ${fmt2(durationSec)}], with endSec - startSec >= 0.35.")
     }
 
     private fun buildUserPrompt(
         userPrompt: String,
         analysis: AiMediaAnalysis,
-        hasBackgroundMusic: Boolean
+        hasBackgroundMusic: Boolean,
+        includeSpeechTranscript: Boolean
     ): String {
         val silenceJson = analysis.silenceRanges.take(60).joinToString(", ") {
             "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
@@ -445,23 +522,67 @@ object AiDirectorService {
             appendLine("SPEECH RANGES (sec): [$speechJson]")
             appendLine("BEAT TIMESTAMPS (sec): [$beatsJson]")
             appendLine("FACE CENTER X TIMELINE (time:0.0-1.0): [$facesJson]")
+            if (!analysis.audioMp3Base64.isNullOrBlank()) {
+                appendLine("ATTACHED AUDIO: 16kHz mono MP3 audio of this video is attached. Listen carefully and transcribe ONLY actual spoken words verbatim into captions[]. If no speech is audible, return captions: [].")
+            } else if (includeSpeechTranscript) {
+                val transcript = analysis.spokenTranscript?.trim().orEmpty()
+                if (transcript.isNotEmpty()) {
+                    appendLine("SPEECH TRANSCRIPT (verbatim on-device speech): \"$transcript\"")
+                } else {
+                    appendLine("SPEECH TRANSCRIPT: NONE DETECTED — you MUST return \"captions\": [] and NEVER invent placeholder quotes.")
+                }
+            }
         }
     }
 
     private fun buildResponseSchema(): JsonObject = buildJsonObject {
         put("type", "OBJECT")
-        put("required", JsonArray(listOf("clips", "captions", "aspectRatio", "colorPreset", "musicVolume").map { JsonPrimitive(it) }))
+        put(
+            "required",
+            JsonArray(
+                listOf(
+                    "clips",
+                    "captions",
+                    "aspectRatio",
+                    "colorPreset",
+                    "brightness",
+                    "contrast",
+                    "saturation",
+                    "warmth",
+                    "voiceGain",
+                    "musicVolume"
+                ).map { JsonPrimitive(it) }
+            )
+        )
         putJsonObject("properties") {
             putJsonObject("clips") {
                 put("type", "ARRAY")
                 putJsonObject("items") {
                     put("type", "OBJECT")
-                    put("required", JsonArray(listOf("startSec", "endSec", "cropCenterX", "speed").map { JsonPrimitive(it) }))
+                    put(
+                        "required",
+                        JsonArray(
+                            listOf(
+                                "startSec",
+                                "endSec",
+                                "cropCenterX",
+                                "speed",
+                                "startZoom",
+                                "endZoom",
+                                "fadeInSec",
+                                "fadeOutSec"
+                            ).map { JsonPrimitive(it) }
+                        )
+                    )
                     putJsonObject("properties") {
                         putJsonObject("startSec") { put("type", "NUMBER") }
                         putJsonObject("endSec") { put("type", "NUMBER") }
                         putJsonObject("cropCenterX") { put("type", "NUMBER") }
                         putJsonObject("speed") { put("type", "NUMBER") }
+                        putJsonObject("startZoom") { put("type", "NUMBER") }
+                        putJsonObject("endZoom") { put("type", "NUMBER") }
+                        putJsonObject("fadeInSec") { put("type", "NUMBER") }
+                        putJsonObject("fadeOutSec") { put("type", "NUMBER") }
                     }
                 }
             }
@@ -485,9 +606,12 @@ object AiDirectorService {
                 put("type", "STRING")
                 put("enum", JsonArray(listOf("warm_vintage", "teal_orange", "bw_contrast", "none").map { JsonPrimitive(it) }))
             }
-            putJsonObject("musicVolume") {
-                put("type", "NUMBER")
-            }
+            putJsonObject("brightness") { put("type", "NUMBER") }
+            putJsonObject("contrast") { put("type", "NUMBER") }
+            putJsonObject("saturation") { put("type", "NUMBER") }
+            putJsonObject("warmth") { put("type", "NUMBER") }
+            putJsonObject("voiceGain") { put("type", "NUMBER") }
+            putJsonObject("musicVolume") { put("type", "NUMBER") }
         }
     }
 
@@ -510,7 +634,8 @@ object AiDirectorService {
     fun parseAndSanitizePlan(
         rawPlanJson: String,
         videoDurationSec: Double,
-        hasBackgroundMusic: Boolean
+        hasBackgroundMusic: Boolean,
+        allowCaptions: Boolean = true
     ): AiEditPlan {
         val safeDur = videoDurationSec.coerceAtLeast(0.5)
         val trimmed = rawPlanJson.trim()
@@ -535,11 +660,17 @@ object AiDirectorService {
                 val start = clip.startSec.coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
                 val end = clip.endSec.coerceIn(start + 0.25, safeDur)
                 if (end - start < 0.25) return@mapNotNull null
+                val speed = round2(clip.speed.coerceIn(0.5, 2.0))
+                val maxFadeSec = ((end - start) / speed) * 0.45
                 AiClipPlan(
                     startSec = round2(start),
                     endSec = round2(end),
                     cropCenterX = round2(clip.cropCenterX.coerceIn(0.0, 1.0)),
-                    speed = round2(clip.speed.coerceIn(0.5, 2.5))
+                    speed = speed,
+                    startZoom = round2(clip.startZoom.coerceIn(1.0, 1.3)),
+                    endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
+                    fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                    fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec)))
                 )
             }
             .take(24)
@@ -557,27 +688,36 @@ object AiDirectorService {
         val totalOutputSec = sanitizedClips.sumOf { (it.endSec - it.startSec) / it.speed }
             .coerceAtLeast(0.5)
 
-        val sanitizedCaptions = decoded.captions
-            .mapNotNull { cap ->
-                val text = cap.text.replace('\r', ' ').replace('\n', ' ').trim()
-                if (text.isEmpty()) return@mapNotNull null
-                val start = cap.startSec.coerceIn(0.0, (totalOutputSec - 0.2).coerceAtLeast(0.0))
-                val end = cap.endSec.coerceIn(start + 0.2, totalOutputSec)
-                if (end <= start) return@mapNotNull null
-                AiCaptionPlan(
-                    startSec = round2(start),
-                    endSec = round2(end),
-                    text = text.take(120)
-                )
-            }
-            .sortedBy { it.startSec }
-            .take(40)
+        val sanitizedCaptions = if (!allowCaptions) {
+            emptyList()
+        } else {
+            decoded.captions
+                .mapNotNull { cap ->
+                    val text = cap.text.replace('\r', ' ').replace('\n', ' ').trim()
+                    if (text.isEmpty()) return@mapNotNull null
+                    val start = cap.startSec.coerceIn(0.0, (totalOutputSec - 0.2).coerceAtLeast(0.0))
+                    val end = cap.endSec.coerceIn(start + 0.2, totalOutputSec)
+                    if (end <= start) return@mapNotNull null
+                    AiCaptionPlan(
+                        startSec = round2(start),
+                        endSec = round2(end),
+                        text = text.take(120)
+                    )
+                }
+                .sortedBy { it.startSec }
+                .take(40)
+        }
 
         val aspect = decoded.aspectRatio.trim().takeIf { it in validAspectRatios } ?: "9:16"
         val preset = decoded.colorPreset.trim().lowercase(Locale.US)
             .takeIf { it in validColorPresets } ?: "none"
+        val brightness = round2(decoded.brightness.coerceIn(-0.2, 0.2))
+        val contrast = round2(decoded.contrast.coerceIn(0.8, 1.3))
+        val saturation = round2(decoded.saturation.coerceIn(0.0, 1.5))
+        val warmth = round2(decoded.warmth.coerceIn(-0.3, 0.3))
+        val voiceGain = round2(decoded.voiceGain.coerceIn(0.5, 1.5))
         val musicVol = if (hasBackgroundMusic) {
-            round2(decoded.musicVolume.coerceIn(0.0, 1.0))
+            round2(decoded.musicVolume.coerceIn(0.0, 0.5))
         } else {
             0.0
         }
@@ -587,6 +727,11 @@ object AiDirectorService {
             captions = sanitizedCaptions,
             aspectRatio = aspect,
             colorPreset = preset,
+            brightness = brightness,
+            contrast = contrast,
+            saturation = saturation,
+            warmth = warmth,
+            voiceGain = voiceGain,
             musicVolume = musicVol
         )
     }
