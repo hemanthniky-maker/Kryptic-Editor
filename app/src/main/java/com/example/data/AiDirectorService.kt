@@ -10,6 +10,7 @@ import com.example.model.AiProvider
 import com.example.model.AnimatableProperty
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -130,6 +131,34 @@ object AiDirectorService {
 
     @Volatile
     private var cachedManualText: String? = null
+
+    @Volatile
+    private var lastAppContext: Context? = null
+
+    private val usageScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+    )
+
+    private fun trackResponseUsage(
+        provider: AiProvider,
+        headers: okhttp3.Headers,
+        responseBody: String,
+        audioDurationSec: Double = 0.0
+    ) {
+        AiUsageTracker.recordHeadersOnly(provider, headers)
+        val ctx = lastAppContext
+        if (ctx != null) {
+            usageScope.launch {
+                AiUsageTracker.recordHttpCall(
+                    context = ctx,
+                    provider = provider,
+                    headers = headers,
+                    responseBody = responseBody,
+                    audioDurationSec = audioDurationSec
+                )
+            }
+        }
+    }
 
     private const val FALLBACK_EDITOR_MANUAL = """You are the AI Video Editor Director for Kryptic Editor.
 Return ONLY a valid JSON object matching the schema.
@@ -469,6 +498,7 @@ Rules:
                 IllegalArgumentException("Please enter your ${provider.displayName} API key in AI API Key Settings first.")
             )
         }
+        if (context != null) lastAppContext = context.applicationContext
         val manualText = loadEditorManual(context)
         val resolvedBaseUrl = resolveBaseUrl(provider, customBaseUrl)
 
@@ -872,14 +902,33 @@ Rules:
                     )
                 }
                 if (whisperOutcome.succeeded && !whisperOutcome.transcript.isNullOrBlank()) {
-                    capturedWhisperCues = whisperOutcome.cues
-                    if (whisperOutcome.cues.isNotEmpty()) {
-                        runCatching { onTranscriptGenerated?.invoke(whisperOutcome.cues, analysis.detectedSpeakerCount) }
+                    var finalCues = whisperOutcome.cues
+                    val shouldDiarize = finalCues.size >= 2 &&
+                        (analysis.detectedSpeakerCount >= 2 || analysis.faceSamples.any { it.faces.size >= 2 })
+                    if (shouldDiarize) {
+                        onStageProgress?.invoke(0.73f, "Detecting speakers…")
+                        val diarized = diarizeCaptionsIfPossible(
+                            provider = provider,
+                            baseUrl = baseUrl,
+                            apiKey = apiKey,
+                            preferredModelId = customModelId,
+                            cues = finalCues,
+                            analysis = analysis
+                        )
+                        if (diarized != null) {
+                            finalCues = diarized
+                        }
+                    }
+                    capturedWhisperCues = finalCues
+                    if (capturedWhisperCues.isNotEmpty()) {
+                        val realSpeakerCount = capturedWhisperCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
+                        runCatching { onTranscriptGenerated?.invoke(capturedWhisperCues, realSpeakerCount) }
                     }
                     enrichedAnalysis = analysis.copy(
-                        spokenTranscript = whisperOutcome.transcript,
+                        spokenTranscript = formatCuesWithSpeakers(capturedWhisperCues).ifBlank { whisperOutcome.transcript },
                         audioMp3Base64 = null,
-                        audioMp3Bytes = null
+                        audioMp3Bytes = null,
+                        detectedSpeakerCount = capturedWhisperCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
                     )
                     // Pace slightly before /chat/completions so low-RPM accounts don't trip consecutive-request bursts
                     delay(550L)
@@ -1662,6 +1711,7 @@ Rules:
                     errorMessage = friendly
                 )
             }
+            trackResponseUsage(provider, resp.headers, body)
             val wordCues = parseWhisperWordCues(body)
             val parsedTranscript = if (wordCues.isNotEmpty()) {
                 wordCues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
@@ -1826,6 +1876,7 @@ Rules:
                         retryAfterSec = retrySec
                     )
                 }
+                trackResponseUsage(AiProvider.GEMINI, response.headers, bodyString)
                 val candidateText = extractCandidateText(bodyString)
                     ?: return GenerateAttempt(false, 200, errorMessage = "Gemini returned an empty edit plan.")
                 GenerateAttempt(true, 200, candidateText = candidateText)
@@ -1914,6 +1965,7 @@ Rules:
                         retryAfterSec = retrySec
                     )
                 }
+                trackResponseUsage(provider, response.headers, bodyString)
                 val contentText = extractOpenAiContentText(bodyString)
                     ?: return GenerateAttempt(false, 200, errorMessage = "${provider.displayName} returned an empty edit plan.")
                 val finishReason = runCatching {
@@ -2204,19 +2256,21 @@ Rules:
             "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
         }
         val facesSummary = formatFacesTimeline(analysis).take(1200)
+        val turnHints = buildPauseAndTurnHints(analysis).take(800)
         val systemText = """You are an ultra-accurate speech transcription and speaker diarization engine.
 Listen carefully to the attached audio (0.0s .. ${fmt2(analysis.durationSec)}s) and output ONLY valid JSON:
 {"speakerCount": <int>, "cues": [{"startSec": <number>, "endSec": <number>, "speaker": <int 1..4>, "text": "<verbatim 2-4 words>"}]}
 STRICT RULES:
 1. FAST SPEECH: Never drop, skip, or paraphrase rapid speech, short words ("I", "a", "the", "to", "and", "like", "just"), or trailing syllables. Split fast talking into crisp 2-4 word blocks with exact millisecond startSec/endSec anchored to speech onset/offset.
-2. MULTI-SPEAKER DIARIZATION: Distinguish voices (1, 2, ...). Always start a new cue whenever a different speaker speaks; NEVER merge two speakers into one cue.
+2. MULTI-SPEAKER DIARIZATION (CRITICAL): Actively listen for voice timbre, pitch, gender, accent, and conversational turn shifts (question -> reply, interruption, agreement). Tag the first voice as 1, the second distinct voice as 2, etc. NEVER collapse two different speakers into speaker 1. Always start a fresh cue when the speaker changes.
 3. ZERO HALLUCINATION: Transcribe ONLY real spoken words actually heard in the audio; return cues: [] if silent/music-only."""
 
         val userText = buildString {
             appendLine("SOURCE DURATION: ${fmt2(analysis.durationSec)}s")
             if (fineJson.isNotBlank()) appendLine("HIGH-RES SPEECH WINDOWS (sec): [$fineJson]")
             if (facesSummary.isNotBlank()) appendLine("VISIBLE FACES TIMELINE: [$facesSummary]")
-            appendLine("Transcribe every single spoken word verbatim into 2-4 word cues in [0.0, ${fmt2(analysis.durationSec)}] with accurate speaker IDs.")
+            if (turnHints.isNotBlank()) appendLine("POSSIBLE SPEAKER TURN GAPS (sec): $turnHints")
+            appendLine("Transcribe every single spoken word verbatim into 2-4 word cues in [0.0, ${fmt2(analysis.durationSec)}] with accurate speaker IDs (1, 2, ...).")
         }
 
         return buildJsonObject {
@@ -2673,6 +2727,281 @@ STRICT RULES:
             voiceGain = voiceGain,
             musicVolume = musicVol
         )
+    }
+
+    /**
+     * Dedicated AI Subtitles generator: transcribes verbatim cues and performs speaker diarization
+     * ONLY — never requests cuts, zoom, color grading, or music edits.
+     */
+    suspend fun transcribeSubtitlesOnly(
+        context: Context? = null,
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String? = null,
+        customBaseUrl: String? = null,
+        analysis: AiMediaAnalysis,
+        detectMultiSpeaker: Boolean = true,
+        onStageProgress: ((Float, String) -> Unit)? = null
+    ): Result<Pair<List<AiCaptionPlan>, Int>> = withContext(Dispatchers.IO) {
+        apiOperationMutex.withLock {
+            paceBeforeNextRequest()
+            try {
+                if (context != null) lastAppContext = context.applicationContext
+                val cleanedKey = apiKey.trim()
+                if (cleanedKey.isEmpty()) {
+                    return@withLock Result.failure(
+                        IllegalArgumentException("Please enter your ${provider.displayName} API key first.")
+                    )
+                }
+                if (!provider.supportsAudioUpload) {
+                    return@withLock Result.failure(
+                        IllegalArgumentException("${provider.displayName} doesn't support direct audio transcription. Switch to Groq, Google Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
+                    )
+                }
+                val baseUrl = resolveBaseUrl(provider, customBaseUrl)
+
+                runCatching {
+                    when (provider) {
+                        AiProvider.GEMINI -> {
+                            if (analysis.audioMp3Base64.isNullOrBlank()) {
+                                throw IOException("No speech audio track could be extracted from this clip.")
+                            }
+                            onStageProgress?.invoke(0.55f, "Transcribing speech & speakers…")
+                            val keyHash = cleanedKey.hashCode()
+                            val liveRanked = geminiModelCache[keyHash]?.takeIf { it.isNotEmpty() }
+                                ?: discoverAvailableGeminiModels(cleanedKey, emptySet()).also {
+                                    if (it.isNotEmpty()) geminiModelCache[keyHash] = it
+                                }
+                            val candidates = buildList {
+                                liveRanked.forEach { if (it !in this) add(it) }
+                                FALLBACK_GEMINI_MODELS.forEach { if (it !in this) add(it) }
+                            }
+                            val stage1 = transcribeAudioWithGemini(candidates, cleanedKey, analysis)
+                                ?: throw IOException("No spoken words were detected in this clip.")
+                            val (cues, _) = stage1
+                            if (cues.isEmpty()) throw IOException("No spoken words were detected in this clip.")
+                            val cleanedCues = if (detectMultiSpeaker) cues else cues.map { it.copy(speaker = 1) }
+                            val spkCount = cleanedCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
+                            cleanedCues to spkCount
+                        }
+                        else -> {
+                            val mp3Bytes = analysis.audioMp3Bytes
+                                ?: throw IOException("No speech audio track could be extracted from this clip.")
+                            onStageProgress?.invoke(0.55f, "Transcribing word-level captions…")
+                            var outcome = transcribeAudioForProvider(provider, baseUrl, cleanedKey, mp3Bytes)
+                            if (!outcome.succeeded && outcome.httpCode == 429 && !outcome.isQuotaExhausted) {
+                                delay(computeRetryDelayMs(outcome.retryAfterSec, attemptIndex = 0))
+                                outcome = transcribeAudioForProvider(provider, baseUrl, cleanedKey, mp3Bytes)
+                            }
+                            if (!outcome.succeeded) {
+                                throw IOException(
+                                    outcome.errorMessage ?: "${provider.displayName} audio transcription failed."
+                                )
+                            }
+                            val rawCues = outcome.cues.ifEmpty {
+                                parseCuesFromPlainTranscript(outcome.transcript.orEmpty(), analysis.durationSec)
+                            }
+                            if (rawCues.isEmpty()) {
+                                throw IOException("No spoken words were detected in this clip.")
+                            }
+                            var finalCues = rawCues
+                            if (detectMultiSpeaker && rawCues.size >= 2) {
+                                onStageProgress?.invoke(0.78f, "Detecting speakers…")
+                                delay(450L)
+                                val diarized = diarizeCaptionsIfPossible(
+                                    provider = provider,
+                                    baseUrl = baseUrl,
+                                    apiKey = cleanedKey,
+                                    preferredModelId = modelId,
+                                    cues = rawCues,
+                                    analysis = analysis
+                                )
+                                if (diarized != null && diarized.isNotEmpty()) {
+                                    finalCues = diarized
+                                }
+                            }
+                            val spkCount = finalCues.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
+                            finalCues to spkCount
+                        }
+                    }
+                }
+            } finally {
+                markApiRequestFinished()
+            }
+        }
+    }
+
+    internal fun buildPauseAndTurnHints(analysis: AiMediaAnalysis): String {
+        val pauses = analysis.silenceRanges
+            .filter { (it.endSec - it.startSec) >= 0.35 }
+            .take(40)
+            .joinToString(", ") { "${fmt2(it.startSec)}-${fmt2(it.endSec)}" }
+        return pauses
+    }
+
+    private fun formatCuesWithSpeakers(cues: List<AiCaptionPlan>): String {
+        val hasMulti = cues.map { it.speaker.coerceIn(1, 6) }.distinct().size > 1
+        return cues.joinToString("\n") { c ->
+            if (hasMulti) "[${fmt2(c.startSec)}s - ${fmt2(c.endSec)}s] [S${c.speaker.coerceIn(1, 6)}] ${c.text}"
+            else "[${fmt2(c.startSec)}s - ${fmt2(c.endSec)}s] ${c.text}"
+        }
+    }
+
+    private fun parseCuesFromPlainTranscript(raw: String, durationSec: Double): List<AiCaptionPlan> {
+        val clean = raw.replace(Regex("""\[\d+(?:\.\d+)?s?\s*-\s*\d+(?:\.\d+)?s?]\s*"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (clean.isEmpty()) return emptyList()
+        return splitSegmentIntoShortCues(0.0, durationSec.coerceAtLeast(0.5), clean)
+    }
+
+    internal fun buildDiarizationUserPrompt(
+        cues: List<AiCaptionPlan>,
+        analysis: AiMediaAnalysis
+    ): String = buildString {
+        appendLine("SOURCE: duration=${fmt2(analysis.durationSec)}s, detectedFacesMax=${analysis.faceSamples.maxOfOrNull { it.faces.size } ?: 1}")
+        val facesTimeline = formatFacesTimeline(analysis).take(600)
+        if (facesTimeline.isNotBlank()) {
+            appendLine("FACES TIMELINE: [$facesTimeline]")
+        }
+        appendLine("CUES (index | start-end | gapBefore | text):")
+        var prevEnd = 0.0
+        cues.take(160).forEachIndexed { idx, cue ->
+            val gap = (cue.startSec - prevEnd).coerceAtLeast(0.0)
+            val gapFlag = if (gap >= 0.40) "PAUSE ${fmt2(gap)}s" else "${fmt2(gap)}s"
+            appendLine("$idx | ${fmt2(cue.startSec)}-${fmt2(cue.endSec)} | $gapFlag | ${cue.text}")
+            prevEnd = cue.endSec
+        }
+        appendLine("Assign speaker IDs (1, 2, 3...) for every cue index. Detect speaker switches on replies, questions/answers, reactions, and pauses. Output ONLY JSON: {\"speakers\":[[0,1],[1,1],[2,2]]}")
+    }
+
+    private fun stripThinkingBlocks(raw: String): String =
+        raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
+
+    internal fun parseSpeakerAssignmentsJson(
+        rawJson: String,
+        originalCues: List<AiCaptionPlan>
+    ): List<AiCaptionPlan>? = runCatching {
+        val stripped = stripThinkingBlocks(rawJson)
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val sIdx = stripped.indexOf('{')
+        val eIdx = stripped.lastIndexOf('}')
+        val cleaned = if (sIdx >= 0 && eIdx > sIdx) stripped.substring(sIdx, eIdx + 1) else stripped
+        val root = jsonCodec.parseToJsonElement(cleaned).jsonObject
+        val arr = root["speakers"]?.jsonArray ?: return@runCatching null
+        if (arr.isEmpty()) return@runCatching null
+
+        val assignments = mutableMapOf<Int, Int>()
+        for (elem in arr) {
+            when (elem) {
+                is JsonArray -> {
+                    val idx = elem.getOrNull(0)?.jsonPrimitive?.intOrNull ?: continue
+                    val spk = (elem.getOrNull(1)?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 6)
+                    if (idx in originalCues.indices) assignments[idx] = spk
+                }
+                is JsonObject -> {
+                    val idx = (elem["i"] ?: elem["idx"] ?: elem["index"])?.jsonPrimitive?.intOrNull ?: continue
+                    val spk = (elem["s"] ?: elem["speaker"])?.jsonPrimitive?.intOrNull?.coerceIn(1, 6) ?: 1
+                    if (idx in originalCues.indices) assignments[idx] = spk
+                }
+                else -> Unit
+            }
+        }
+        if (assignments.isEmpty()) return@runCatching null
+        var lastSpeaker = 1
+        originalCues.mapIndexed { idx, cue ->
+            val spk = assignments[idx] ?: lastSpeaker
+            lastSpeaker = spk
+            cue.copy(speaker = spk)
+        }
+    }.getOrNull()
+
+    private suspend fun diarizeCaptionsIfPossible(
+        provider: AiProvider,
+        baseUrl: String,
+        apiKey: String,
+        preferredModelId: String?,
+        cues: List<AiCaptionPlan>,
+        analysis: AiMediaAnalysis
+    ): List<AiCaptionPlan>? {
+        val explicitOverride = preferredModelId?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+        val shouldDiscover = provider == AiProvider.GROQ ||
+            provider == AiProvider.CLOUDFLARE ||
+            provider == AiProvider.HUGGINGFACE ||
+            provider == AiProvider.VERCEL_AI
+        val candidates = if (shouldDiscover) {
+            val cacheKey = modelCacheKey(provider, apiKey, baseUrl)
+            val discovered = openAiCompatibleModelCache[cacheKey]?.takeIf { it.isNotEmpty() }
+                ?: discoverOpenAiCompatibleChatModels(provider, baseUrl, apiKey).also { found ->
+                    if (found.isNotEmpty()) openAiCompatibleModelCache[cacheKey] = found
+                }
+            buildList {
+                if (provider == AiProvider.CLOUDFLARE) {
+                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+                    discovered.forEach { if (it !in this) add(it) }
+                } else {
+                    discovered.forEach { if (it !in this) add(it) }
+                    if (explicitOverride != null && explicitOverride !in this) add(explicitOverride)
+                    fallbackChatModelsFor(provider).forEach { if (it !in this) add(it) }
+                }
+            }
+        } else {
+            listOf(explicitOverride ?: provider.defaultModelId)
+        }
+
+        val systemText = "You are a precise conversational speaker diarization engine. Identify how many distinct speakers talk (usually 1 or 2, up to 4) and tag every cue index with its speaker ID (1, 2, ...). Switch speakers when tone/topic shifts, a question is answered, or a new voice reacts after a pause. Keep consecutive words from the same speaker on the same ID. Return ONLY valid JSON: {\"speakers\":[[index,speakerId],...]}"
+        val userText = buildDiarizationUserPrompt(cues, analysis)
+
+        for (candidateModel in candidates.take(3)) {
+            val payload = buildJsonObject {
+                put("model", candidateModel)
+                put("temperature", 0.0)
+                put("max_tokens", 2048)
+                putJsonObject("response_format") { put("type", "json_object") }
+                put("messages", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "system")
+                        put("content", systemText)
+                    })
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("content", userText)
+                    })
+                })
+            }.toString()
+
+            val req = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/chat/completions")
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer $apiKey")
+                .apply {
+                    if (provider == AiProvider.OPENROUTER) {
+                        header("HTTP-Referer", "https://krypticeditor.app")
+                        header("X-Title", "Kryptic Editor")
+                    }
+                }
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+
+            val parsed = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) return@use null
+                    trackResponseUsage(provider, resp.headers, body)
+                    val content = extractOpenAiContentText(body) ?: return@use null
+                    parseSpeakerAssignmentsJson(content, cues)
+                }
+            }.getOrNull()
+
+            if (parsed != null) return parsed
+            delay(450L)
+        }
+        return null
     }
 
     private fun fmt2(value: Double): String = String.format(Locale.US, "%.2f", value)

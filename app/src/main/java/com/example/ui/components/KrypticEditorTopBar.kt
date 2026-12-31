@@ -81,6 +81,7 @@ fun KrypticEditorTopBar(
     onRequestDiscard: () -> Unit,
     onOpenExportSheet: () -> Unit,
     onOpenAiMagicSheet: () -> Unit = {},
+    onOpenAiSubtitlesSheet: () -> Unit = {},
     onOpenApiKeySettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -378,7 +379,7 @@ fun KrypticEditorTopBar(
                                     onClick = {
                                         showTopBarSubMenu = false
                                         showSettingsDialog = false
-                                        onOpenAiMagicSheet()
+                                        onOpenAiSubtitlesSheet()
                                     },
                                     modifier = Modifier.testTag("topbar_subtitles_generate_ai")
                                 )

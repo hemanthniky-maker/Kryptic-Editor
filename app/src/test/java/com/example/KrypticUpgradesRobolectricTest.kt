@@ -166,7 +166,7 @@ class KrypticUpgradesRobolectricTest {
         composeRule.onAllNodesWithText("helium", substring = true, ignoreCase = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("big-pickle", substring = true, ignoreCase = true).assertCountEquals(0)
 
-        composeRule.onNodeWithTag("gemini_api_key_save_button").performClick()
+        composeRule.onNodeWithTag("gemini_api_key_save_button").performScrollTo().performClick()
         assertEquals("", capturedModelId)
     }
 
@@ -295,7 +295,7 @@ class KrypticUpgradesRobolectricTest {
             }
         }
 
-        composeRule.onNodeWithText("Saved SRT ready · 14 cues · 2 speakers").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Saved SRT · 14 cues · 2 speakers").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("ai_magic_retranscribe_toggle").performScrollTo().performClick()
         assertTrue(forceFlag)
 

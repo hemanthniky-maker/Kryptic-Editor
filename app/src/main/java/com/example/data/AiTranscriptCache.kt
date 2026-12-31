@@ -100,7 +100,7 @@ object AiTranscriptCache {
         val raw = runCatching { srtFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
         val cues = SrtParser.parse(raw)
         if (cues.isEmpty()) return null
-        val speakerCount = cues.maxOfOrNull { it.speakerId }?.coerceAtLeast(1) ?: 1
+        val speakerCount = cues.map { it.speakerId.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
         return CachedTranscriptData(
             info = CachedAiSrtInfo(
                 mediaSignature = signature,
@@ -145,7 +145,7 @@ object AiTranscriptCache {
         file.writeText(srtText, Charsets.UTF_8)
         val parsed = SrtParser.parse(srtText)
         if (parsed.isEmpty()) return null
-        val speakerCount = parsed.maxOfOrNull { it.speakerId }?.coerceAtLeast(1) ?: 1
+        val speakerCount = parsed.map { it.speakerId.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
         return CachedTranscriptData(
             info = CachedAiSrtInfo(
                 mediaSignature = signature,

@@ -154,7 +154,7 @@ object AiTimelineBuilder {
     ): List<EditorTextOverlay> {
         if (captions.isEmpty() || timelineClips.isEmpty()) return emptyList()
         val orderedClips = timelineClips.sortedBy { it.timelineStartMs }
-        val hasMultiSpeakers = captions.any { it.speaker > 1 }
+        val hasMultiSpeakers = captions.map { it.speaker.coerceIn(1, 6) }.distinct().size > 1
         val speechMs = speechWindows.map {
             (it.startSec * 1000.0).roundToLong() to (it.endSec * 1000.0).roundToLong()
         }
@@ -173,7 +173,7 @@ object AiTimelineBuilder {
                     // Gently snap leading edge within [-80ms, +120ms] if a word onset starts nearby
                     val nearStart = speechMs.minByOrNull { abs(it.first - capStartSrcMs) }
                     if (nearStart != null && (nearStart.first - capStartSrcMs) in -80L..120L &&
-                        nearStart.first < capEndSrcMs - 90L
+                        nearStart.first < capEndSrcMs - 140L
                     ) {
                         capStartSrcMs = nearStart.first
                     }
@@ -181,16 +181,16 @@ object AiTimelineBuilder {
 
                 val overlapStartSrc = maxOf(clip.trimStartMs, capStartSrcMs)
                 val overlapEndSrc = minOf(clip.trimEndMs, capEndSrcMs)
-                if (overlapEndSrc - overlapStartSrc < 60L) continue
+                if (overlapEndSrc - overlapStartSrc < 120L) continue
 
                 val mappedStartMs = clip.timelineStartMs +
                     ((overlapStartSrc - clip.trimStartMs) / spd).roundToLong()
                 val rawMappedEndMs = clip.timelineStartMs +
                     ((overlapEndSrc - clip.trimStartMs) / spd).roundToLong()
-                val maxAllowedStart = (clipEndMs - 90L).coerceAtLeast(clip.timelineStartMs)
+                val maxAllowedStart = (clipEndMs - 150L).coerceAtLeast(clip.timelineStartMs)
                 val safeStart = mappedStartMs.coerceIn(clip.timelineStartMs, maxAllowedStart)
-                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 90L).coerceAtMost(clipEndMs)
-                if (safeEnd - safeStart < 90L) continue
+                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 180L).coerceAtMost(clipEndMs)
+                if (safeEnd - safeStart < 150L) continue
 
                 val speakerId = cap.speaker.coerceIn(1, 6)
                 rawOverlays += EditorTextOverlay(
@@ -213,17 +213,17 @@ object AiTimelineBuilder {
             val prev = nonOverlapping.lastOrNull()
             if (prev != null && ov.startMs < prev.endMs) {
                 // Trim previous cue end to preserve current cue onset without domino-shifting late
-                if (ov.startMs - prev.startMs >= 100L) {
+                if (ov.startMs - prev.startMs >= 160L) {
                     nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = ov.startMs)
-                    if (ov.endMs - ov.startMs >= 90L) {
+                    if (ov.endMs - ov.startMs >= 150L) {
                         nonOverlapping += ov
                     }
                 } else {
                     val mid = (prev.endMs + ov.startMs) / 2L
-                    if (mid - prev.startMs >= 90L && ov.endMs - mid >= 90L) {
+                    if (mid - prev.startMs >= 150L && ov.endMs - mid >= 150L) {
                         nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = mid)
                         nonOverlapping += ov.copy(startMs = mid)
-                    } else if (ov.endMs - prev.endMs >= 100L) {
+                    } else if (ov.endMs - prev.endMs >= 160L) {
                         nonOverlapping += ov.copy(startMs = prev.endMs)
                     }
                 }

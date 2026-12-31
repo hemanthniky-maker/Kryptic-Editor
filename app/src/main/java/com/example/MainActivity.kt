@@ -289,6 +289,22 @@ private fun KrypticEditorApp(
                 onDeleteSelected = editorViewModel::deleteSelectedTimelineItems,
                 onOpenAiMagicSheet = editorViewModel::openAiMagicSheet,
                 onDismissAiMagicSheet = editorViewModel::dismissAiMagicSheet,
+                onOpenAiSubtitlesSheet = editorViewModel::openAiSubtitlesSheet,
+                onDismissAiSubtitlesSheet = editorViewModel::dismissAiSubtitlesSheet,
+                onSetAiSubtitlesMultiSpeaker = editorViewModel::setAiSubtitlesMultiSpeaker,
+                onStartAiSubtitles = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    editorViewModel.runAiSubtitles()
+                },
+                onCancelAiSubtitles = editorViewModel::cancelAiSubtitles,
+                onOpenSubtitleStudio = editorViewModel::openSubtitleStudio,
+                onDismissSubtitleStudio = editorViewModel::dismissSubtitleStudio,
+                onApplySubtitleStudioChanges = editorViewModel::applySubtitleStudioChanges,
                 onOpenApiKeyDialog = editorViewModel::openApiKeyDialog,
                 onDismissApiKeyDialog = editorViewModel::dismissApiKeyDialog,
                 onVerifyAndSaveAiProviderConfig = editorViewModel::verifyAndSaveAiProviderConfig,

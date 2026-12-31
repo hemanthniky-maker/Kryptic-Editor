@@ -121,6 +121,7 @@ import com.example.model.NewProjectConfig
 import com.example.model.Pending4kImportPrompt
 import com.example.ui.components.AmbientObsidianBackdrop
 import com.example.ui.components.KrypticAiMagicBottomSheet
+import com.example.ui.components.KrypticAiSubtitlesBottomSheet
 import com.example.ui.components.KrypticEditorExpandedToolSheet
 import com.example.ui.components.KrypticEditorExportBottomSheet
 import com.example.ui.components.KrypticEditorTextInputDialogs
@@ -129,6 +130,7 @@ import com.example.ui.components.KrypticEditorToolBottomRail
 import com.example.ui.components.KrypticEditorTopBar
 import com.example.ui.components.KrypticEditorViewport
 import com.example.ui.components.KrypticAiApiKeyDialog
+import com.example.ui.components.KrypticSubtitleStudio
 import com.example.ui.components.KrypticOpenSourceLicensesDialog
 import com.example.ui.components.KrypticTabHeader
 import com.example.ui.components.KrypticTimelineResizeHandle
@@ -261,6 +263,14 @@ fun EditorScreen(
     onDeleteSelected: () -> Unit = {},
     onOpenAiMagicSheet: () -> Unit = {},
     onDismissAiMagicSheet: () -> Unit = {},
+    onOpenAiSubtitlesSheet: () -> Unit = {},
+    onDismissAiSubtitlesSheet: () -> Unit = {},
+    onSetAiSubtitlesMultiSpeaker: (Boolean) -> Unit = {},
+    onStartAiSubtitles: () -> Unit = {},
+    onCancelAiSubtitles: () -> Unit = {},
+    onOpenSubtitleStudio: () -> Unit = {},
+    onDismissSubtitleStudio: () -> Unit = {},
+    onApplySubtitleStudioChanges: (List<EditorTextOverlay>) -> Unit = {},
     onOpenApiKeyDialog: () -> Unit = {},
     onDismissApiKeyDialog: () -> Unit = {},
     onVerifyAndSaveAiProviderConfig: (AiProvider, String?, String, String?) -> Unit = { _, _, _, _ -> },
@@ -307,6 +317,7 @@ fun EditorScreen(
             KrypticAiApiKeyDialog(
                 settings = uiState.aiProviderSettings,
                 verificationState = uiState.aiKeyVerificationState,
+                usageMap = uiState.aiUsageMap,
                 onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
                 onClearKey = onClearAiProviderKey,
                 onResetVerification = onResetAiKeyVerification,
@@ -795,6 +806,7 @@ fun EditorScreen(
             },
             onOpenExportSheet = onOpenExportSheet,
             onOpenAiMagicSheet = onOpenAiMagicSheet,
+            onOpenAiSubtitlesSheet = onOpenAiSubtitlesSheet,
             onOpenApiKeySettings = onOpenApiKeyDialog
         )
     }
@@ -987,6 +999,8 @@ fun EditorScreen(
             onAddText = { showAddTextDialog = true },
             onPickSrt = onPickSrt,
             onOpenAiMagicSheet = onOpenAiMagicSheet,
+            onOpenAiSubtitlesSheet = onOpenAiSubtitlesSheet,
+            onOpenSubtitleStudio = onOpenSubtitleStudio,
             onSplit = onSplit,
             onDuplicateClip = onDuplicate,
             onDeleteClip = onDeleteClip,
@@ -1143,6 +1157,7 @@ fun EditorScreen(
             editState = uiState.aiMagicState,
             cachedSrtInfo = uiState.cachedAiSrtInfo,
             forceRetranscribe = uiState.aiForceRetranscribe,
+            usageMap = uiState.aiUsageMap,
             onToggleForceRetranscribe = onSetAiForceRetranscribe,
             onToggleStripMetadata = { enabled ->
                 onUpdateExportSettings { it.copy(stripMetadata = enabled) }
@@ -1156,14 +1171,53 @@ fun EditorScreen(
         )
     }
 
+    if (uiState.showAiSubtitlesSheet) {
+        val targetClip = uiState.activeClip?.takeIf { !it.isImage }
+            ?: project.clips.firstOrNull { !it.isImage }
+        KrypticAiSubtitlesBottomSheet(
+            targetClipName = targetClip?.displayName,
+            providerSettings = uiState.aiProviderSettings,
+            subtitlesState = uiState.aiSubtitlesState,
+            detectMultiSpeaker = uiState.aiSubtitlesMultiSpeaker,
+            cachedSrtInfo = uiState.cachedAiSrtInfo,
+            forceRetranscribe = uiState.aiForceRetranscribe,
+            usageMap = uiState.aiUsageMap,
+            onToggleMultiSpeaker = onSetAiSubtitlesMultiSpeaker,
+            onToggleForceRetranscribe = onSetAiForceRetranscribe,
+            onOpenApiKeySettings = onOpenApiKeyDialog,
+            onGenerateSubtitles = onStartAiSubtitles,
+            onCancel = onCancelAiSubtitles,
+            onDismiss = onDismissAiSubtitlesSheet
+        )
+    }
+
     if (uiState.showApiKeyDialog) {
         KrypticAiApiKeyDialog(
             settings = uiState.aiProviderSettings,
             verificationState = uiState.aiKeyVerificationState,
+            usageMap = uiState.aiUsageMap,
             onVerifyAndSaveConfig = onVerifyAndSaveAiProviderConfig,
             onClearKey = onClearAiProviderKey,
             onResetVerification = onResetAiKeyVerification,
             onDismiss = onDismissApiKeyDialog
+        )
+    }
+
+    if (uiState.showSubtitleStudio) {
+        KrypticSubtitleStudio(
+            project = project,
+            trackPlayers = trackPlayers,
+            playheadMs = uiState.playheadMs,
+            isPlaying = uiState.isPlaying,
+            onTogglePlay = onTogglePlaying,
+            onSeek = onSetPlayheadMs,
+            onApplyChanges = onApplySubtitleStudioChanges,
+            onOpenStyleForCue = { cueId ->
+                onDismissSubtitleStudio()
+                onSelectText(cueId)
+                onOpenSheet(EditorSheetType.TEXT_STYLE)
+            },
+            onDismiss = onDismissSubtitleStudio
         )
     }
 

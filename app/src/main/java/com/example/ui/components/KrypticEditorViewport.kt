@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -66,9 +67,12 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -86,6 +90,7 @@ import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
 import com.example.ui.theme.KrypticMonoStyle
+import com.example.util.SubtitleHighlightUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -164,14 +169,24 @@ fun KrypticEditorViewport(
         val textTrackOrder = remember(project.textTracks) {
             project.textTracks.associate { it.id to it.orderIndex }
         }
-        val visibleTexts = remember(project.textOverlays, project.tracks, playheadMs, textTrackOrder) {
+        val visibleTexts = remember(project.textOverlays, project.tracks, playheadMs, project.totalDurationMs, textTrackOrder) {
+            val atTimelineEnd = project.totalDurationMs > 0L && playheadMs >= project.totalDurationMs
             project.textOverlays
                 .filter {
-                    project.isTrackVisible(it.trackId) &&
-                        playheadMs in it.startMs..it.endMs &&
-                        it.text.isNotBlank()
+                    val inRange = if (atTimelineEnd) {
+                        playheadMs in it.startMs..it.endMs
+                    } else {
+                        playheadMs >= it.startMs && playheadMs < it.endMs
+                    }
+                    project.isTrackVisible(it.trackId) && inRange && it.text.isNotBlank()
                 }
                 .sortedBy { textTrackOrder[it.trackId] ?: 0 }
+        }
+        LaunchedEffect(project.textOverlays) {
+            val validIds = project.textOverlays.map { it.id }.toSet()
+            textOverlaySizes.keys.toList().forEach { id ->
+                if (id !in validIds) textOverlaySizes.remove(id)
+            }
         }
         val activeClipVisibleNow = remember(activeVisuals, activeClip?.id) {
             activeClip != null && activeVisuals.any { it.id == activeClip.id }
@@ -603,7 +618,6 @@ fun KrypticEditorViewport(
 
                 visibleTexts.forEach { ov ->
                     key(ov.id) {
-                        val overlaySize = textOverlaySizes[ov.id] ?: IntSize.Zero
                         val isSelected = ov.id == activeTextId
                         val fontFamily = remember(ov.fontKey) { EditorFonts.composeFontFamily(ov.fontKey) }
 
@@ -626,15 +640,35 @@ fun KrypticEditorViewport(
 
                         val centerXPx = stageW * evalX
                         val centerYPx = stageH * evalY
-                        val leftXPx = (centerXPx - overlaySize.width / 2f).roundToInt()
-                        val topYPx = (centerYPx - overlaySize.height / 2f).roundToInt()
+                        val annotatedText = remember(ov.text, ov.highlightedWordIndices, ov.highlightColorHex) {
+                            if (ov.highlightedWordIndices.isEmpty()) null else {
+                                val hlColor = Color(ov.highlightColorHex)
+                                val spans = SubtitleHighlightUtil.extractWordSpans(ov.text)
+                                buildAnnotatedString {
+                                    append(ov.text)
+                                    spans.forEach { ws ->
+                                        if (ws.index in ov.highlightedWordIndices) {
+                                            addStyle(SpanStyle(color = hlColor), ws.start, ws.end)
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         Surface(
                             color = pillBgColor,
                             shape = RoundedCornerShape(pillRadiusDp),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
-                                .offset { IntOffset(leftXPx, topYPx) }
+                                // Single-pass layout centering avoids the 1-frame IntSize.Zero jump on fast cuts
+                                .layout { measurable, constraints ->
+                                    val placeable = measurable.measure(constraints)
+                                    val leftX = (centerXPx - placeable.width / 2f).roundToInt()
+                                    val topY = (centerYPx - placeable.height / 2f).roundToInt()
+                                    layout(placeable.width, placeable.height) {
+                                        placeable.place(leftX, topY)
+                                    }
+                                }
                                 .widthIn(max = maxTextWidthDp)
                                 .onSizeChanged { textOverlaySizes[ov.id] = it }
                                 .graphicsLayer {
@@ -660,16 +694,29 @@ fun KrypticEditorViewport(
                                     } else Modifier
                                 )
                         ) {
-                            Text(
-                                text = ov.text,
-                                fontFamily = fontFamily,
-                                color = Color(ov.colorHex),
-                                fontSize = textSp,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                lineHeight = textSp * 1.15f,
-                                modifier = Modifier.padding(horizontal = padHDp, vertical = padVDp)
-                            )
+                            if (annotatedText != null) {
+                                Text(
+                                    text = annotatedText,
+                                    fontFamily = fontFamily,
+                                    color = Color(ov.colorHex),
+                                    fontSize = textSp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = textSp * 1.15f,
+                                    modifier = Modifier.padding(horizontal = padHDp, vertical = padVDp)
+                                )
+                            } else {
+                                Text(
+                                    text = ov.text,
+                                    fontFamily = fontFamily,
+                                    color = Color(ov.colorHex),
+                                    fontSize = textSp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = textSp * 1.15f,
+                                    modifier = Modifier.padding(horizontal = padHDp, vertical = padVDp)
+                                )
+                            }
                         }
                     }
                 }

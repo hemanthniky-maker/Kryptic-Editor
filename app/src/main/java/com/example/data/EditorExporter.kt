@@ -9,8 +9,11 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.Layout
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.style.ForegroundColorSpan
 import androidx.core.content.res.ResourcesCompat
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
@@ -25,6 +28,7 @@ import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
 import com.example.util.FileHelper
+import com.example.util.SubtitleHighlightUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -211,10 +215,28 @@ object EditorExporter {
         }
 
         val maxTextWidth = (width * 0.84f).roundToInt().coerceAtLeast(100)
+        val styledText: CharSequence = if (overlay.highlightedWordIndices.isNotEmpty()) {
+            val spans = SubtitleHighlightUtil.extractWordSpans(overlay.text)
+            SpannableString(overlay.text).apply {
+                val hlColor = overlay.highlightColorHex.toInt()
+                spans.forEach { ws ->
+                    if (ws.index in overlay.highlightedWordIndices) {
+                        setSpan(
+                            ForegroundColorSpan(hlColor),
+                            ws.start,
+                            ws.end,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                }
+            }
+        } else {
+            overlay.text
+        }
         val staticLayout = StaticLayout.Builder.obtain(
-            overlay.text,
+            styledText,
             0,
-            overlay.text.length,
+            styledText.length,
             textPaint,
             maxTextWidth
         )

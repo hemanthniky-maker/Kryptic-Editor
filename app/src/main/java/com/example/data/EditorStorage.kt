@@ -528,6 +528,12 @@ object EditorStorage {
                     put("isSubtitle", t.isSubtitle)
                     put("speakerId", t.speakerId)
                     put("opacity", t.opacity.toDouble())
+                    if (t.highlightedWordIndices.isNotEmpty()) {
+                        put("highlightedWordIndices", JSONArray().apply {
+                            t.highlightedWordIndices.sorted().forEach { put(it) }
+                        })
+                    }
+                    put("highlightColorHex", t.highlightColorHex)
                     if (t.keyframes.isNotEmpty()) {
                         put("keyframes", encodeKeyframes(t.keyframes))
                     }
@@ -692,6 +698,16 @@ object EditorStorage {
                     isSubtitle = t.optBoolean("isSubtitle", false),
                     speakerId = t.optInt("speakerId", 1).coerceIn(1, 6),
                     opacity = t.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                    highlightedWordIndices = buildSet {
+                        val arr = t.optJSONArray("highlightedWordIndices")
+                        if (arr != null) {
+                            for (hi in 0 until arr.length()) {
+                                val idx = arr.optInt(hi, -1)
+                                if (idx >= 0) add(idx)
+                            }
+                        }
+                    },
+                    highlightColorHex = t.optLong("highlightColorHex", 0xFFFFD54FL),
                     keyframes = decodeKeyframes(t.optJSONObject("keyframes"))
                 )
             }

@@ -125,6 +125,23 @@ enum class AiProvider(
     val requiresAccountId: Boolean
         get() = this == CLOUDFLARE
 
+    val isFreeTierHighlighted: Boolean
+        get() = this == GEMINI || this == GROQ || this == CLOUDFLARE ||
+            this == HUGGINGFACE || this == VERCEL_AI
+
+    val freeTierSummary: String?
+        get() = when (this) {
+            GROQ -> "Free ~2h audio/day"
+            CLOUDFLARE -> "Free ~214 min audio/day"
+            HUGGINGFACE -> "Free monthly credits"
+            VERCEL_AI -> "Free $5 credits/30d"
+            GEMINI -> "Free tier available"
+            else -> null
+        }
+
+    val capabilityBadge: String
+        get() = if (supportsAudioUpload) "Audio + Edit" else "Text Only"
+
     companion object {
         fun fromId(id: String?): AiProvider =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: GEMINI
@@ -196,6 +213,39 @@ data class AiProviderSettings(
                 )
             }
     }
+}
+
+data class AiProviderUsageSnapshot(
+    val provider: AiProvider,
+    val liveWindowUsedPercent: Int? = null,
+    val liveWindowLabel: String? = null,
+    val liveResetSeconds: Long? = null,
+    val liveRemainingTokens: Long? = null,
+    val liveLimitTokens: Long? = null,
+    val liveRemainingRequests: Long? = null,
+    val liveLimitRequests: Long? = null,
+    val todayRequests: Int = 0,
+    val todayTokens: Long = 0L,
+    val todayAudioSec: Double = 0.0,
+    val todayCacheHits: Int = 0,
+    val estimatedDailyUsedPercent: Int? = null,
+    val estimatedDailyBasis: String? = null,
+    val updatedAtMs: Long = 0L
+) {
+    val displayUsedPercent: Int?
+        get() = liveWindowUsedPercent ?: estimatedDailyUsedPercent
+
+    val isLivePercent: Boolean
+        get() = liveWindowUsedPercent != null
+
+    val hasAnyData: Boolean
+        get() = liveWindowUsedPercent != null || todayRequests > 0 || todayTokens > 0L ||
+            todayAudioSec > 0.0 || todayCacheHits > 0
+}
+
+enum class AiServiceMode {
+    MAGIC_EDIT,
+    SUBTITLES_ONLY
 }
 
 sealed interface AiKeyVerificationState {
@@ -294,18 +344,22 @@ data class AiMediaAnalysis(
 
 enum class AiMagicPreset(
     val label: String,
+    val subtitle: String,
     val prompt: String
 ) {
     VIRAL_REEL(
-        label = "Viral 9:16 Reel + Captions",
-        prompt = "Create a punchy vertical 9:16 reel with natural cuts removing dead air, face-centered framing, 3-5 word energetic captions for real spoken words, and teal_orange color grading."
+        label = "Viral 9:16",
+        subtitle = "Cuts · Face track · Captions",
+        prompt = "Create a punchy vertical 9:16 reel with natural cuts removing dead air, face-centered framing, 2-4 word energetic captions for real spoken words, and teal_orange color grading."
     ),
     REMOVE_SILENCES(
-        label = "Remove Silences",
+        label = "Clean Cuts",
+        subtitle = "Trim pauses · Natural 1.0×",
         prompt = "Keep all active speech segments cleanly without mid-word chops, keep natural 1.0x speed, preserve framing around detected faces, and use no color filter."
     ),
     BEAT_SYNC(
-        label = "Beat-Sync Montage",
+        label = "Beat Sync",
+        subtitle = "Rhythmic cuts · Warm grade",
         prompt = "Cut a rhythmic montage aligned closely to the detected music beat timestamps with subtle speed variation (1.0x-1.25x), centered subject framing, warm_vintage color grading, and balanced musicVolume."
     )
 }
@@ -315,4 +369,11 @@ sealed interface AiMagicEditState {
     data class Running(val progress: Float, val stage: String) : AiMagicEditState
     data class Completed(val plan: AiEditPlan) : AiMagicEditState
     data class Failed(val message: String) : AiMagicEditState
+}
+
+sealed interface AiSubtitlesState {
+    data object Idle : AiSubtitlesState
+    data class Running(val progress: Float, val stage: String) : AiSubtitlesState
+    data class Completed(val cueCount: Int, val speakerCount: Int, val usedCache: Boolean) : AiSubtitlesState
+    data class Failed(val message: String) : AiSubtitlesState
 }

@@ -138,6 +138,8 @@ fun KrypticEditorToolBottomRail(
     onAddText: () -> Unit,
     onPickSrt: () -> Unit,
     onOpenAiMagicSheet: () -> Unit = {},
+    onOpenAiSubtitlesSheet: () -> Unit = {},
+    onOpenSubtitleStudio: () -> Unit = {},
     // Instant actions (keep timeline visible)
     onSplit: () -> Unit,
     onDuplicateClip: () -> Unit,
@@ -235,7 +237,7 @@ fun KrypticEditorToolBottomRail(
                             },
                             onClick = {
                                 showSubtitlesMenu = false
-                                onOpenAiMagicSheet()
+                                onOpenAiSubtitlesSheet()
                             },
                             modifier = Modifier.testTag("bar_subtitles_generate_ai")
                         )
@@ -452,12 +454,16 @@ fun KrypticEditorToolBottomRail(
                         }
 
                         activeText != null -> {
-                            // Mode 4: Text or Subtitle (.srt) selected (Split supported; no Speed for static text)
-                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_text_split", barGuard(onSplit))
-                            DynamicBarItem("Edit", Icons.Rounded.Edit, false, isLocked, "bar_text_edit", barGuard { onEditText(activeText) })
+                            // Mode 4: Text or Subtitle (.srt) selected (Split supported; Studio for subtitle Edit | Highlight)
                             DynamicBarItem("Style", Icons.Rounded.Palette, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_STYLE, isLocked, "bar_text_style", barGuard { onOpenSheet(EditorSheetType.TEXT_STYLE) }, hasDot = activeText.isStyleModified)
+                            if (activeText.isSubtitle) {
+                                DynamicBarItem("Edit", Icons.Rounded.Subtitles, false, isLocked, "bar_text_studio", barGuard(onOpenSubtitleStudio))
+                            } else {
+                                DynamicBarItem("Edit", Icons.Rounded.Edit, false, isLocked, "bar_text_edit", barGuard { onEditText(activeText) })
+                            }
                             DynamicBarItem("Transform", Icons.Rounded.OpenWith, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_TRANSFORM, isLocked, "bar_text_transform", barGuard { onOpenSheet(EditorSheetType.TEXT_TRANSFORM) }, hasDot = !activeText.isTransformDefault)
                             DynamicBarItem("Timing", Icons.Rounded.Schedule, isToolSheetExpanded && activeSheet == EditorSheetType.TEXT_TIMING, isLocked, "bar_text_timing", barGuard { onOpenSheet(EditorSheetType.TEXT_TIMING) })
+                            DynamicBarItem("Split", Icons.Rounded.ContentCut, false, isLocked, "bar_text_split", barGuard(onSplit))
                             DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_text_duplicate", barGuard { onDuplicateText(activeText.id) })
                             DynamicBarItem("Delete", Icons.Rounded.Delete, false, isLocked, "bar_text_delete", barGuard { onDeleteText(activeText.id) }, isDestructive = true)
                         }

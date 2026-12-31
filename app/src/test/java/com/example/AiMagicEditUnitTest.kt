@@ -1012,7 +1012,7 @@ class AiMagicEditUnitTest {
             speed = 1.0f
         )
         val captions = listOf(
-            AiCaptionPlan(startSec = 0.20, endSec = 0.30, text = "Yeah!", speaker = 1),
+            AiCaptionPlan(startSec = 0.17, endSec = 0.30, text = "Yeah!", speaker = 1),
             AiCaptionPlan(startSec = 0.32, endSec = 0.85, text = "That works", speaker = 2)
         )
         val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(captions, listOf(clip))

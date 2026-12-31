@@ -23,6 +23,7 @@ import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
 import com.example.data.AiTimelineBuilder
 import com.example.data.AiTranscriptCache
+import com.example.data.AiUsageTracker
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
@@ -34,6 +35,8 @@ import com.example.model.AiCaptionPlan
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiProvider
+import com.example.model.AiServiceMode
+import com.example.model.AiSubtitlesState
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
 import com.example.model.CachedAiSrtInfo
@@ -117,6 +120,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var aiServiceObserverJob: Job? = null
     private var pendingServiceRequest: AiServiceRequest? = null
     private var openAiSheetAfterKeySaved: Boolean = false
+    private var openAiSubtitlesAfterKeySaved: Boolean = false
 
     private val aiServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -142,7 +146,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     init {
         refreshDrafts()
         observeAiProviderSettings()
+        observeAiUsage()
         bindAiServiceIfNeeded(startForeground = false)
+    }
+
+    private fun observeAiUsage() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            AiUsageTracker.observeUsageMap(app).collect { map ->
+                _uiState.update { it.copy(aiUsageMap = map) }
+            }
+        }
     }
 
     fun consumeEvent() {
@@ -4447,28 +4461,56 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             svc.jobState.collect { svcState ->
                 when (svcState) {
                     is AiServiceJobState.Idle -> {
-                        if (_uiState.value.aiMagicState is AiMagicEditState.Running) {
-                            _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
+                        if (_uiState.value.aiMagicState is AiMagicEditState.Running ||
+                            _uiState.value.aiSubtitlesState is AiSubtitlesState.Running
+                        ) {
+                            _uiState.update {
+                                it.copy(
+                                    aiMagicState = if (it.aiMagicState is AiMagicEditState.Running) AiMagicEditState.Idle else it.aiMagicState,
+                                    aiSubtitlesState = if (it.aiSubtitlesState is AiSubtitlesState.Running) AiSubtitlesState.Idle else it.aiSubtitlesState
+                                )
+                            }
                         }
                     }
                     is AiServiceJobState.Running -> {
-                        _uiState.update {
-                            it.copy(
-                                aiMagicState = AiMagicEditState.Running(
-                                    progress = svcState.progress,
-                                    stage = svcState.stage
+                        if (svcState.mode == AiServiceMode.SUBTITLES_ONLY) {
+                            _uiState.update {
+                                it.copy(
+                                    aiSubtitlesState = AiSubtitlesState.Running(
+                                        progress = svcState.progress,
+                                        stage = svcState.stage
+                                    )
                                 )
-                            )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    aiMagicState = AiMagicEditState.Running(
+                                        progress = svcState.progress,
+                                        stage = svcState.stage
+                                    )
+                                )
+                            }
                         }
                     }
                     is AiServiceJobState.Failed -> {
-                        _uiState.update {
-                            it.copy(aiMagicState = AiMagicEditState.Failed(svcState.message))
+                        if (svcState.mode == AiServiceMode.SUBTITLES_ONLY) {
+                            _uiState.update {
+                                it.copy(aiSubtitlesState = AiSubtitlesState.Failed(svcState.message))
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(aiMagicState = AiMagicEditState.Failed(svcState.message))
+                            }
                         }
                         svc.acknowledgeTerminalState()
                     }
                     is AiServiceJobState.Completed -> {
                         applyCompletedAiPlan(svcState)
+                        svc.acknowledgeTerminalState()
+                    }
+                    is AiServiceJobState.SubtitlesCompleted -> {
+                        applyCompletedAiSubtitles(svcState)
                         svc.acknowledgeTerminalState()
                     }
                 }
@@ -4496,15 +4538,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun dismissApiKeyDialog() {
         val currentState = _uiState.value
-        val shouldOpenSheet = openAiSheetAfterKeySaved &&
-            (currentState.aiKeyVerificationState is AiKeyVerificationState.Verified ||
-                currentState.aiProviderSettings.hasActiveKey)
+        val hasValidKey = currentState.aiKeyVerificationState is AiKeyVerificationState.Verified ||
+            currentState.aiProviderSettings.hasActiveKey
+        val shouldOpenMagic = openAiSheetAfterKeySaved && hasValidKey
+        val shouldOpenSubs = openAiSubtitlesAfterKeySaved && hasValidKey
         openAiSheetAfterKeySaved = false
+        openAiSubtitlesAfterKeySaved = false
         _uiState.update {
             it.copy(
                 showApiKeyDialog = false,
                 aiKeyVerificationState = AiKeyVerificationState.Idle,
-                showAiMagicSheet = if (shouldOpenSheet) true else it.showAiMagicSheet
+                showAiMagicSheet = if (shouldOpenMagic && !shouldOpenSubs) true else it.showAiMagicSheet,
+                showAiSubtitlesSheet = if (shouldOpenSubs) true else it.showAiSubtitlesSheet
             )
         }
     }
@@ -4876,6 +4921,225 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
             )
         )
+    }
+
+    fun openAiSubtitlesSheet() {
+        val currentProject = _uiState.value.project
+        if (currentProject == null || currentProject.clips.none { !it.isImage }) {
+            emit(EditorEvent.ShowMessage("Import a video clip before generating subtitles."))
+            return
+        }
+        refreshCachedAiSrtInfo()
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val settings = ApiKeyManager.getSettings(app)
+            val hasKey = ApiKeyManager.hasApiKey(app, settings.selectedProvider)
+            if (!hasKey) {
+                openAiSubtitlesAfterKeySaved = true
+                _uiState.update {
+                    it.copy(
+                        aiProviderSettings = settings,
+                        showApiKeyDialog = true
+                    )
+                }
+                emit(EditorEvent.ShowMessage("Connect an AI provider key to generate subtitles."))
+            } else {
+                _uiState.update {
+                    it.copy(
+                        aiProviderSettings = settings,
+                        showAiSubtitlesSheet = true,
+                        showAiMagicSheet = false,
+                        aiForceRetranscribe = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiForceRetranscribe else false,
+                        aiSubtitlesState = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiSubtitlesState else AiSubtitlesState.Idle
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissAiSubtitlesSheet() {
+        if (_uiState.value.aiSubtitlesState is AiSubtitlesState.Running) return
+        _uiState.update {
+            it.copy(
+                showAiSubtitlesSheet = false,
+                aiForceRetranscribe = false,
+                aiSubtitlesState = AiSubtitlesState.Idle
+            )
+        }
+    }
+
+    fun setAiSubtitlesMultiSpeaker(enabled: Boolean) {
+        _uiState.update { it.copy(aiSubtitlesMultiSpeaker = enabled) }
+    }
+
+    fun cancelAiSubtitles() {
+        pendingServiceRequest = null
+        aiService?.cancelCurrentJob()
+        _uiState.update { it.copy(aiSubtitlesState = AiSubtitlesState.Idle) }
+    }
+
+    fun runAiSubtitles() {
+        val state = _uiState.value
+        if (state.aiSubtitlesState is AiSubtitlesState.Running || state.aiMagicState is AiMagicEditState.Running) return
+        val project = state.project ?: return
+        val targetClip = state.activeClip?.takeIf { !it.isImage }
+            ?: project.clips.firstOrNull { !it.isImage }
+        if (targetClip == null) {
+            _uiState.update {
+                it.copy(aiSubtitlesState = AiSubtitlesState.Failed("Select or import a video clip first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val settings = ApiKeyManager.getSettings(app)
+            val provider = settings.selectedProvider
+            val apiKey = ApiKeyManager.getApiKey(app, provider)
+            if (apiKey.isNullOrBlank()) {
+                openAiSubtitlesAfterKeySaved = true
+                _uiState.update {
+                    it.copy(
+                        showAiSubtitlesSheet = false,
+                        showApiKeyDialog = true,
+                        aiSubtitlesState = AiSubtitlesState.Idle
+                    )
+                }
+                emit(EditorEvent.ShowMessage("Connect an AI provider key first."))
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    isPlaying = false,
+                    aiSubtitlesState = AiSubtitlesState.Running(0.04f, "Preparing audio for subtitles…")
+                )
+            }
+            val req = AiServiceRequest(
+                provider = provider,
+                apiKey = apiKey,
+                modelId = settings.modelIdFor(provider),
+                customBaseUrl = settings.baseUrlFor(provider),
+                userPrompt = "",
+                targetClipId = targetClip.id,
+                videoPath = targetClip.effectivePlaybackPath,
+                durationMs = targetClip.sourceDurationMs,
+                width = targetClip.width,
+                height = targetClip.height,
+                hasAudio = targetClip.hasAudio,
+                musicCachePath = null,
+                musicUriString = null,
+                musicDisplayName = null,
+                musicDurationMs = 0L,
+                forceRetranscribe = state.aiForceRetranscribe,
+                mode = AiServiceMode.SUBTITLES_ONLY,
+                detectMultiSpeaker = state.aiSubtitlesMultiSpeaker
+            )
+            val svc = aiService
+            if (svc != null && aiServiceBound) {
+                bindAiServiceIfNeeded(startForeground = true)
+                svc.startAiJob(req)
+            } else {
+                pendingServiceRequest = req
+                bindAiServiceIfNeeded(startForeground = true)
+            }
+        }
+    }
+
+    private fun applyCompletedAiSubtitles(result: AiServiceJobState.SubtitlesCompleted) {
+        val currentProject = _uiState.value.project ?: return
+        val sourceClip = currentProject.clips.firstOrNull { it.id == result.targetClipId }
+            ?: currentProject.clips.firstOrNull { !it.isImage }
+            ?: return
+
+        flushContinuousEditIfNeeded()
+        pushUndoSnapshot(currentProject)
+
+        val subtitleTrackId = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
+        val videoClips = currentProject.clips.filter { !it.isImage }
+        val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(
+            captions = result.captions,
+            timelineClips = videoClips.ifEmpty { listOf(sourceClip) },
+            subtitleTrackId = subtitleTrackId
+        )
+        val nonSubTexts = currentProject.textOverlays.filterNot { it.isSubtitle }
+        val updatedProject = currentProject.copy(
+            textOverlays = (nonSubTexts + overlays).sortedBy { it.startMs },
+            updatedAtMs = System.currentTimeMillis()
+        ).ensureTracksAndClamp()
+
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                activeTextId = overlays.firstOrNull()?.id,
+                isPlaying = false,
+                hasUnsavedChanges = true,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
+                showAiSubtitlesSheet = false,
+                showSubtitleStudio = overlays.isNotEmpty(),
+                aiForceRetranscribe = false,
+                aiSubtitlesState = AiSubtitlesState.Idle
+            )
+        }
+        refreshCachedAiSrtInfo(sourceClip)
+        val spkLabel = if (result.speakerCount > 1) " · ${result.speakerCount} speakers" else ""
+        val cacheLabel = if (result.usedCachedSrt) " (saved SRT)" else ""
+        emit(EditorEvent.ShowMessage("Added ${overlays.size} subtitles$spkLabel$cacheLabel."))
+    }
+
+    fun openSubtitleStudio() {
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                showSubtitleStudio = true,
+                isToolSheetExpanded = false
+            )
+        }
+    }
+
+    fun dismissSubtitleStudio() {
+        _uiState.update { it.copy(showSubtitleStudio = false, isPlaying = false) }
+    }
+
+    fun applySubtitleStudioChanges(editedSubtitles: List<EditorTextOverlay>) {
+        val currentProject = _uiState.value.project ?: return
+        flushContinuousEditIfNeeded()
+        pushUndoSnapshot(currentProject)
+
+        val nonSubTexts = currentProject.textOverlays.filterNot { it.isSubtitle }
+        val cleanedSubs = editedSubtitles
+            .filter { it.text.isNotBlank() && it.endMs > it.startMs }
+            .sortedBy { it.startMs }
+            .map { it.copy(isSubtitle = true) }
+
+        val updatedProject = currentProject.copy(
+            textOverlays = (nonSubTexts + cleanedSubs).sortedBy { it.startMs },
+            updatedAtMs = System.currentTimeMillis()
+        ).ensureTracksAndClamp()
+
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                showSubtitleStudio = false,
+                isPlaying = false,
+                hasUnsavedChanges = true,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+
+        // Persist updated SRT text back to on-device cache when project is single-clip untrimmed
+        val sourceClip = updatedProject.clips.firstOrNull { !it.isImage }
+        if (sourceClip != null && updatedProject.clips.count { !it.isImage } == 1 && sourceClip.trimStartMs == 0L) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val app = getApplication<Application>()
+                val sig = AiTranscriptCache.computeMediaSignature(sourceClip.effectivePlaybackPath, sourceClip.sourceDurationMs)
+                val cues = cleanedSubs.map { ov ->
+                    SrtCue(startMs = ov.startMs, endMs = ov.endMs, text = ov.text.trim(), speakerId = ov.speakerId.coerceIn(1, 6))
+                }
+                if (cues.isNotEmpty()) AiTranscriptCache.saveCachedSrtCues(app, sig, cues)
+            }
+        }
+        emit(EditorEvent.ShowMessage("Saved ${cleanedSubs.size} subtitle cues."))
     }
 
     companion object {

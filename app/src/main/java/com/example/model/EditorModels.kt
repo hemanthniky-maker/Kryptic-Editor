@@ -326,6 +326,8 @@ data class EditorTextOverlay(
     val isSubtitle: Boolean = false,
     val speakerId: Int = 1,
     val opacity: Float = 1f,
+    val highlightedWordIndices: Set<Int> = emptySet(),
+    val highlightColorHex: Long = 0xFFFFD54FL,
     val keyframes: Map<AnimatableProperty, List<Keyframe>> = emptyMap()
 ) {
     val durationMs: Long
@@ -366,7 +368,8 @@ data class EditorTextOverlay(
             abs(pillOpacity - 0.75f) > 0.01f ||
             abs(pillCornerRadiusFactor - 0.36f) > 0.01f ||
             abs(pillPaddingHFactor - 0.55f) > 0.01f ||
-            abs(pillPaddingVFactor - 0.28f) > 0.01f
+            abs(pillPaddingVFactor - 0.28f) > 0.01f ||
+            highlightedWordIndices.isNotEmpty()
 
     companion object {
         const val DEFAULT_TEXT_TRACK_ID = "track_t1"
@@ -841,6 +844,11 @@ data class EditorUiState(
     val aiKeyVerificationState: AiKeyVerificationState = AiKeyVerificationState.Idle,
     val showApiKeyDialog: Boolean = false,
     val showAiMagicSheet: Boolean = false,
+    val showAiSubtitlesSheet: Boolean = false,
+    val showSubtitleStudio: Boolean = false,
+    val aiSubtitlesMultiSpeaker: Boolean = true,
+    val aiSubtitlesState: AiSubtitlesState = AiSubtitlesState.Idle,
+    val aiUsageMap: Map<AiProvider, AiProviderUsageSnapshot> = emptyMap(),
     val aiMusicUriString: String? = null,
     val aiMusicDisplayName: String? = null,
     val aiMagicState: AiMagicEditState = AiMagicEditState.Idle,
