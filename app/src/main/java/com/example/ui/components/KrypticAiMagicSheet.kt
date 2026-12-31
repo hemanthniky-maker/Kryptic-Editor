@@ -33,14 +33,19 @@ import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.Preview
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -81,14 +86,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.AiCopilotTurn
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiMagicPreset
+import com.example.model.AiPendingPlanPreview
 import com.example.model.AiProvider
 import com.example.model.AiProviderSettings
 import com.example.model.AiProviderUsageSnapshot
+import com.example.model.AiSubtitleScope
 import com.example.model.AiSubtitlesState
 import com.example.model.CachedAiSrtInfo
+import com.example.model.OfflineWhisperState
 import java.util.Locale
 
 private val StatusGreen = Color(0xFF22C55E)
@@ -380,6 +389,11 @@ fun KrypticAiApiKeyDialog(
     onResetUsage: (AiProvider) -> Unit = {},
     onClearKey: (AiProvider) -> Unit,
     onResetVerification: () -> Unit = {},
+    offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    onDownloadWhisper: () -> Unit = {},
+    onCancelWhisperDownload: () -> Unit = {},
+    onDeleteWhisper: () -> Unit = {},
+    onToggleAutoUseWhisper: (Boolean) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val isTesting = verificationState is AiKeyVerificationState.Testing
@@ -896,6 +910,17 @@ fun KrypticAiApiKeyDialog(
                 onResetUsage = { onResetUsage(selectedProvider) }
             )
 
+            // On-demand downloadable Offline Speech Model (Whisper Tiny)
+            OfflineWhisperModelCard(
+                whisperState = offlineWhisperState,
+                autoUseEnabled = settings.autoUseOfflineWhisper,
+                enabled = !isTesting,
+                onDownload = onDownloadWhisper,
+                onCancel = onCancelWhisperDownload,
+                onDelete = onDeleteWhisper,
+                onToggleAutoUse = onToggleAutoUseWhisper
+            )
+
             // Verification status banner
             AnimatedVisibility(visible = verificationState !is AiKeyVerificationState.Idle) {
                 when (verificationState) {
@@ -1101,7 +1126,16 @@ fun KrypticAiMagicBottomSheet(
     onOpenApiKeySettings: () -> Unit,
     onStartMagicEdit: (String) -> Unit,
     onCancelMagicEdit: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    copilotHistory: List<AiCopilotTurn> = emptyList(),
+    pendingPlanPreview: AiPendingPlanPreview? = null,
+    canUndo: Boolean = false,
+    onUndoLastEdit: () -> Unit = {},
+    onClearCopilotHistory: () -> Unit = {},
+    onTogglePreviewBeforeApply: (Boolean) -> Unit = {},
+    onSaveCustomRules: (String) -> Unit = {},
+    onConfirmPendingPlan: () -> Unit = {},
+    onDismissPendingPlan: () -> Unit = {}
 ) {
     var promptText by remember { mutableStateOf(AiMagicPreset.VIRAL_REEL.prompt) }
     var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(AiMagicPreset.VIRAL_REEL) }
@@ -1190,8 +1224,11 @@ fun KrypticAiMagicBottomSheet(
                     val isSelected = selectedPreset == preset
                     val icon = when (preset) {
                         AiMagicPreset.VIRAL_REEL -> Icons.Rounded.Bolt
+                        AiMagicPreset.DOCUMENTARY -> Icons.Rounded.Movie
                         AiMagicPreset.REMOVE_SILENCES -> Icons.Rounded.GraphicEq
+                        AiMagicPreset.PODCAST -> Icons.Rounded.Podcasts
                         AiMagicPreset.BEAT_SYNC -> Icons.Rounded.MusicNote
+                        AiMagicPreset.AUDIO_CAPTIONS_CLEAN -> Icons.Rounded.Tune
                     }
                     Surface(
                         color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surfaceContainer,
@@ -1354,6 +1391,251 @@ fun KrypticAiMagicBottomSheet(
                             Text(if (aiMusicName != null) "Change" else "Add")
                         }
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+
+                    // Preview plan toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Preview,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Preview plan before applying",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Review checklist & warnings before editing timeline",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = providerSettings.previewPlanBeforeApply,
+                            enabled = !isRunning,
+                            onCheckedChange = onTogglePreviewBeforeApply,
+                            modifier = Modifier.testTag("ai_preview_plan_switch")
+                        )
+                    }
+
+                    // Collapsible Custom Editing Rules
+                    var showCustomRules by remember { mutableStateOf(false) }
+                    var rulesDraft by remember(providerSettings.customEditingRules) {
+                        mutableStateOf(providerSettings.customEditingRules)
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(enabled = !isRunning) { showCustomRules = !showCustomRules }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("ai_custom_rules_toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = if (providerSettings.customEditingRules.isNotBlank()) "Custom editing rules (active)" else "Custom editing rules (optional)",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(Icons.Rounded.ArrowDropDown, contentDescription = "Toggle custom rules", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    AnimatedVisibility(visible = showCustomRules) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .padding(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = rulesDraft,
+                                onValueChange = { rulesDraft = it.take(800) },
+                                enabled = !isRunning,
+                                placeholder = { Text("e.g. Always keep B-roll muted, warm film grade, bold uppercase hook titles") },
+                                minLines = 2,
+                                maxLines = 4,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_custom_rules_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        onSaveCustomRules(rulesDraft)
+                                        showCustomRules = false
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ai_custom_rules_save_button")
+                                ) {
+                                    Text("Save Rules", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recent Copilot turns with 1-tap Undo
+            if (copilotHistory.isNotEmpty() && pendingPlanPreview == null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_copilot_history_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Recent AI edits (${copilotHistory.size})",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (canUndo) {
+                                TextButton(
+                                    onClick = onUndoLastEdit,
+                                    enabled = !isRunning,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ai_copilot_undo_button")
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Undo")
+                                }
+                            }
+                            TextButton(
+                                onClick = onClearCopilotHistory,
+                                enabled = !isRunning,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("Clear", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        copilotHistory.takeLast(3).reversed().forEach { turn ->
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = turn.prompt,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = turn.summary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Plan Diff Preview Card (when Preview Plan Before Applying is enabled)
+            if (pendingPlanPreview != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_pending_plan_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Preview Planned Edits (${pendingPlanPreview.actionLines.size})",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        pendingPlanPreview.actionLines.take(12).forEach { line ->
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = StatusGreen,
+                                    modifier = Modifier
+                                        .padding(top = 2.dp)
+                                        .size(14.dp)
+                                )
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        val skippedIssues = pendingPlanPreview.validationIssues.filter { it.wasSkipped }
+                        if (skippedIssues.isNotEmpty()) {
+                            Text(
+                                text = "Skipped (${skippedIssues.size}): " + skippedIssues.take(3).joinToString("; ") { it.reason },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusAmber
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onDismissPendingPlan,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("ai_plan_cancel_button")
+                            ) {
+                                Text("Revise")
+                            }
+                            Button(
+                                onClick = onConfirmPendingPlan,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("ai_plan_apply_button")
+                            ) {
+                                Text("Apply Plan", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1383,18 +1665,23 @@ fun KrypticAiMagicBottomSheet(
                     }
                 }
                 else -> {
-                    Button(
-                        onClick = { onStartMagicEdit(promptText) },
-                        enabled = targetClipName != null && promptText.isNotBlank(),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("ai_magic_generate_button")
-                    ) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Generate AI Edit", fontWeight = FontWeight.Bold)
+                    if (pendingPlanPreview == null) {
+                        Button(
+                            onClick = { onStartMagicEdit(promptText) },
+                            enabled = targetClipName != null && promptText.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("ai_magic_generate_button")
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (providerSettings.previewPlanBeforeApply) "Draft Edit Plan" else "Generate AI Edit",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -1417,7 +1704,14 @@ fun KrypticAiSubtitlesBottomSheet(
     onOpenApiKeySettings: () -> Unit,
     onGenerateSubtitles: () -> Unit,
     onCancel: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    subtitleScope: AiSubtitleScope = AiSubtitleScope.ALL_SPEAKING_CLIPS,
+    onSelectSubtitleScope: (AiSubtitleScope) -> Unit = {},
+    offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    onDownloadWhisper: () -> Unit = {},
+    onCancelWhisperDownload: () -> Unit = {},
+    onDeleteWhisper: () -> Unit = {},
+    onToggleAutoUseWhisper: (Boolean) -> Unit = {}
 ) {
     val isRunning = subtitlesState is AiSubtitlesState.Running
     val latestIsRunning by rememberUpdatedState(isRunning)
@@ -1427,6 +1721,8 @@ fun KrypticAiSubtitlesBottomSheet(
     )
     val activeProvider = providerSettings.selectedProvider
     val usage = usageMap[activeProvider]
+    val whisperReady = offlineWhisperState is OfflineWhisperState.Ready
+    val canRunSubtitles = targetClipName != null && (whisperReady || (providerSettings.hasActiveKey && activeProvider.supportsAudioUpload))
 
     ModalBottomSheet(
         onDismissRequest = { if (!isRunning) onDismiss() },
@@ -1583,8 +1879,63 @@ fun KrypticAiSubtitlesBottomSheet(
                 }
             }
 
-            if (!activeProvider.supportsAudioUpload) {
-                AiErrorBanner("${activeProvider.displayName} doesn't support audio upload. Tap the provider bar above to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
+            // Scope selector: All speaking clips vs Selected clip only
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AiSubtitleScope.entries.forEach { scope ->
+                    val selected = scope == subtitleScope
+                    Surface(
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            if (selected) 1.5.dp else 1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isRunning) { onSelectSubtitleScope(scope) }
+                            .testTag("ai_subtitle_scope_${scope.name.lowercase()}")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = scope.label,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = scope.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // On-demand downloadable Offline Speech Model (Whisper Tiny)
+            OfflineWhisperModelCard(
+                whisperState = offlineWhisperState,
+                autoUseEnabled = providerSettings.autoUseOfflineWhisper,
+                enabled = !isRunning,
+                onDownload = onDownloadWhisper,
+                onCancel = onCancelWhisperDownload,
+                onDelete = onDeleteWhisper,
+                onToggleAutoUse = onToggleAutoUseWhisper
+            )
+
+            if (!whisperReady && !activeProvider.supportsAudioUpload) {
+                AiErrorBanner("Download Whisper Tiny above for offline subtitles, or tap the provider bar to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
             }
 
             when (subtitlesState) {
@@ -1600,7 +1951,7 @@ fun KrypticAiSubtitlesBottomSheet(
                     AiErrorBanner(subtitlesState.message)
                     Button(
                         onClick = onGenerateSubtitles,
-                        enabled = targetClipName != null && activeProvider.supportsAudioUpload,
+                        enabled = canRunSubtitles,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1615,7 +1966,7 @@ fun KrypticAiSubtitlesBottomSheet(
                 else -> {
                     Button(
                         onClick = onGenerateSubtitles,
-                        enabled = targetClipName != null && activeProvider.supportsAudioUpload,
+                        enabled = canRunSubtitles,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1625,9 +1976,171 @@ fun KrypticAiSubtitlesBottomSheet(
                         Icon(Icons.Rounded.ClosedCaption, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (cachedSrtInfo != null && !forceRetranscribe) "Load Saved Subtitles" else "Generate Subtitles",
+                            text = when {
+                                subtitleScope == AiSubtitleScope.ALL_SPEAKING_CLIPS && whisperReady -> "Generate Subtitles (Offline)"
+                                cachedSrtInfo != null && !forceRetranscribe -> "Load Saved Subtitles"
+                                else -> "Generate Subtitles"
+                            },
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun OfflineWhisperModelCard(
+    whisperState: OfflineWhisperState,
+    autoUseEnabled: Boolean,
+    enabled: Boolean,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleAutoUse: (Boolean) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            1.dp,
+            if (whisperState is OfflineWhisperState.Ready) StatusGreen.copy(alpha = 0.4f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("offline_whisper_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = when (whisperState) {
+                        is OfflineWhisperState.Ready -> Icons.Rounded.CheckCircle
+                        is OfflineWhisperState.Error -> Icons.Rounded.ErrorOutline
+                        else -> Icons.Rounded.Download
+                    },
+                    contentDescription = null,
+                    tint = when (whisperState) {
+                        is OfflineWhisperState.Ready -> StatusGreen
+                        is OfflineWhisperState.Error -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Offline Speech Model (Whisper Tiny)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    val subtitle = when (whisperState) {
+                        OfflineWhisperState.NotInstalled -> "Not downloaded · ~42 MB · Works offline & filters non-dialogue"
+                        is OfflineWhisperState.Downloading -> "${whisperState.currentFileLabel} · ${whisperState.bytesRead / (1024 * 1024)} / ${whisperState.totalBytes / (1024 * 1024)} MB"
+                        is OfflineWhisperState.Ready -> "Ready · ${whisperState.sizeBytes / (1024 * 1024)} MB on device · ${whisperState.variantLabel}"
+                        is OfflineWhisperState.Error -> whisperState.message
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (whisperState is OfflineWhisperState.Error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            when (whisperState) {
+                OfflineWhisperState.NotInstalled -> {
+                    OutlinedButton(
+                        onClick = onDownload,
+                        enabled = enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("whisper_download_button")
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Download (~42 MB)", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                is OfflineWhisperState.Downloading -> {
+                    LinearProgressIndicator(
+                        progress = { whisperState.progress.coerceIn(0f, 1f) },
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                    )
+                    OutlinedButton(
+                        onClick = onCancel,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("whisper_cancel_button")
+                    ) {
+                        Text("Cancel Download")
+                    }
+                }
+                is OfflineWhisperState.Ready -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Auto-use for non-dialogue filter & subtitles",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = autoUseEnabled,
+                            enabled = enabled,
+                            onCheckedChange = onToggleAutoUse,
+                            modifier = Modifier.testTag("whisper_auto_use_switch")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = onDelete,
+                            enabled = enabled,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("whisper_delete_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Delete Model", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                is OfflineWhisperState.Error -> {
+                    OutlinedButton(
+                        onClick = onDownload,
+                        enabled = enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("whisper_retry_button")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Retry Download", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

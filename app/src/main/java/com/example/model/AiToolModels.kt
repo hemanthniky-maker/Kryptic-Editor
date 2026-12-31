@@ -68,11 +68,25 @@ data class AiEditOperation(
     val speakerColors: Boolean? = null,
     val volume: Double? = null,
     val muted: Boolean? = null,
-    val duckUnderSpeech: Boolean? = null
+    val duckUnderSpeech: Boolean? = null,
+    // Extended NLE & multi-track fields
+    val targetTrack: String? = null,
+    val timelineStartSec: Double? = null,
+    val durationSec: Double? = null,
+    val muteBroll: Boolean? = null,
+    val jlFadeSec: Double? = null,
+    val reverse: Boolean? = null,
+    val normalizeAudio: Boolean? = null,
+    val targetDbfs: Double? = null,
+    val lowerThirdPreset: Boolean? = null,
+    val subtitleLabel: String? = null,
+    val applyFacePanKeyframes: Boolean? = null
 )
 
 data class AiToolExecutionResult(
     val project: EditorProject,
     val appliedCount: Int,
-    val summaryNotes: List<String> = emptyList()
+    val skippedCount: Int = 0,
+    val summaryNotes: List<String> = emptyList(),
+    val validationIssues: List<AiPlanValidationIssue> = emptyList()
 )

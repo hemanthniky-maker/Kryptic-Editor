@@ -185,7 +185,10 @@ data class AiProviderConfigEntry(
 
 data class AiProviderSettings(
     val selectedProvider: AiProvider = AiProvider.GEMINI,
-    val configs: Map<AiProvider, AiProviderConfigEntry> = defaultConfigs()
+    val configs: Map<AiProvider, AiProviderConfigEntry> = defaultConfigs(),
+    val autoUseOfflineWhisper: Boolean = true,
+    val customEditingRules: String = "",
+    val previewPlanBeforeApply: Boolean = false
 ) {
     fun entryFor(provider: AiProvider): AiProviderConfigEntry =
         configs[provider] ?: AiProviderConfigEntry(
@@ -361,6 +364,82 @@ data class CachedAiSrtInfo(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+@Serializable
+data class AiMediaClipDigest(
+    val clipId: String,
+    val displayName: String,
+    val timelineStartSec: Double,
+    val timelineEndSec: Double,
+    val durationSec: Double,
+    val hasAudio: Boolean,
+    val isMuted: Boolean = false,
+    val rmsDbfs: Double? = null,
+    val speechRangeCount: Int = 0,
+    val firstSpeechSec: Double? = null,
+    val transcriptSnippet: String = "",
+    val faceCount: Int = 0,
+    val primaryFaceX: Float = 0.5f,
+    val shotSummary: String = "",
+    val isDialogueClip: Boolean = false
+)
+
+sealed interface OfflineWhisperState {
+    data object NotInstalled : OfflineWhisperState
+    data class Downloading(
+        val progress: Float,
+        val bytesRead: Long,
+        val totalBytes: Long,
+        val currentFileLabel: String = "Whisper Tiny"
+    ) : OfflineWhisperState
+    data class Ready(
+        val sizeBytes: Long,
+        val variantLabel: String = "Whisper Tiny EN (INT8)"
+    ) : OfflineWhisperState
+    data class Error(val message: String) : OfflineWhisperState
+}
+
+enum class AiSubtitleScope(val label: String, val description: String) {
+    ALL_SPEAKING_CLIPS(
+        label = "All speaking clips",
+        description = "Skips silent & ambient B-roll automatically"
+    ),
+    SELECTED_CLIP_ONLY(
+        label = "Selected clip only",
+        description = "Subtitles only the active clip"
+    )
+}
+
+data class AiPlanValidationIssue(
+    val opIndex: Int,
+    val opName: String,
+    val reason: String,
+    val wasSkipped: Boolean = true
+)
+
+data class AiPendingPlanPreview(
+    val prompt: String,
+    val plan: AiEditPlan,
+    val analysis: AiMediaAnalysis,
+    val targetClipId: String,
+    val usePatchMode: Boolean,
+    val actionLines: List<String>,
+    val validationIssues: List<AiPlanValidationIssue> = emptyList(),
+    val musicCachePath: String? = null,
+    val musicUriString: String? = null,
+    val musicDisplayName: String? = null,
+    val musicDurationMs: Long = 0L
+)
+
+data class AiCopilotTurn(
+    val id: String,
+    val prompt: String,
+    val summary: String,
+    val appliedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val isError: Boolean = false
+)
+
 data class AiMediaAnalysis(
     val durationSec: Double,
     val width: Int,
@@ -381,7 +460,9 @@ data class AiMediaAnalysis(
     val pcmSampleRateHz: Int = 16_000,
     val videoPath: String? = null,
     val timelineSnapshotSummary: String? = null,
-    val isTimelineEdited: Boolean = false
+    val isTimelineEdited: Boolean = false,
+    val clipDigests: List<AiMediaClipDigest> = emptyList(),
+    val customEditingRules: String = ""
 )
 
 enum class AiMagicPreset(
@@ -392,17 +473,32 @@ enum class AiMagicPreset(
     VIRAL_REEL(
         label = "Viral 9:16",
         subtitle = "Cuts · Face track · Captions",
-        prompt = "Create a punchy vertical 9:16 reel with natural cuts removing dead air, face-centered framing, 2-4 word energetic captions for real spoken words, and teal_orange color grading."
+        prompt = "Create a punchy vertical 9:16 reel with natural cuts removing dead air, face-centered framing, alternating punch-in zooms, 2-4 word energetic captions for real spoken words, and teal_orange color grading."
+    ),
+    DOCUMENTARY(
+        label = "Documentary",
+        subtitle = "B-roll V2 · J/L fades · Level",
+        prompt = "Edit as a clean documentary sequence: keep interview A-roll on V1, move muted B-roll overlays to V2 with smooth J/L crossfades, add a crisp lower-third title for the speaker, normalize speech loudness, and keep natural film color."
     ),
     REMOVE_SILENCES(
-        label = "Clean Cuts",
-        subtitle = "Trim pauses · Natural 1.0×",
-        prompt = "Keep all active speech segments cleanly without mid-word chops, keep natural 1.0x speed, preserve framing around detected faces, and use no color filter."
+        label = "Talking Head",
+        subtitle = "Trim pauses · Cut retakes",
+        prompt = "Keep all active speech segments cleanly without mid-word chops, cut dead pauses and obvious failed retakes (keep the final clean take), use subtle 1.0x/1.14x punch-ins around key points, center on faces, and normalize audio."
+    ),
+    PODCAST(
+        label = "Podcast",
+        subtitle = "Multi-speaker · Clean audio",
+        prompt = "Cut as a clean multi-speaker podcast highlight: keep natural pacing at 1.0x, color-code speakers in subtitles, pan smoothly to the active speaker with face tracking, and normalize audio levels."
     ),
     BEAT_SYNC(
         label = "Beat Sync",
         subtitle = "Rhythmic cuts · Warm grade",
         prompt = "Cut a rhythmic montage aligned closely to the detected music beat timestamps with subtle speed variation (1.0x-1.25x), centered subject framing, warm_vintage color grading, and balanced musicVolume."
+    ),
+    AUDIO_CAPTIONS_CLEAN(
+        label = "Audio & Subs",
+        subtitle = "Normalize · Safe-zone subs",
+        prompt = "Keep existing cuts untouched (mode: patch). Normalize audio loudness across clips, soften start/end fades, and style subtitles cleanly inside the active safe zone with speaker colors."
     )
 }
 
@@ -416,6 +512,12 @@ sealed interface AiMagicEditState {
 sealed interface AiSubtitlesState {
     data object Idle : AiSubtitlesState
     data class Running(val progress: Float, val stage: String) : AiSubtitlesState
-    data class Completed(val cueCount: Int, val speakerCount: Int, val usedCache: Boolean) : AiSubtitlesState
+    data class Completed(
+        val cueCount: Int,
+        val speakerCount: Int,
+        val usedCache: Boolean,
+        val subtitledClipCount: Int = 1,
+        val skippedClipCount: Int = 0
+    ) : AiSubtitlesState
     data class Failed(val message: String) : AiSubtitlesState
 }

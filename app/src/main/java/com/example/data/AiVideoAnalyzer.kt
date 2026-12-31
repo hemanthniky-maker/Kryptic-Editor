@@ -14,8 +14,10 @@ import android.speech.SpeechRecognizer
 import android.util.Base64
 import com.example.model.AiCaptionPlan
 import com.example.model.AiMediaAnalysis
+import com.example.model.AiMediaClipDigest
 import com.example.model.AiProvider
 import com.example.model.DetectedFace
+import com.example.model.EditorClip
 import com.example.model.FaceSample
 import com.example.model.TimeRangeSec
 import com.google.mlkit.vision.common.InputImage
@@ -249,7 +251,11 @@ object AiVideoAnalyzer {
                         onSessionCreated = onSessionCreated
                     )
                     if (pcmForSpeech != null && pcmForSpeech.isNotEmpty()) {
-                        spokenTranscript = transcribeSpeechFromPcm(context, pcmForSpeech)
+                        spokenTranscript = transcribeSpeechFromPcm(
+                            context = context,
+                            pcmBytes = pcmForSpeech,
+                            speechRanges = speechRanges
+                        )
                     }
                 }
             }
@@ -307,6 +313,107 @@ object AiVideoAnalyzer {
         }
     }
 
+    suspend fun extractMonoPcmForClip(
+        context: Context,
+        videoPath: String,
+        durationMs: Long,
+        onSessionCreated: (Long) -> Unit = {}
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val tempDir = File(context.cacheDir, "ai_pcm_${UUID.randomUUID().toString().take(8)}")
+        tempDir.mkdirs()
+        try {
+            val maxSec = min(MAX_PCM_SECONDS, max(1, ceil(durationMs.coerceAtLeast(300L) / 1000.0).toInt()))
+            extractMonoPcmBytes(videoPath, tempDir, maxSec, onSessionCreated)
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    /**
+     * Scans all clips on the timeline (reusing cached SRT, loudness, and face data) so the AI
+     * Director sees the whole multi-clip project (A-roll vs B-roll, RMS loudness, late dialogue,
+     * face counts, and transcript snippets) in a single compact digest.
+     */
+    suspend fun buildProjectMediaDigest(
+        context: Context,
+        clips: List<EditorClip>,
+        onSessionCreated: (Long) -> Unit = {},
+        onProgress: (Float, String) -> Unit = { _, _ -> }
+    ): List<AiMediaClipDigest> = withContext(Dispatchers.IO) {
+        if (clips.isEmpty()) return@withContext emptyList()
+        val sorted = clips.sortedBy { it.timelineStartMs }
+        sorted.mapIndexed { idx, clip ->
+            coroutineContext.ensureActive()
+            onProgress(
+                ((idx.toFloat()) / sorted.size.toFloat()).coerceIn(0f, 1f),
+                "Scanning clip ${idx + 1}/${sorted.size}: ${clip.displayName.take(18)}…"
+            )
+            if (clip.isImage) {
+                return@mapIndexed AiMediaClipDigest(
+                    clipId = clip.id,
+                    displayName = clip.displayName,
+                    timelineStartSec = round2(clip.timelineStartMs / 1000.0),
+                    timelineEndSec = round2(clip.timelineEndMs / 1000.0),
+                    durationSec = round2(clip.effectiveDurationMs / 1000.0),
+                    hasAudio = false,
+                    isMuted = true,
+                    shotSummary = "Still image"
+                )
+            }
+            val sig = AiTranscriptCache.computeMediaSignature(clip.effectivePlaybackPath, clip.sourceDurationMs)
+            val cachedSrt = AiTranscriptCache.loadCachedSrtBySignature(context, sig)
+            var features = AiTranscriptCache.loadCachedMediaFeatures(context, sig)
+            if (features == null && clip.hasAudio) {
+                val pcm = extractMonoPcmForClip(context, clip.effectivePlaybackPath, clip.sourceDurationMs, onSessionCreated)
+                if (pcm != null && pcm.isNotEmpty()) {
+                    val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
+                    val fineSpeech = extractFineSpeechWindows(pcm, PCM_SAMPLE_RATE)
+                    val tmpAnalysis = AiMediaAnalysis(
+                        durationSec = clip.sourceDurationMs / 1000.0,
+                        width = clip.width.coerceAtLeast(240),
+                        height = clip.height.coerceAtLeast(240),
+                        hasAudio = clip.hasAudio,
+                        silenceRanges = emptyList(),
+                        speechRanges = fineSpeech,
+                        beatTimestampsSec = emptyList(),
+                        faceSamples = emptyList(),
+                        fineSpeechWindows = fineSpeech
+                    )
+                    AiTranscriptCache.saveCachedMediaFeatures(
+                        context = context,
+                        signature = sig,
+                        analysis = tmpAnalysis,
+                        rmsDbfs = rmsDb
+                    )
+                    features = AiTranscriptCache.loadCachedMediaFeatures(context, sig)
+                }
+            }
+            val speechRanges = features?.speechRanges?.ifEmpty { features.fineSpeechWindows } ?: emptyList()
+            val primaryFaceSample = features?.faceSamples?.maxByOrNull { it.faces.size }
+            val hasSpeechFromSrt = (cachedSrt?.cues?.isNotEmpty() == true)
+            val isLikelyDialogue = hasSpeechFromSrt ||
+                (features?.isNonDialogue != true && clip.hasAudio && !clip.muted && speechRanges.isNotEmpty() && (features?.rmsDbfs ?: -20.0) > -42.0)
+
+            AiMediaClipDigest(
+                clipId = clip.id,
+                displayName = clip.displayName,
+                timelineStartSec = round2(clip.timelineStartMs / 1000.0),
+                timelineEndSec = round2(clip.timelineEndMs / 1000.0),
+                durationSec = round2(clip.effectiveDurationMs / 1000.0),
+                hasAudio = clip.hasAudio,
+                isMuted = clip.muted,
+                rmsDbfs = features?.rmsDbfs?.let { round2(it) },
+                speechRangeCount = speechRanges.size,
+                firstSpeechSec = speechRanges.minByOrNull { it.startSec }?.startSec?.let { round2(it) },
+                transcriptSnippet = cachedSrt?.cues?.take(3)?.joinToString(" ") { it.text }?.take(140).orEmpty(),
+                faceCount = primaryFaceSample?.faces?.size ?: 0,
+                primaryFaceX = primaryFaceSample?.centerX ?: 0.5f,
+                shotSummary = features?.shotSummary.orEmpty(),
+                isDialogueClip = isLikelyDialogue
+            )
+        }
+    }
+
     private suspend fun extractMonoPcmBytes(
         videoPath: String,
         tempDir: File,
@@ -340,16 +447,26 @@ object AiVideoAnalyzer {
 
     /**
      * Streams 16kHz 16-bit mono PCM bytes through Android 13+ EXTRA_AUDIO_SOURCE pipe
-     * without requiring microphone permissions. Returns null cleanly when unsupported.
+     * without requiring microphone permissions. Seeks into active speech windows so
+     * late-onset dialogue (0:10+) is captured cleanly. Returns null cleanly when unsupported.
      */
     private suspend fun transcribeSpeechFromPcm(
         context: Context,
-        pcmBytes: ByteArray
+        pcmBytes: ByteArray,
+        speechRanges: List<TimeRangeSec> = emptyList()
     ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || pcmBytes.isEmpty()) {
             return null
         }
-        return withTimeoutOrNull(10_000L) {
+        val (slicedPcm, _) = WhisperAudioFrontend.slicePcmForSpeechRanges(
+            pcmBytes = pcmBytes,
+            speechRanges = speechRanges,
+            sampleRateHz = PCM_SAMPLE_RATE,
+            maxDurationSec = 45.0
+        )
+        if (slicedPcm.isEmpty()) return null
+
+        return withTimeoutOrNull(12_000L) {
             withContext(Dispatchers.Main) {
                 val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
                     ?: return@withContext null
@@ -372,12 +489,10 @@ object AiVideoAnalyzer {
                     return@withContext null
                 }
 
-                // Limit stream to first 45 seconds so SpeechRecognizer finishes briskly
-                val maxBytes = min(pcmBytes.size, PCM_SAMPLE_RATE * 2 * 45)
                 val writerJob = launch(Dispatchers.IO) {
                     runCatching {
                         ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
-                            out.write(pcmBytes, 0, maxBytes)
+                            out.write(slicedPcm, 0, slicedPcm.size)
                             out.flush()
                         }
                     }

@@ -3,6 +3,7 @@ package com.example.data
 import com.example.model.AiCaptionPlan
 import com.example.model.AiEditOperation
 import com.example.model.AiEditPlan
+import com.example.model.AiMediaClipDigest
 import com.example.model.AiToolExecutionResult
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
@@ -17,6 +18,7 @@ import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
+import com.example.model.FaceSample
 import com.example.model.HslBandShift
 import com.example.model.Keyframe
 import com.example.model.SafeZonePreset
@@ -25,38 +27,59 @@ import com.example.util.SubtitleHighlightUtil
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToLong
 
 object AiToolExecutor {
 
     fun buildTimelineSnapshotSummary(
         project: EditorProject,
-        safeZonePreset: SafeZonePreset = SafeZonePreset.OFF
+        safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
+        clipDigests: List<AiMediaClipDigest> = emptyList()
     ): String = buildString {
         val totalSec = (project.totalDurationMs / 1000.0).coerceAtLeast(0.0)
+        val trackLookup = project.tracks.associateBy { it.id }
+        val digestLookup = clipDigests.associateBy { it.clipId }
         appendLine("CURRENT TIMELINE SNAPSHOT:")
         appendLine(
             "Project aspect=${project.aspectRatio.label}, totalDuration=${fmt2(totalSec)}s, activeSafeZone=${safeZonePreset.label}, clips=${project.clips.size}, audioTracks=${project.audioTracks.size}, texts=${project.textOverlays.count { !it.isSubtitle }}, subtitles=${project.textOverlays.count { it.isSubtitle }}"
         )
+        val lockedTracks = project.tracks.filter { it.locked }
+        if (lockedTracks.isNotEmpty()) {
+            appendLine("LOCKED TRACKS (do NOT edit): ${lockedTracks.joinToString(", ") { "${it.name}(${it.type.name})" }}")
+        }
         if (project.clips.isNotEmpty()) {
-            appendLine("CLIPS (index | id | timeline | srcTrim | speed | scale | transition | color):")
+            appendLine("CLIPS (index | id | track | name | timeline | srcTrim | speed | scale | audio | trans | color | digest):")
             project.clips.sortedBy { it.timelineStartMs }.forEachIndexed { idx, c ->
                 val tStart = fmt2(c.timelineStartMs / 1000.0)
                 val tEnd = fmt2(c.timelineEndMs / 1000.0)
                 val sStart = fmt2(c.trimStartMs / 1000.0)
                 val sEnd = fmt2(c.trimEndMs / 1000.0)
+                val trackInfo = trackLookup[c.trackId]
+                val trackLabel = (trackInfo?.name ?: "V1") + if (trackInfo?.locked == true) "[LOCKED]" else ""
+                val digest = digestLookup[c.id]
+                val digestTag = if (digest != null) {
+                    val role = if (digest.isDialogueClip) "dialogue" else "b-roll/ambient"
+                    val rms = digest.rmsDbfs?.let { " rms=${fmt2(it)}dB" }.orEmpty()
+                    val firstSp = digest.firstSpeechSec?.let { " speech@${fmt2(it)}s" }.orEmpty()
+                    val faces = if (digest.faceCount > 0) " faces=${digest.faceCount}" else ""
+                    val snip = digest.transcriptSnippet.takeIf { it.isNotBlank() }?.let { " \"\"\"${it.take(80)}\"\"\"" }.orEmpty()
+                    "[$role$rms$firstSp$faces$snip]"
+                } else ""
                 appendLine(
-                    "  [$idx] id=${c.id} | ${tStart}-${tEnd}s | src=${sStart}-${sEnd}s | spd=${fmt2(c.speed.toDouble())}x | scale=${fmt2(c.scale.toDouble())} | trans=${c.transitionInType.name.lowercase(Locale.US)} | color=${c.colorGrade.presetName}"
+                    "  [$idx] id=${c.id} | $trackLabel | ${c.displayName} | ${tStart}-${tEnd}s | src=${sStart}-${sEnd}s | spd=${fmt2(c.speed.toDouble())}x | scale=${fmt2(c.scale.toDouble())} | audio=${c.hasAudio}${if (c.muted) "(muted)" else ""} | trans=${c.transitionInType.name.lowercase(Locale.US)} | color=${c.colorGrade.presetName} $digestTag"
                 )
             }
         }
         if (project.audioTracks.isNotEmpty()) {
-            appendLine("AUDIO CLIPS (index | id | name | timeline | vol | muted | duck):")
+            appendLine("AUDIO CLIPS (index | id | track | name | timeline | vol | muted | duck):")
             project.audioTracks.sortedBy { it.startOffsetMs }.forEachIndexed { idx, a ->
                 val aStart = fmt2(a.startOffsetMs / 1000.0)
                 val aEnd = fmt2(a.timelineEndMs / 1000.0)
+                val trk = trackLookup[a.trackId]
+                val trkLabel = (trk?.name ?: "A1") + if (trk?.locked == true) "[LOCKED]" else ""
                 appendLine(
-                    "  [$idx] id=${a.id} | ${a.displayName} | ${aStart}-${aEnd}s | vol=${fmt2(a.volume.toDouble())} | muted=${a.muted} | duck=${a.duckUnderSpeech}"
+                    "  [$idx] id=${a.id} | $trkLabel | ${a.displayName} | ${aStart}-${aEnd}s | vol=${fmt2(a.volume.toDouble())} | muted=${a.muted} | duck=${a.duckUnderSpeech}"
                 )
             }
         }
@@ -100,12 +123,17 @@ object AiToolExecutor {
         musicCachePath: String? = null,
         musicUriString: String? = null,
         musicDisplayName: String? = null,
-        musicDurationMs: Long = 0L
+        musicDurationMs: Long = 0L,
+        clipDigests: List<AiMediaClipDigest> = emptyList(),
+        faceSamples: List<FaceSample> = emptyList()
     ): AiToolExecutionResult {
         var project = baseProject.ensureTracksAndClamp()
+        val validation = AiPlanValidator.validate(project, operations, safeZonePreset)
         var applied = 0
+        val skipped = validation.issues.count { it.wasSkipped }
         val notes = mutableListOf<String>()
         var fallbackSubsInserted = false
+        val digestByClipId = clipDigests.associateBy { it.clipId }
 
         fun materializeFallbackSubtitlesIfNeeded() {
             if (!fallbackSubsInserted &&
@@ -132,7 +160,7 @@ object AiToolExecutor {
             }
         }
 
-        for (op in operations) {
+        for (op in validation.validOps) {
             val kind = op.op.trim().lowercase(Locale.US)
             when (kind) {
                 "set_aspect_ratio" -> {
@@ -466,17 +494,24 @@ object AiToolExecutor {
                 "add_text" -> {
                     val txt = op.text?.trim().orEmpty()
                     if (txt.isNotEmpty()) {
+                        val isLowerThird = op.lowerThirdPreset == true
                         val totalMs = project.totalDurationMs.coerceAtLeast(1_000L)
-                        val startMs = ((op.startSec ?: 0.0) * 1000.0).roundToLong().coerceIn(0L, totalMs - 250L)
-                        val endMs = ((op.endSec ?: ((startMs + 3000L) / 1000.0)) * 1000.0).roundToLong()
+                        val startMs = ((op.startSec ?: if (isLowerThird) 0.5 else 0.0) * 1000.0).roundToLong().coerceIn(0L, totalMs - 250L)
+                        val defaultEnd = (startMs + if (isLowerThird) 3800L else 3000L) / 1000.0
+                        val endMs = ((op.endSec ?: defaultEnd) * 1000.0).roundToLong()
                             .coerceIn(startMs + 250L, totalMs)
-                        val rawX = (op.normalizedX ?: 0.5).toFloat()
-                        val rawY = (op.normalizedY ?: 0.24).toFloat()
+                        val rawX = (op.normalizedX ?: if (isLowerThird) 0.28 else 0.5).toFloat()
+                        val rawY = (op.normalizedY ?: if (isLowerThird) 0.68 else 0.24).toFloat()
                         val (safeX, safeY) = clampNormalizedInsideSafeZone(rawX, rawY, safeZonePreset)
-                        val fontKey = AiTimelineBuilder.mapCaptionFont(op.fontKey ?: "montserrat")
-                        val anim = TextAnimationStyle.fromId(op.animationStyle)
+                        val fontKey = AiTimelineBuilder.mapCaptionFont(op.fontKey ?: if (isLowerThird) "poppins" else "montserrat")
+                        val anim = TextAnimationStyle.fromId(op.animationStyle ?: if (isLowerThird) "slide_up" else "pop")
                         val textColor = parseColorHex(op.colorHex) ?: 0xFFFFFFFFL
                         val pillColor = parseColorHex(op.pillColorHex) ?: 0xFF08080AL
+                        val combinedText = if (isLowerThird && !op.subtitleLabel.isNullOrBlank()) {
+                            "$txt\n${op.subtitleLabel.trim()}"
+                        } else {
+                            txt
+                        }
 
                         val workingTracks = project.tracks.toMutableList()
                         val textTrackId = workingTracks.firstOrNull {
@@ -492,19 +527,19 @@ object AiToolExecutor {
                         }
                         val ov = EditorTextOverlay(
                             trackId = textTrackId,
-                            text = txt.take(140),
+                            text = combinedText.take(140),
                             startMs = startMs,
                             endMs = endMs,
                             normalizedX = safeX,
                             normalizedY = safeY,
                             scale = op.scale?.toFloat()?.coerceIn(0.4f, 3.0f) ?: 1f,
                             rotationDeg = op.rotationDeg?.toFloat()?.coerceIn(-180f, 180f) ?: 0f,
-                            fontSizeSp = op.fontSizeSp?.toFloat()?.coerceIn(10f, 64f) ?: 26f,
+                            fontSizeSp = op.fontSizeSp?.toFloat()?.coerceIn(10f, 64f) ?: if (isLowerThird) 19f else 26f,
                             fontKey = fontKey,
                             colorHex = textColor,
                             hasBackgroundPill = op.hasBackgroundPill ?: true,
                             pillColorHex = pillColor,
-                            pillOpacity = op.pillOpacity?.toFloat()?.coerceIn(0f, 1f) ?: 0.75f,
+                            pillOpacity = op.pillOpacity?.toFloat()?.coerceIn(0f, 1f) ?: if (isLowerThird) 0.85f else 0.75f,
                             isSubtitle = false,
                             opacity = op.opacity?.toFloat()?.coerceIn(0f, 1f) ?: 1f,
                             animationStyle = anim
@@ -514,7 +549,7 @@ object AiToolExecutor {
                             textOverlays = (project.textOverlays + ov).sortedBy { it.startMs }
                         )
                         applied++
-                        notes += "added text"
+                        notes += if (isLowerThird) "added lower-third" else "added text"
                     }
                 }
                 "update_text" -> {
@@ -673,15 +708,239 @@ object AiToolExecutor {
                             val clipIds = audioClips.map { it.id }.toSet()
                             project = project.copy(
                                 clips = project.clips.map { c ->
-                                    if (c.id !in clipIds) c else c.copy(
-                                        volume = newVol ?: c.volume,
-                                        muted = op.muted ?: c.muted,
-                                        fadeInMs = newFadeIn ?: c.fadeInMs,
-                                        fadeOutMs = newFadeOut ?: c.fadeOutMs
-                                    )
+                                    if (c.id !in clipIds) c else {
+                                        val resolvedVol = if (op.normalizeAudio == true) {
+                                            computeNormalizedGain(digestByClipId[c.id]?.rmsDbfs, op.targetDbfs ?: -16.0)
+                                        } else {
+                                            newVol ?: c.volume
+                                        }
+                                        c.copy(
+                                            volume = resolvedVol,
+                                            muted = op.muted ?: c.muted,
+                                            fadeInMs = newFadeIn ?: c.fadeInMs,
+                                            fadeOutMs = newFadeOut ?: c.fadeOutMs
+                                        )
+                                    }
                                 }
                             )
                             applied++
+                            if (op.normalizeAudio == true) notes += "normalized audio"
+                        }
+                    }
+                }
+                "normalize_audio" -> {
+                    val targetDb = (op.targetDbfs ?: -16.0).coerceIn(-30.0, -6.0)
+                    val targets = resolveTargetClipsOrAll(project, op.clipId, op.clipIndex).filter { it.hasAudio && !it.muted }
+                    if (targets.isNotEmpty()) {
+                        val targetIds = targets.map { it.id }.toSet()
+                        project = project.copy(
+                            clips = project.clips.map { c ->
+                                if (c.id !in targetIds) c else {
+                                    val gain = computeNormalizedGain(digestByClipId[c.id]?.rmsDbfs, targetDb)
+                                    c.copy(volume = gain)
+                                }
+                            }
+                        )
+                        applied++
+                        notes += "normalized audio"
+                    }
+                }
+                "place_broll", "move_to_track" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null) {
+                        val requestedTrackName = op.targetTrack?.trim()?.uppercase(Locale.US)
+                            ?: if (kind == "place_broll") "V2" else "V2"
+                        val (nextTracks, destTrackId) = ensureVideoTrackByName(project.tracks, requestedTrackName)
+                        val oldTrackId = target.trackId
+                        val startMs = ((op.timelineStartSec ?: op.startSec ?: (target.timelineStartMs / 1000.0)) * 1000.0)
+                            .roundToLong()
+                            .coerceAtLeast(0L)
+                        val fadeMs = if (kind == "place_broll") {
+                            ((op.jlFadeSec ?: 0.25).coerceIn(0.0, 1.5) * 1000.0).roundToLong()
+                        } else {
+                            target.fadeInMs
+                        }
+                        val nextMuted = if (kind == "place_broll") (op.muteBroll ?: true) else (op.muted ?: target.muted)
+                        val movedClip = target.copy(
+                            trackId = destTrackId,
+                            timelineStartMs = startMs,
+                            muted = nextMuted,
+                            fadeInMs = fadeMs,
+                            fadeOutMs = if (kind == "place_broll") fadeMs else target.fadeOutMs
+                        )
+                        project = project.copy(
+                            tracks = nextTracks,
+                            clips = project.clips.map { if (it.id == target.id) movedClip else it }
+                        )
+                        if (kind == "place_broll" && oldTrackId != destTrackId) {
+                            project = packVideoTrack(project, oldTrackId)
+                        }
+                        applied++
+                        notes += if (kind == "place_broll") "placed B-roll on $requestedTrackName" else "moved clip to $requestedTrackName"
+                    }
+                }
+                "duplicate_clip" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null) {
+                        val insertStartMs = op.timelineStartSec?.let { (it * 1000.0).roundToLong().coerceAtLeast(0L) }
+                            ?: target.timelineEndMs
+                        val dup = target.copy(
+                            id = UUID.randomUUID().toString(),
+                            timelineStartMs = insertStartMs,
+                            linkGroupId = null
+                        )
+                        project = project.copy(clips = project.clips + dup)
+                        if (op.timelineStartSec == null) {
+                            project = packVideoTrack(project, target.trackId)
+                        }
+                        applied++
+                        notes += "duplicated clip"
+                    }
+                }
+                "close_gaps" -> {
+                    val req = op.targetTrack?.trim()
+                    val trackIds = if (req.isNullOrBlank() || req.equals("all", true)) {
+                        project.clips.map { it.trackId }.distinct()
+                    } else {
+                        project.tracks.filter {
+                            it.type == EditorTrackType.VIDEO && (it.id == req || it.name.equals(req, true))
+                        }.map { it.id }.ifEmpty { listOf(EditorClip.DEFAULT_VIDEO_TRACK_ID) }
+                    }
+                    trackIds.forEach { tid -> project = packVideoTrack(project, tid) }
+                    applied++
+                    notes += "closed gaps"
+                }
+                "reverse_clip" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null && !target.isImage) {
+                        val nextRev = op.reverse ?: !target.isReversed
+                        project = project.copy(
+                            clips = project.clips.map { if (it.id == target.id) it.copy(isReversed = nextRev) else it }
+                        )
+                        applied++
+                        notes += if (nextRev) "reversed clip" else "un-reversed clip"
+                    }
+                }
+                "detach_audio" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null && target.hasAudio && !target.isImage) {
+                        val linkId = target.linkGroupId ?: UUID.randomUUID().toString()
+                        val alreadyDetached = project.audioTracks.any { it.linkGroupId == linkId }
+                        if (!alreadyDetached) {
+                            val audTrackId = project.tracks.firstOrNull { it.type == EditorTrackType.AUDIO }?.id
+                                ?: EditorAudioTrack.DEFAULT_AUDIO_TRACK_ID
+                            val detached = EditorAudioTrack(
+                                trackId = audTrackId,
+                                sourceUriString = target.sourceUriString,
+                                cachePath = target.cachePath,
+                                displayName = "${target.displayName} (Audio)",
+                                durationMs = target.sourceDurationMs,
+                                trimStartMs = target.trimStartMs,
+                                trimEndMs = target.trimEndMs,
+                                startOffsetMs = target.timelineStartMs,
+                                speed = target.speed,
+                                volume = target.volume,
+                                muted = target.muted,
+                                fadeInMs = target.fadeInMs,
+                                fadeOutMs = target.fadeOutMs,
+                                linkGroupId = linkId
+                            )
+                            project = project.copy(
+                                clips = project.clips.map {
+                                    if (it.id == target.id) it.copy(muted = true, linkGroupId = linkId) else it
+                                },
+                                audioTracks = project.audioTracks + detached
+                            )
+                            applied++
+                            notes += "detached audio"
+                        }
+                    }
+                }
+                "place_audio_sfx" -> {
+                    val targetAud = op.audioId?.let { id -> project.audioTracks.firstOrNull { it.id == id } }
+                        ?: project.audioTracks.lastOrNull()
+                    if (targetAud != null) {
+                        val trackName = op.targetTrack?.trim()?.uppercase(Locale.US) ?: "A2"
+                        val (nextTracks, destTrackId) = ensureAudioTrackByName(project.tracks, trackName)
+                        val startMs = ((op.timelineStartSec ?: (targetAud.startOffsetMs / 1000.0)) * 1000.0)
+                            .roundToLong()
+                            .coerceAtLeast(0L)
+                        val nextVol = op.volume?.toFloat()?.coerceIn(0f, 2f) ?: targetAud.volume
+                        val nextFadeIn = op.fadeInSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() } ?: targetAud.fadeInMs
+                        val nextFadeOut = op.fadeOutSec?.let { (it.coerceIn(0.0, 2.0) * 1000.0).roundToLong() } ?: targetAud.fadeOutMs
+                        project = project.copy(
+                            tracks = nextTracks,
+                            audioTracks = project.audioTracks.map {
+                                if (it.id != targetAud.id) it else it.copy(
+                                    trackId = destTrackId,
+                                    startOffsetMs = startMs,
+                                    volume = nextVol,
+                                    fadeInMs = nextFadeIn,
+                                    fadeOutMs = nextFadeOut
+                                )
+                            }
+                        )
+                        applied++
+                        notes += "placed SFX on $trackName"
+                    }
+                }
+                "freeze_frame" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null && !target.isImage) {
+                        val holdMs = ((op.durationSec ?: 2.0).coerceIn(0.5, 10.0) * 1000.0).roundToLong()
+                        val atMs = ((op.atTimelineSec ?: (target.timelineStartMs / 1000.0)) * 1000.0)
+                            .roundToLong()
+                            .coerceIn(target.timelineStartMs, target.timelineEndMs)
+                        val freezeClip = target.copy(
+                            id = UUID.randomUUID().toString(),
+                            displayName = "${target.displayName} (Freeze)",
+                            isImage = true,
+                            hasAudio = false,
+                            muted = true,
+                            sourceDurationMs = holdMs,
+                            trimStartMs = 0L,
+                            trimEndMs = holdMs,
+                            timelineStartMs = atMs,
+                            speed = 1f,
+                            linkGroupId = null,
+                            transitionInType = EditorTransitionType.NONE
+                        )
+                        project = project.copy(clips = project.clips + freezeClip)
+                        project = packVideoTrack(project, target.trackId)
+                        applied++
+                        notes += "added freeze frame"
+                    }
+                }
+                "apply_face_pan" -> {
+                    val target = resolveTargetClip(project, op.clipId, op.clipIndex)
+                    if (target != null && faceSamples.isNotEmpty()) {
+                        val stageRatio = project.aspectRatio.ratio ?: (9f / 16f)
+                        val stageW = stageRatio * 1080f
+                        val stageH = 1080f
+                        val zoomScale = target.scale.coerceAtLeast(1.08f)
+                        val bounds = target.copy(scale = zoomScale).computeCoverAndPanBounds(stageW, stageH, zoomScale)
+                        val maxPan = bounds.maxOffsetX.coerceAtLeast(0.12f)
+                        val startSrcSec = target.trimStartMs / 1000.0
+                        val endSrcSec = target.trimEndMs / 1000.0
+                        val inClipSamples = faceSamples.filter { it.timeSec in startSrcSec..endSrcSec }
+                        val chosen = if (inClipSamples.isNotEmpty()) inClipSamples else faceSamples.take(4)
+                        val step = (chosen.size / 6).coerceAtLeast(1)
+                        val kfs = chosen.filterIndexed { i, _ -> i % step == 0 || i == chosen.lastIndex }.map { s ->
+                            val offsetSec = ((s.timeSec - startSrcSec) / target.speed.toDouble())
+                                .coerceIn(0.0, (target.effectiveDurationMs / 1000.0).coerceAtLeast(0.25))
+                            val targetPanX = ((0.5f - s.centerX) * 1.4f).coerceIn(-maxPan, maxPan)
+                            Keyframe(timeOffsetSec = offsetSec, value = targetPanX, easing = EasingType.EASE_IN_OUT)
+                        }
+                        if (kfs.isNotEmpty()) {
+                            val nextMap = target.keyframes.toMutableMap()
+                            nextMap[AnimatableProperty.POSITION_X] = kfs.sortedBy { it.timeOffsetSec }
+                            project = project.copy(
+                                clips = project.clips.map {
+                                    if (it.id == target.id) it.copy(scale = zoomScale, keyframes = nextMap) else it
+                                }
+                            )
+                            applied++
+                            notes += "added face-pan keyframes"
                         }
                     }
                 }
@@ -730,7 +989,44 @@ object AiToolExecutor {
         }
 
         project = project.copy(updatedAtMs = System.currentTimeMillis()).ensureTracksAndClamp()
-        return AiToolExecutionResult(project = project, appliedCount = applied, summaryNotes = notes.distinct())
+        return AiToolExecutionResult(
+            project = project,
+            appliedCount = applied,
+            skippedCount = skipped,
+            summaryNotes = notes.distinct(),
+            validationIssues = validation.issues
+        )
+    }
+
+    /**
+     * LGPL-safe RMS loudness leveling: maps measured dBFS to a safe linear gain multiplier [0.35, 2.0].
+     * Never requires GPL-only FFmpeg loudnorm libraries.
+     */
+    internal fun computeNormalizedGain(measuredRmsDbfs: Double?, targetDbfs: Double = -16.0): Float {
+        if (measuredRmsDbfs == null || !measuredRmsDbfs.isFinite() || measuredRmsDbfs <= -60.0) {
+            return 1.0f
+        }
+        val deltaDb = (targetDbfs - measuredRmsDbfs).coerceIn(-9.0, 6.0)
+        val linear = 10.0.pow(deltaDb / 20.0)
+        return linear.toFloat().coerceIn(0.35f, 2.0f)
+    }
+
+    private fun ensureVideoTrackByName(tracks: List<EditorTrack>, name: String): Pair<List<EditorTrack>, String> {
+        val existing = tracks.firstOrNull { it.type == EditorTrackType.VIDEO && it.name.equals(name, ignoreCase = true) }
+        if (existing != null) return tracks to existing.id
+        val nextOrder = (tracks.filter { it.type == EditorTrackType.VIDEO }.maxOfOrNull { it.orderIndex } ?: 0) + 1
+        val newId = "track_v_${name.lowercase(Locale.US)}_${UUID.randomUUID().toString().take(4)}"
+        val created = EditorTrack(id = newId, type = EditorTrackType.VIDEO, name = name, orderIndex = nextOrder)
+        return (tracks + created) to newId
+    }
+
+    private fun ensureAudioTrackByName(tracks: List<EditorTrack>, name: String): Pair<List<EditorTrack>, String> {
+        val existing = tracks.firstOrNull { it.type == EditorTrackType.AUDIO && it.name.equals(name, ignoreCase = true) }
+        if (existing != null) return tracks to existing.id
+        val nextOrder = (tracks.filter { it.type == EditorTrackType.AUDIO }.maxOfOrNull { it.orderIndex } ?: 0) + 1
+        val newId = "track_a_${name.lowercase(Locale.US)}_${UUID.randomUUID().toString().take(4)}"
+        val created = EditorTrack(id = newId, type = EditorTrackType.AUDIO, name = name, orderIndex = nextOrder)
+        return (tracks + created) to newId
     }
 
     internal fun clampNormalizedInsideSafeZone(

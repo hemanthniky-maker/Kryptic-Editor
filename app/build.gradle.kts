@@ -166,6 +166,7 @@ dependencies {
   implementation(libs.mlkit.face.detection)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.onnxruntime.android)
   // implementation(libs.play.services.auth)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)

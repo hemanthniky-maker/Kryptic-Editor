@@ -26,7 +26,10 @@ data class CachedMediaFeatures(
     val speechRanges: List<TimeRangeSec> = emptyList(),
     val fineSpeechWindows: List<TimeRangeSec> = emptyList(),
     val beatTimestampsSec: List<Double> = emptyList(),
-    val faceSamples: List<FaceSample> = emptyList()
+    val faceSamples: List<FaceSample> = emptyList(),
+    val rmsDbfs: Double? = null,
+    val isNonDialogue: Boolean? = null,
+    val shotSummary: String? = null
 )
 
 data class CachedTranscriptData(
@@ -175,8 +178,12 @@ object AiTranscriptCache {
     fun saveCachedMediaFeatures(
         context: Context,
         signature: String,
-        analysis: AiMediaAnalysis
+        analysis: AiMediaAnalysis,
+        rmsDbfs: Double? = null,
+        isNonDialogue: Boolean? = null,
+        shotSummary: String? = null
     ) {
+        val existing = loadCachedMediaFeatures(context, signature)
         val payload = CachedMediaFeatures(
             mediaSignature = signature,
             width = analysis.width,
@@ -187,11 +194,40 @@ object AiTranscriptCache {
             speechRanges = analysis.speechRanges,
             fineSpeechWindows = analysis.fineSpeechWindows,
             beatTimestampsSec = analysis.beatTimestampsSec,
-            faceSamples = analysis.faceSamples
+            faceSamples = analysis.faceSamples,
+            rmsDbfs = rmsDbfs ?: existing?.rmsDbfs,
+            isNonDialogue = isNonDialogue ?: existing?.isNonDialogue,
+            shotSummary = shotSummary ?: existing?.shotSummary
         )
         runCatching {
             featuresFileFor(context, signature).writeText(
                 jsonCodec.encodeToString(CachedMediaFeatures.serializer(), payload),
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    fun markNonDialogueClip(context: Context, signature: String, isNonDialogue: Boolean) {
+        val existing = loadCachedMediaFeatures(context, signature) ?: return
+        runCatching {
+            featuresFileFor(context, signature).writeText(
+                jsonCodec.encodeToString(
+                    CachedMediaFeatures.serializer(),
+                    existing.copy(isNonDialogue = isNonDialogue)
+                ),
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    fun saveCachedShotSummary(context: Context, signature: String, summary: String) {
+        val existing = loadCachedMediaFeatures(context, signature) ?: return
+        runCatching {
+            featuresFileFor(context, signature).writeText(
+                jsonCodec.encodeToString(
+                    CachedMediaFeatures.serializer(),
+                    existing.copy(shotSummary = summary.take(240))
+                ),
                 Charsets.UTF_8
             )
         }

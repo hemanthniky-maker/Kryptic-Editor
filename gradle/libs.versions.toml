@@ -58,6 +58,7 @@ jsch = "2.28.10"
 smbj = "0.15.0"
 kotlinxSerializationJson = "1.8.1"
 mlkitFaceDetection = "16.1.7"
+onnxruntimeAndroid = "1.23.2"
 
 
 [libraries]
@@ -134,6 +135,7 @@ jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
 smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntimeAndroid" }
 
 
 [plugins]

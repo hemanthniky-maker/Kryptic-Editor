@@ -908,7 +908,11 @@ data class EditorUiState(
     val safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
     val isScrubbing: Boolean = false,
     val previewProxyPaths: Map<String, String> = emptyMap(),
-    val discoveredModelsMap: Map<AiProvider, List<String>> = emptyMap()
+    val discoveredModelsMap: Map<AiProvider, List<String>> = emptyMap(),
+    val offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    val aiSubtitleScope: AiSubtitleScope = AiSubtitleScope.ALL_SPEAKING_CLIPS,
+    val aiCopilotHistory: List<AiCopilotTurn> = emptyList(),
+    val aiPendingPlanPreview: AiPendingPlanPreview? = null
 ) {
     val isAiBusy: Boolean
         get() = aiMagicState is AiMagicEditState.Running || aiSubtitlesState is AiSubtitlesState.Running

@@ -21,6 +21,7 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
+import com.example.data.AiPlanValidator
 import com.example.data.AiTimelineBuilder
 import com.example.data.AiToolExecutor
 import com.example.data.AiTranscriptCache
@@ -30,14 +31,18 @@ import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
 import com.example.data.EditorStorage
 import com.example.data.MediaProcessor
+import com.example.data.OfflineWhisperManager
 import com.example.data.PreviewProxyManager
 import com.example.data.SrtCue
 import com.example.data.SrtParser
 import com.example.model.AiCaptionPlan
+import com.example.model.AiCopilotTurn
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
+import com.example.model.AiPendingPlanPreview
 import com.example.model.AiProvider
 import com.example.model.AiServiceMode
+import com.example.model.AiSubtitleScope
 import com.example.model.AiSubtitlesState
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
@@ -48,6 +53,7 @@ import com.example.model.EditorClip
 import com.example.service.AiProcessingService
 import com.example.service.AiServiceJobState
 import com.example.service.AiServiceRequest
+import com.example.service.AiSubtitleClipTarget
 import com.example.model.EditorColorGrade
 import com.example.model.EditorExportSettings
 import com.example.model.EditorExportState
@@ -159,6 +165,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(previewQuality = initialQuality) }
         refreshDrafts()
         observeAiProviderSettings()
+        observeOfflineWhisperState()
         observeAiUsage()
         bindAiServiceIfNeeded(startForeground = false)
     }
@@ -4660,6 +4667,78 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun observeOfflineWhisperState() {
+        val app = getApplication<Application>()
+        OfflineWhisperManager.refreshState(app)
+        viewModelScope.launch {
+            OfflineWhisperManager.state.collect { whisperState ->
+                _uiState.update { it.copy(offlineWhisperState = whisperState) }
+            }
+        }
+    }
+
+    fun startOfflineWhisperDownload() {
+        OfflineWhisperManager.startDownload(getApplication<Application>())
+    }
+
+    fun cancelOfflineWhisperDownload() {
+        OfflineWhisperManager.cancelDownload(getApplication<Application>())
+    }
+
+    fun deleteOfflineWhisperModel() {
+        viewModelScope.launch {
+            OfflineWhisperManager.deleteModel(getApplication<Application>())
+            emit(EditorEvent.ShowMessage("Deleted offline Whisper Tiny model."))
+        }
+    }
+
+    fun setAutoUseOfflineWhisper(enabled: Boolean) {
+        viewModelScope.launch {
+            ApiKeyManager.setAutoUseOfflineWhisper(getApplication<Application>(), enabled)
+        }
+    }
+
+    fun setCustomEditingRules(rules: String) {
+        viewModelScope.launch {
+            ApiKeyManager.setCustomEditingRules(getApplication<Application>(), rules)
+        }
+    }
+
+    fun setPreviewPlanBeforeApply(enabled: Boolean) {
+        viewModelScope.launch {
+            ApiKeyManager.setPreviewPlanBeforeApply(getApplication<Application>(), enabled)
+        }
+    }
+
+    fun setAiSubtitleScope(scope: AiSubtitleScope) {
+        _uiState.update { it.copy(aiSubtitleScope = scope) }
+    }
+
+    fun clearCopilotHistory() {
+        _uiState.update { it.copy(aiCopilotHistory = emptyList()) }
+    }
+
+    fun dismissPendingAiPlan() {
+        _uiState.update { it.copy(aiPendingPlanPreview = null, aiMagicState = AiMagicEditState.Idle) }
+    }
+
+    fun confirmPendingAiPlan() {
+        val pending = _uiState.value.aiPendingPlanPreview ?: return
+        _uiState.update { it.copy(aiPendingPlanPreview = null) }
+        commitAiPlanToTimeline(
+            result = AiServiceJobState.Completed(
+                plan = pending.plan,
+                analysis = pending.analysis,
+                targetClipId = pending.targetClipId,
+                musicCachePath = pending.musicCachePath,
+                musicUriString = pending.musicUriString,
+                musicDisplayName = pending.musicDisplayName,
+                musicDurationMs = pending.musicDurationMs
+            ),
+            promptLabel = pending.prompt
+        )
+    }
+
     private fun bindAiServiceIfNeeded(startForeground: Boolean) {
         val app = getApplication<Application>()
         val intent = Intent(app, AiProcessingService::class.java)
@@ -4733,6 +4812,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     is AiServiceJobState.SubtitlesCompleted -> {
                         applyCompletedAiSubtitles(svcState)
+                        svc.acknowledgeTerminalState()
+                    }
+                    is AiServiceJobState.MultiSubtitlesCompleted -> {
+                        applyCompletedMultiSubtitles(svcState)
                         svc.acknowledgeTerminalState()
                     }
                 }
@@ -5193,8 +5276,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 existingProjectSubtitles = existingSubs,
                 safeZonePresetLabel = state.safeZonePreset.label,
                 timelineSnapshotSummary = timelineSnapshot,
-                isTimelineEdited = isEditedTimeline
+                isTimelineEdited = isEditedTimeline,
+                projectClipsSnapshot = project.clips,
+                customEditingRules = settings.customEditingRules
             )
+            lastAiMagicPrompt = userPrompt
 
             val svc = aiService
             if (svc != null && aiServiceBound) {
@@ -5207,7 +5293,53 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var lastAiMagicPrompt: String = ""
+
     private fun applyCompletedAiPlan(result: AiServiceJobState.Completed) {
+        val currentProject = _uiState.value.project ?: return
+        val usePatchMode = AiToolExecutor.shouldUsePatchMode(
+            plan = result.plan,
+            baseProject = currentProject,
+            analysisEditedFlag = result.analysis.isTimelineEdited
+        )
+        val previewEnabled = _uiState.value.aiProviderSettings.previewPlanBeforeApply
+        if (previewEnabled) {
+            val validation = if (usePatchMode) {
+                AiPlanValidator.validate(currentProject, result.plan.operations, _uiState.value.safeZonePreset)
+            } else null
+            val lines = if (validation != null) {
+                validation.actionLines
+            } else {
+                listOf(
+                    "Build ${result.plan.clips.size} cuts (${result.plan.aspectRatio})",
+                    "Add ${result.plan.captions.size} subtitles",
+                    "Apply ${result.plan.colorPreset} color grade"
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    aiMagicState = AiMagicEditState.Idle,
+                    aiPendingPlanPreview = AiPendingPlanPreview(
+                        prompt = lastAiMagicPrompt.ifBlank { "AI Magic Edit" },
+                        plan = result.plan,
+                        analysis = result.analysis,
+                        targetClipId = result.targetClipId,
+                        usePatchMode = usePatchMode,
+                        actionLines = lines,
+                        validationIssues = validation?.issues.orEmpty(),
+                        musicCachePath = result.musicCachePath,
+                        musicUriString = result.musicUriString,
+                        musicDisplayName = result.musicDisplayName,
+                        musicDurationMs = result.musicDurationMs
+                    )
+                )
+            }
+            return
+        }
+        commitAiPlanToTimeline(result, promptLabel = lastAiMagicPrompt.ifBlank { "AI Magic Edit" })
+    }
+
+    private fun commitAiPlanToTimeline(result: AiServiceJobState.Completed, promptLabel: String) {
         val currentProject = _uiState.value.project ?: return
         val sourceClip = currentProject.clips.firstOrNull { it.id == result.targetClipId }
             ?: currentProject.clips.firstOrNull { !it.isImage }
@@ -5230,7 +5362,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicCachePath = result.musicCachePath,
                 musicUriString = result.musicUriString,
                 musicDisplayName = result.musicDisplayName,
-                musicDurationMs = result.musicDurationMs
+                musicDurationMs = result.musicDurationMs,
+                clipDigests = result.analysis.clipDigests,
+                faceSamples = result.analysis.faceSamples
             )
         } else {
             null
@@ -5258,6 +5392,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             0L
         }
+
+        val message = if (patchExec != null) {
+            val detail = patchExec.summaryNotes.take(3).joinToString(" · ")
+            val skipTag = if (patchExec.skippedCount > 0) " (${patchExec.skippedCount} skipped)" else ""
+            if (detail.isNotBlank()) {
+                "Applied ${patchExec.appliedCount} edits$skipTag: $detail."
+            } else {
+                "Applied ${patchExec.appliedCount} AI tool edits$skipTag."
+            }
+        } else {
+            val cutCount = updatedProject.clips.size
+            val subCount = updatedProject.textOverlays.size
+            val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
+            val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
+            "Applied $cutCount cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
+        }
+
+        val turn = AiCopilotTurn(
+            id = UUID.randomUUID().toString(),
+            prompt = promptLabel.take(120),
+            summary = message,
+            appliedCount = patchExec?.appliedCount ?: updatedProject.clips.size,
+            skippedCount = patchExec?.skippedCount ?: 0
+        )
+
         _uiState.update {
             it.copy(
                 project = updatedProject,
@@ -5274,7 +5433,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canRedo = redoStack.isNotEmpty(),
                 showAiMagicSheet = false,
                 aiForceRetranscribe = false,
-                aiMagicState = AiMagicEditState.Idle
+                aiMagicState = AiMagicEditState.Idle,
+                aiCopilotHistory = (it.aiCopilotHistory + turn).takeLast(20)
             )
         }
         refreshCachedAiSrtInfo(sourceClip)
@@ -5282,21 +5442,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updatedProject.clips.forEach { clip -> loadClipVisuals(clip) }
         updatedProject.audioTracks.forEach { aud ->
             loadAudioWaveform(aud.id, aud.effectivePlaybackPath, aud.durationMs)
-        }
-
-        val message = if (patchExec != null) {
-            val detail = patchExec.summaryNotes.take(3).joinToString(" · ")
-            if (detail.isNotBlank()) {
-                "Applied ${patchExec.appliedCount} AI tool edits: $detail."
-            } else {
-                "Applied ${patchExec.appliedCount} AI tool edits to timeline."
-            }
-        } else {
-            val cutCount = updatedProject.clips.size
-            val subCount = updatedProject.textOverlays.size
-            val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
-            val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
-            "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
         }
         emit(EditorEvent.ShowMessage(message))
     }
@@ -5308,29 +5453,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         refreshCachedAiSrtInfo()
+        val app = getApplication<Application>()
+        OfflineWhisperManager.refreshState(app)
         viewModelScope.launch {
-            val app = getApplication<Application>()
             val settings = ApiKeyManager.getSettings(app)
-            val hasKey = ApiKeyManager.hasApiKey(app, settings.selectedProvider)
-            if (!hasKey) {
-                openAiSubtitlesAfterKeySaved = true
-                _uiState.update {
-                    it.copy(
-                        aiProviderSettings = settings,
-                        showApiKeyDialog = true
-                    )
-                }
-                emit(EditorEvent.ShowMessage("Connect an AI provider key to generate subtitles."))
-            } else {
-                _uiState.update {
-                    it.copy(
-                        aiProviderSettings = settings,
-                        showAiSubtitlesSheet = true,
-                        showAiMagicSheet = false,
-                        aiForceRetranscribe = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiForceRetranscribe else false,
-                        aiSubtitlesState = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiSubtitlesState else AiSubtitlesState.Idle
-                    )
-                }
+            _uiState.update {
+                it.copy(
+                    aiProviderSettings = settings,
+                    showAiSubtitlesSheet = true,
+                    showAiMagicSheet = false,
+                    aiForceRetranscribe = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiForceRetranscribe else false,
+                    aiSubtitlesState = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiSubtitlesState else AiSubtitlesState.Idle
+                )
             }
         }
     }
@@ -5372,24 +5506,45 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val app = getApplication<Application>()
             val settings = ApiKeyManager.getSettings(app)
             val provider = settings.selectedProvider
-            val apiKey = ApiKeyManager.getApiKey(app, provider)
-            if (apiKey.isNullOrBlank()) {
-                openAiSubtitlesAfterKeySaved = true
+            val apiKey = ApiKeyManager.getApiKey(app, provider).orEmpty()
+            val whisperReady = OfflineWhisperManager.isModelReady(app)
+            val useOfflineWhisper = whisperReady && (settings.autoUseOfflineWhisper || !provider.supportsAudioUpload || apiKey.isBlank())
+
+            if (!useOfflineWhisper && (!provider.supportsAudioUpload || apiKey.isBlank())) {
                 _uiState.update {
                     it.copy(
-                        showAiSubtitlesSheet = false,
-                        showApiKeyDialog = true,
-                        aiSubtitlesState = AiSubtitlesState.Idle
+                        aiSubtitlesState = AiSubtitlesState.Failed(
+                            "Download Whisper Tiny (offline) below, or connect an audio-capable AI key."
+                        )
                     )
                 }
-                emit(EditorEvent.ShowMessage("Connect an AI provider key first."))
                 return@launch
             }
             cancelLazyPreviewProxyGeneration()
             _uiState.update {
                 it.copy(
                     isPlaying = false,
-                    aiSubtitlesState = AiSubtitlesState.Running(0.04f, "Preparing audio for subtitles…")
+                    aiSubtitlesState = AiSubtitlesState.Running(
+                        0.04f,
+                        if (useOfflineWhisper) "Starting offline Whisper Tiny…" else "Preparing audio for subtitles…"
+                    )
+                )
+            }
+            val videoClips = if (state.aiSubtitleScope == AiSubtitleScope.ALL_SPEAKING_CLIPS) {
+                project.clips.filter { !it.isImage }.sortedBy { it.timelineStartMs }
+            } else {
+                listOf(targetClip)
+            }
+            val targets = videoClips.map { c ->
+                AiSubtitleClipTarget(
+                    clipId = c.id,
+                    displayName = c.displayName,
+                    videoPath = c.effectivePlaybackPath,
+                    durationMs = c.sourceDurationMs,
+                    width = c.width,
+                    height = c.height,
+                    hasAudio = c.hasAudio,
+                    isMuted = c.muted
                 )
             }
             val req = AiServiceRequest(
@@ -5411,7 +5566,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 forceRetranscribe = state.aiForceRetranscribe,
                 mode = AiServiceMode.SUBTITLES_ONLY,
                 detectMultiSpeaker = state.aiSubtitlesMultiSpeaker,
-                safeZonePresetLabel = state.safeZonePreset.label
+                safeZonePresetLabel = state.safeZonePreset.label,
+                subtitleTargets = targets,
+                preferOfflineWhisper = useOfflineWhisper
             )
             val svc = aiService
             if (svc != null && aiServiceBound) {
@@ -5434,15 +5591,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoSnapshot(currentProject)
 
         val subtitleTrackId = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
-        val videoClips = currentProject.clips.filter { !it.isImage }
+        val matchingSourceClips = currentProject.clips.filter { c ->
+            !c.isImage && (
+                c.effectivePlaybackPath == sourceClip.effectivePlaybackPath ||
+                    c.cachePath == sourceClip.cachePath ||
+                    (sourceClip.sourceUriString.isNotBlank() && c.sourceUriString == sourceClip.sourceUriString)
+                )
+        }.ifEmpty { listOf(sourceClip) }
         val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(
             captions = result.captions,
-            timelineClips = videoClips.ifEmpty { listOf(sourceClip) },
+            timelineClips = matchingSourceClips,
             subtitleTrackId = subtitleTrackId
         )
-        val nonSubTexts = currentProject.textOverlays.filterNot { it.isSubtitle }
+        val nonTargetOverlays = currentProject.textOverlays.filterNot { ov ->
+            ov.isSubtitle && matchingSourceClips.any { mc ->
+                ov.startMs < mc.timelineEndMs && ov.endMs > mc.timelineStartMs
+            }
+        }
         val updatedProject = currentProject.copy(
-            textOverlays = (nonSubTexts + overlays).sortedBy { it.startMs },
+            textOverlays = (nonTargetOverlays + overlays).sortedBy { it.startMs },
             updatedAtMs = System.currentTimeMillis()
         ).ensureTracksAndClamp()
 
@@ -5464,6 +5631,61 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val spkLabel = if (result.speakerCount > 1) " · ${result.speakerCount} speakers" else ""
         val cacheLabel = if (result.usedCachedSrt) " (saved SRT)" else ""
         emit(EditorEvent.ShowMessage("Added ${overlays.size} subtitles$spkLabel$cacheLabel."))
+    }
+
+    private fun applyCompletedMultiSubtitles(result: AiServiceJobState.MultiSubtitlesCompleted) {
+        val currentProject = _uiState.value.project ?: return
+        flushContinuousEditIfNeeded()
+        pushUndoSnapshot(currentProject)
+
+        val subtitleTrackId = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
+        val newOverlays = mutableListOf<EditorTextOverlay>()
+        val coveredClips = mutableListOf<EditorClip>()
+
+        for (clipRes in result.clipResults) {
+            val clip = currentProject.clips.firstOrNull { it.id == clipRes.clipId } ?: continue
+            coveredClips += clip
+            val mapped = AiTimelineBuilder.remapSourceCaptionsToTimeline(
+                captions = clipRes.captions,
+                timelineClips = listOf(clip),
+                subtitleTrackId = subtitleTrackId
+            )
+            newOverlays += mapped
+        }
+
+        val preserved = currentProject.textOverlays.filterNot { ov ->
+            ov.isSubtitle && coveredClips.any { mc ->
+                ov.startMs < mc.timelineEndMs && ov.endMs > mc.timelineStartMs
+            }
+        }
+        val updatedProject = currentProject.copy(
+            textOverlays = (preserved + newOverlays).sortedBy { it.startMs },
+            updatedAtMs = System.currentTimeMillis()
+        ).ensureTracksAndClamp()
+
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                activeTextId = newOverlays.firstOrNull()?.id,
+                isPlaying = false,
+                hasUnsavedChanges = true,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
+                showAiSubtitlesSheet = false,
+                showSubtitleStudio = false,
+                aiForceRetranscribe = false,
+                aiSubtitlesState = AiSubtitlesState.Idle
+            )
+        }
+        refreshCachedAiSrtInfo()
+        val spkLabel = if (result.maxSpeakerCount > 1) " · ${result.maxSpeakerCount} speakers" else ""
+        val skipLabel = if (result.skippedNonDialogueCount > 0) " · Skipped ${result.skippedNonDialogueCount} non-dialogue" else ""
+        val engineLabel = if (result.usedOfflineWhisper) " (Whisper Tiny offline)" else ""
+        emit(
+            EditorEvent.ShowMessage(
+                "Subtitled ${result.clipResults.size} clips (${newOverlays.size} cues)$spkLabel$skipLabel$engineLabel."
+            )
+        )
     }
 
     fun openSubtitleStudio() {

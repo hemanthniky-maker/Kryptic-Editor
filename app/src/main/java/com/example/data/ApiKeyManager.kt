@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -35,6 +36,9 @@ object ApiKeyManager {
     private const val GCM_TAG_BITS = 128
 
     private val KEY_SELECTED_PROVIDER = stringPreferencesKey("ai_selected_provider")
+    private val KEY_AUTO_USE_OFFLINE_WHISPER = booleanPreferencesKey("ai_auto_use_offline_whisper")
+    private val KEY_CUSTOM_EDITING_RULES = stringPreferencesKey("ai_custom_editing_rules")
+    private val KEY_PREVIEW_PLAN_BEFORE_APPLY = booleanPreferencesKey("ai_preview_plan_before_apply")
 
     private fun encryptedKeyPref(provider: AiProvider): Preferences.Key<String> = when (provider) {
         AiProvider.GEMINI -> stringPreferencesKey("encrypted_gemini_api_key")
@@ -124,7 +128,10 @@ object ApiKeyManager {
             }
             AiProviderSettings(
                 selectedProvider = AiProvider.fromId(prefs[KEY_SELECTED_PROVIDER]),
-                configs = configs
+                configs = configs,
+                autoUseOfflineWhisper = prefs[KEY_AUTO_USE_OFFLINE_WHISPER] ?: true,
+                customEditingRules = prefs[KEY_CUSTOM_EDITING_RULES].orEmpty(),
+                previewPlanBeforeApply = prefs[KEY_PREVIEW_PLAN_BEFORE_APPLY] ?: false
             )
         }
 
@@ -177,6 +184,24 @@ object ApiKeyManager {
         context.aiSettingsDataStore.edit { prefs ->
             prefs.remove(encryptedKeyPref(provider))
             prefs.remove(keyHintPref(provider))
+        }
+    }
+
+    suspend fun setAutoUseOfflineWhisper(context: Context, enabled: Boolean) {
+        context.aiSettingsDataStore.edit { prefs ->
+            prefs[KEY_AUTO_USE_OFFLINE_WHISPER] = enabled
+        }
+    }
+
+    suspend fun setCustomEditingRules(context: Context, rules: String) {
+        context.aiSettingsDataStore.edit { prefs ->
+            prefs[KEY_CUSTOM_EDITING_RULES] = rules.trim().take(800)
+        }
+    }
+
+    suspend fun setPreviewPlanBeforeApply(context: Context, enabled: Boolean) {
+        context.aiSettingsDataStore.edit { prefs ->
+            prefs[KEY_PREVIEW_PLAN_BEFORE_APPLY] = enabled
         }
     }
 

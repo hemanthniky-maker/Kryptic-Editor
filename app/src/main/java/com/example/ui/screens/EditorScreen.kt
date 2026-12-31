@@ -105,6 +105,7 @@ import android.util.Log
 import com.example.R
 import com.example.data.PreviewProxyManager
 import com.example.model.AiProvider
+import com.example.model.AiSubtitleScope
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
 import com.example.model.EasingType
@@ -291,6 +292,16 @@ fun EditorScreen(
     onSetAiForceRetranscribe: (Boolean) -> Unit = {},
     onStartAiMagicEdit: (String) -> Unit = {},
     onCancelAiMagicEdit: () -> Unit = {},
+    onStartOfflineWhisperDownload: () -> Unit = {},
+    onCancelOfflineWhisperDownload: () -> Unit = {},
+    onDeleteOfflineWhisperModel: () -> Unit = {},
+    onSetAutoUseOfflineWhisper: (Boolean) -> Unit = {},
+    onSetAiSubtitleScope: (AiSubtitleScope) -> Unit = {},
+    onClearCopilotHistory: () -> Unit = {},
+    onSetPreviewPlanBeforeApply: (Boolean) -> Unit = {},
+    onSetCustomEditingRules: (String) -> Unit = {},
+    onConfirmPendingAiPlan: () -> Unit = {},
+    onDismissPendingAiPlan: () -> Unit = {},
     onResolvePending4kImport: (FourKDownscaleOption, Boolean) -> Unit = { _, _ -> },
     onCancel4kTranscode: () -> Unit = {},
     onToggleFillAspectFrame: () -> Unit = {},
@@ -341,6 +352,11 @@ fun EditorScreen(
                 onResetUsage = onResetAiProviderUsage,
                 onClearKey = onClearAiProviderKey,
                 onResetVerification = onResetAiKeyVerification,
+                offlineWhisperState = uiState.offlineWhisperState,
+                onDownloadWhisper = onStartOfflineWhisperDownload,
+                onCancelWhisperDownload = onCancelOfflineWhisperDownload,
+                onDeleteWhisper = onDeleteOfflineWhisperModel,
+                onToggleAutoUseWhisper = onSetAutoUseOfflineWhisper,
                 onDismiss = onDismissApiKeyDialog
             )
         }
@@ -1360,7 +1376,16 @@ fun EditorScreen(
             onOpenApiKeySettings = onOpenApiKeyDialog,
             onStartMagicEdit = onStartAiMagicEdit,
             onCancelMagicEdit = onCancelAiMagicEdit,
-            onDismiss = onDismissAiMagicSheet
+            onDismiss = onDismissAiMagicSheet,
+            copilotHistory = uiState.aiCopilotHistory,
+            pendingPlanPreview = uiState.aiPendingPlanPreview,
+            canUndo = uiState.canUndo,
+            onUndoLastEdit = onUndo,
+            onClearCopilotHistory = onClearCopilotHistory,
+            onTogglePreviewBeforeApply = onSetPreviewPlanBeforeApply,
+            onSaveCustomRules = onSetCustomEditingRules,
+            onConfirmPendingPlan = onConfirmPendingAiPlan,
+            onDismissPendingPlan = onDismissPendingAiPlan
         )
     }
 
@@ -1380,7 +1405,14 @@ fun EditorScreen(
             onOpenApiKeySettings = onOpenApiKeyDialog,
             onGenerateSubtitles = onStartAiSubtitles,
             onCancel = onCancelAiSubtitles,
-            onDismiss = onDismissAiSubtitlesSheet
+            onDismiss = onDismissAiSubtitlesSheet,
+            subtitleScope = uiState.aiSubtitleScope,
+            onSelectSubtitleScope = onSetAiSubtitleScope,
+            offlineWhisperState = uiState.offlineWhisperState,
+            onDownloadWhisper = onStartOfflineWhisperDownload,
+            onCancelWhisperDownload = onCancelOfflineWhisperDownload,
+            onDeleteWhisper = onDeleteOfflineWhisperModel,
+            onToggleAutoUseWhisper = onSetAutoUseOfflineWhisper
         )
     }
 
@@ -1397,6 +1429,11 @@ fun EditorScreen(
             onResetUsage = onResetAiProviderUsage,
             onClearKey = onClearAiProviderKey,
             onResetVerification = onResetAiKeyVerification,
+            offlineWhisperState = uiState.offlineWhisperState,
+            onDownloadWhisper = onStartOfflineWhisperDownload,
+            onCancelWhisperDownload = onCancelOfflineWhisperDownload,
+            onDeleteWhisper = onDeleteOfflineWhisperModel,
+            onToggleAutoUseWhisper = onSetAutoUseOfflineWhisper,
             onDismiss = onDismissApiKeyDialog
         )
     }
