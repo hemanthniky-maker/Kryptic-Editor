@@ -34,7 +34,8 @@ Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS*
 CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO SECONDS** (`0.0 .. durationSec`), matching the exact millisecond a spoken phrase STARTS and ENDS in the normalized source audio!
 - `startSec`: number in `[0.0, durationSec]` (exact moment in the ORIGINAL source audio when the first syllable begins — anchor to `SPEECH WINDOWS` when provided).
 - `endSec`: number in `(startSec, durationSec]` (exact moment in the ORIGINAL source audio when the last syllable finishes — never extend far into silences).
-- `text`: short, punchy subtitle phrase of **3 to 5 words** per block (e.g., `"Welcome to Kryptic Editor"`). Split longer sentences continuously into back-to-back 3–5 word blocks without artificial overlap or late drift.
+- `text`: short, punchy subtitle phrase of **2 to 4 words** per block (e.g., `"Welcome to Kryptic Editor"`). Split longer or fast sentences continuously into back-to-back 2–4 word blocks without skipping ANY words or drifting late.
+- `speaker`: integer (`1`, `2`, etc., default `1`). Always assign distinct speaker numbers when 2 or more speakers talk, and start a fresh caption block whenever speakers switch.
 
 ## 2. STRICT EDITING, NATURAL CUTS & AUDIO TRANSCRIPTION RULES
 
@@ -43,15 +44,20 @@ CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO 
    - Avoid choppy rapid-fire micro-clips: make each kept clip cohesive and at least **`2.0` seconds long** whenever possible (unless the whole source video is shorter than 2.0 seconds).
    - Keep speech continuity natural; Kryptic automatically applies 0.15s breathing room, edge-to-edge full-bleed aspect framing (no black letterbox bars), and 80ms cross-boundary audio fades.
 
-2. **ZERO HALLUCINATED CAPTIONS (CRITICAL)**:
-   - Listen carefully to the attached audio (or read `SPEECH TRANSCRIPT`).
-   - Transcribe **ONLY** real spoken words verbatim that are actually heard in the audio or present in `SPEECH TRANSCRIPT`.
+2. **ZERO SKIPPED WORDS & ZERO HALLUCINATED CAPTIONS (CRITICAL)**:
+   - Listen carefully to the attached audio (or reuse `SPEECH TRANSCRIPT` / cached SRT verbatim).
+   - Transcribe **100% VERBATIM** — never drop short words (`"a"`, `"the"`, `"to"`, `"and"`, `"just"`, `"like"`), contractions, or rapid-fire words when a speaker talks fast! Break rapid speech into tight 2–3 word blocks.
    - NEVER invent, guess, or insert placeholder quotes (e.g., never write "Watch this", "Amazing moment", or motivational filler if nobody said it).
    - If the video is purely music, ambient noise, or silent with no audible speech/transcript, return `"captions": []`.
 
-3. **BEAT-SYNC CUTS**:
+3. **MULTI-SPEAKER FRAMING (2+ SPEAKERS)**:
+   - When `FACE CENTER X TIMELINE` shows 2 or more faces (e.g. `F1@0.26,F2@0.74`) or multiple voices speak in dialogue:
+     - Tag every caption with its matching `speaker` (`1`, `2`, ...).
+     - Set each clip's `cropCenterX` (and optional `position_x` keyframes) to frame the **active speaker's face X** during their turn instead of slicing between two people.
+
+4. **BEAT-SYNC CUTS**:
    - When `BEAT TIMESTAMPS` are present (especially for music montages), align clip `startSec` and `endSec` close to nearby beats while respecting natural spoken phrase boundaries.
 
-4. **DYNAMIC TRANSFORM & PRO POLISH**:
+5. **DYNAMIC TRANSFORM & PRO POLISH**:
    - Use subtle keyframe zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12` or `keyframes[]`) on important spoken hooks or visual highlights, and keep faces centered via `cropCenterX`.
    - Output ONLY a single valid JSON object matching the schema — no markdown fences, no commentary.

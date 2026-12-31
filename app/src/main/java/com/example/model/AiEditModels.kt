@@ -176,7 +176,8 @@ data class AiClipPlan(
 data class AiCaptionPlan(
     val startSec: Double,
     val endSec: Double,
-    val text: String
+    val text: String,
+    val speaker: Int = 1
 )
 
 @Serializable
@@ -193,14 +194,31 @@ data class AiEditPlan(
     val musicVolume: Double = 0.25
 )
 
+@Serializable
 data class TimeRangeSec(
     val startSec: Double,
     val endSec: Double
 )
 
+@Serializable
+data class DetectedFace(
+    val centerX: Float,
+    val areaFrac: Float = 0.05f
+)
+
+@Serializable
 data class FaceSample(
     val timeSec: Double,
-    val centerX: Float
+    val centerX: Float,
+    val faces: List<DetectedFace> = emptyList()
+)
+
+data class CachedAiSrtInfo(
+    val mediaSignature: String,
+    val cueCount: Int,
+    val speakerCount: Int,
+    val srtFilePath: String,
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 data class AiMediaAnalysis(
@@ -215,7 +233,9 @@ data class AiMediaAnalysis(
     val audioMp3Base64: String? = null,
     val audioMp3Bytes: ByteArray? = null,
     val spokenTranscript: String? = null,
-    val fineSpeechWindows: List<TimeRangeSec> = emptyList()
+    val fineSpeechWindows: List<TimeRangeSec> = emptyList(),
+    val detectedSpeakerCount: Int = 1,
+    val usedCachedSrt: Boolean = false
 )
 
 enum class AiMagicPreset(

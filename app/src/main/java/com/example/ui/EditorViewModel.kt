@@ -22,17 +22,21 @@ import androidx.core.content.ContextCompat
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
 import com.example.data.AiTimelineBuilder
+import com.example.data.AiTranscriptCache
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
 import com.example.data.EditorStorage
 import com.example.data.MediaProcessor
+import com.example.data.SrtCue
 import com.example.data.SrtParser
+import com.example.model.AiCaptionPlan
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiProvider
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.CachedAiSrtInfo
 import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
@@ -2892,6 +2896,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private fun currentLocalSecFor(audio: EditorAudioTrack): Double =
         ((_uiState.value.playheadMs - audio.startOffsetMs).coerceIn(0L, audio.trimmedDurationMs)) / 1000.0
 
+    private fun currentLocalSecFor(text: EditorTextOverlay): Double =
+        ((_uiState.value.playheadMs - text.startMs).coerceIn(0L, text.durationMs)) / 1000.0
+
     fun resolvePending4kImport(option: FourKDownscaleOption, applyToAll: Boolean = false) {
         pending4kDecision?.complete(option to applyToAll)
     }
@@ -2966,6 +2973,46 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 activeClipId = null,
                 activeAudioClipId = audio.id
             )
+            return
+        }
+
+        val text = state.activeText
+        if (text != null && property in setOf(
+                AnimatableProperty.SCALE,
+                AnimatableProperty.POSITION_X,
+                AnimatableProperty.POSITION_Y,
+                AnimatableProperty.ROTATION,
+                AnimatableProperty.OPACITY
+            )
+        ) {
+            if (project.isTrackLocked(text.trackId)) {
+                emit(EditorEvent.ShowMessage("Track is locked."))
+                return
+            }
+            val localSec = currentLocalSecFor(text)
+            val maxSec = (text.durationMs / 1000.0).coerceAtLeast(0.25)
+            val currentVal = when (property) {
+                AnimatableProperty.SCALE -> text.effectiveScaleAt(localSec)
+                AnimatableProperty.POSITION_X -> text.effectivePositionXAt(localSec)
+                AnimatableProperty.POSITION_Y -> text.effectivePositionYAt(localSec)
+                AnimatableProperty.ROTATION -> text.effectiveRotationAt(localSec)
+                AnimatableProperty.OPACITY -> text.effectiveOpacityAt(localSec)
+                else -> return
+            }
+            val updatedList = KeyframeInterpolator.toggleAt(
+                keyframes = text.keyframes[property].orEmpty(),
+                timeOffsetSec = localSec,
+                value = currentVal,
+                maxTimeSec = maxSec
+            )
+            val nextKfs = if (updatedList.isEmpty()) text.keyframes - property else text.keyframes + (property to updatedList)
+            val nextTexts = project.textOverlays.map { if (it.id == text.id) it.copy(keyframes = nextKfs) else it }
+            commitProject(
+                project.copy(textOverlays = nextTexts).ensureTracksAndClamp(),
+                activeClipId = null,
+                activeAudioClipId = null,
+                activeTextId = text.id
+            )
         }
     }
 
@@ -3000,6 +3047,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     activeAudioClipId = audio.id
                 )
             }
+            return
+        }
+        val text = state.activeText
+        if (text != null && !project.isTrackLocked(text.trackId)) {
+            val localSec = currentLocalSecFor(text)
+            val existing = text.keyframes[property].orEmpty()
+            val updatedList = KeyframeInterpolator.updateEasingNear(existing, localSec, easing)
+            if (updatedList != existing) {
+                val nextTexts = project.textOverlays.map {
+                    if (it.id == text.id) it.copy(keyframes = it.keyframes + (property to updatedList)) else it
+                }
+                commitProject(
+                    project.copy(textOverlays = nextTexts).ensureTracksAndClamp(),
+                    activeClipId = null,
+                    activeAudioClipId = null,
+                    activeTextId = text.id
+                )
+            }
         }
     }
 
@@ -3021,19 +3086,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             setPlayheadMs(clip.timelineStartMs + (targetSec * 1000.0).roundToLong())
             return
         }
-        val audio = state.activeAudioClip ?: return
-        val localSec = currentLocalSecFor(audio)
+        val audio = state.activeAudioClip
+        if (audio != null) {
+            val localSec = currentLocalSecFor(audio)
+            val times = if (property != null) {
+                audio.keyframes[property].orEmpty().map { it.timeOffsetSec }
+            } else {
+                KeyframeInterpolator.allUniqueTimestampsSec(audio.keyframes)
+            }
+            val targetSec = if (isNext) {
+                times.filter { it > localSec + KeyframeInterpolator.MATCH_TOLERANCE_SEC }.minOrNull()
+            } else {
+                times.filter { it < localSec - KeyframeInterpolator.MATCH_TOLERANCE_SEC }.maxOrNull()
+            } ?: return
+            setPlayheadMs(audio.startOffsetMs + (targetSec * 1000.0).roundToLong())
+            return
+        }
+        val text = state.activeText ?: return
+        val localSec = currentLocalSecFor(text)
         val times = if (property != null) {
-            audio.keyframes[property].orEmpty().map { it.timeOffsetSec }
+            text.keyframes[property].orEmpty().map { it.timeOffsetSec }
         } else {
-            KeyframeInterpolator.allUniqueTimestampsSec(audio.keyframes)
+            KeyframeInterpolator.allUniqueTimestampsSec(text.keyframes)
         }
         val targetSec = if (isNext) {
             times.filter { it > localSec + KeyframeInterpolator.MATCH_TOLERANCE_SEC }.minOrNull()
         } else {
             times.filter { it < localSec - KeyframeInterpolator.MATCH_TOLERANCE_SEC }.maxOrNull()
         } ?: return
-        setPlayheadMs(audio.startOffsetMs + (targetSec * 1000.0).roundToLong())
+        setPlayheadMs(text.startMs + (targetSec * 1000.0).roundToLong())
     }
 
     fun seekToClipRelativeSec(timelineStartMs: Long, localSec: Double) {
@@ -3076,7 +3157,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 normalizedX = 0.5f,
                 normalizedY = 0.78f,
                 scale = 1f,
-                rotationDeg = 0f
+                rotationDeg = 0f,
+                opacity = 1f,
+                keyframes = emptyMap()
             )
         }
     }
@@ -3169,6 +3252,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         playheadMs = overlays.firstOrNull()?.startMs ?: it.playheadMs
                     )
                 }
+                val videoClips = latest.clips.filter { !it.isImage }
+                val singleUneditedClip = videoClips.singleOrNull()?.takeIf {
+                    it.trimStartMs == 0L && abs(it.speed - 1f) < 0.01f
+                }
+                if (singleUneditedClip != null) {
+                    withContext(Dispatchers.IO) {
+                        val sig = AiTranscriptCache.computeMediaSignature(
+                            singleUneditedClip.effectivePlaybackPath,
+                            singleUneditedClip.sourceDurationMs
+                        )
+                        AiTranscriptCache.saveCachedSrtCues(app, sig, cues)
+                    }
+                    refreshCachedAiSrtInfo(singleUneditedClip)
+                }
                 emit(EditorEvent.ShowMessage("Imported ${overlays.size} subtitles"))
             }.onFailure { err ->
                 emit(EditorEvent.ShowMessage(err.message ?: "Failed to import SRT file."))
@@ -3215,7 +3312,33 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (!recordUndo && continuousEditBaseline == null) {
             continuousEditBaseline = project
         }
-        val updated = project.textOverlays.map { if (it.id == id) transform(it) else it }
+        val updated = project.textOverlays.map { prev ->
+            if (prev.id != id) {
+                prev
+            } else {
+                val rawNext = transform(prev)
+                if (rawNext.keyframes.isEmpty() || rawNext.keyframes != prev.keyframes) {
+                    rawNext
+                } else {
+                    val localSec = ((_uiState.value.playheadMs - rawNext.startMs).coerceIn(0L, rawNext.durationMs)) / 1000.0
+                    val maxSec = (rawNext.durationMs / 1000.0).coerceAtLeast(0.25)
+                    var nextKfs = rawNext.keyframes
+                    fun syncProp(prop: AnimatableProperty, changed: Boolean, newVal: Float) {
+                        if (!changed) return
+                        val track = nextKfs[prop]
+                        if (!track.isNullOrEmpty()) {
+                            nextKfs = nextKfs + (prop to KeyframeInterpolator.upsertAt(track, localSec, newVal, maxTimeSec = maxSec))
+                        }
+                    }
+                    syncProp(AnimatableProperty.POSITION_X, abs(rawNext.normalizedX - prev.normalizedX) > 1e-4f, rawNext.normalizedX.coerceIn(0.08f, 0.92f))
+                    syncProp(AnimatableProperty.POSITION_Y, abs(rawNext.normalizedY - prev.normalizedY) > 1e-4f, rawNext.normalizedY.coerceIn(0.08f, 0.92f))
+                    syncProp(AnimatableProperty.SCALE, abs(rawNext.scale - prev.scale) > 1e-4f, rawNext.scale.coerceIn(0.4f, 3.0f))
+                    syncProp(AnimatableProperty.ROTATION, abs(rawNext.rotationDeg - prev.rotationDeg) > 1e-3f, rawNext.rotationDeg.coerceIn(-180f, 180f))
+                    syncProp(AnimatableProperty.OPACITY, abs(rawNext.opacity - prev.opacity) > 1e-4f, rawNext.opacity.coerceIn(0f, 1f))
+                    rawNext.copy(keyframes = nextKfs)
+                }
+            }
+        }
         val newProj = project.copy(textOverlays = updated, updatedAtMs = System.currentTimeMillis()).ensureTracksAndClamp()
         if (recordUndo) {
             commitProject(newProj, activeTextId = id)
@@ -4449,7 +4572,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         aiKeyVerificationState = AiKeyVerificationState.Verified(
                             provider = provider,
                             message = message
-                        )
+                        ),
+                        aiMagicState = if (it.aiMagicState is AiMagicEditState.Failed) {
+                            AiMagicEditState.Idle
+                        } else {
+                            it.aiMagicState
+                        }
                     )
                 }
                 emit(EditorEvent.ShowMessage("${provider.displayName} verified & saved securely on-device."))
@@ -4476,12 +4604,39 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun refreshCachedAiSrtInfo(targetClipOverride: EditorClip? = null) {
+        val state = _uiState.value
+        val targetClip = targetClipOverride
+            ?: state.activeClip?.takeIf { !it.isImage }
+            ?: state.project?.clips?.firstOrNull { !it.isImage }
+        if (targetClip == null) {
+            _uiState.update { it.copy(cachedAiSrtInfo = null) }
+            return
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val info = withContext(Dispatchers.IO) {
+                AiTranscriptCache.loadCachedSrt(
+                    context = app,
+                    videoPath = targetClip.effectivePlaybackPath,
+                    durationMs = targetClip.sourceDurationMs
+                )?.info
+            }
+            _uiState.update { it.copy(cachedAiSrtInfo = info) }
+        }
+    }
+
+    fun setAiForceRetranscribe(force: Boolean) {
+        _uiState.update { it.copy(aiForceRetranscribe = force) }
+    }
+
     fun openAiMagicSheet() {
         val currentProject = _uiState.value.project
         if (currentProject == null || currentProject.clips.none { !it.isImage }) {
             emit(EditorEvent.ShowMessage("Import a video clip before using AI Magic Edit."))
             return
         }
+        refreshCachedAiSrtInfo()
         viewModelScope.launch {
             val app = getApplication<Application>()
             val settings = ApiKeyManager.getSettings(app)
@@ -4500,6 +4655,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         aiProviderSettings = settings,
                         showAiMagicSheet = true,
+                        aiForceRetranscribe = if (it.aiMagicState is AiMagicEditState.Running) it.aiForceRetranscribe else false,
                         aiMagicState = if (it.aiMagicState is AiMagicEditState.Running) {
                             it.aiMagicState
                         } else {
@@ -4516,6 +4672,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 showAiMagicSheet = false,
+                aiForceRetranscribe = false,
                 aiMagicState = AiMagicEditState.Idle
             )
         }
@@ -4547,7 +4704,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
     }
 
-    fun runAiMagicEdit(userPrompt: String) {
+    fun runAiMagicEdit(userPrompt: String, forceRetranscribe: Boolean = _uiState.value.aiForceRetranscribe) {
         val state = _uiState.value
         val project = state.project ?: return
         val targetClip = state.activeClip?.takeIf { !it.isImage }
@@ -4596,6 +4753,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
+            val videoClips = project.clips.filter { !it.isImage }
+            val existingSubs = if (!forceRetranscribe &&
+                videoClips.size == 1 &&
+                targetClip.trimStartMs == 0L &&
+                abs(targetClip.speed - 1f) < 0.01f
+            ) {
+                project.textOverlays
+                    .filter { it.isSubtitle && it.text.isNotBlank() && it.endMs > it.startMs }
+                    .sortedBy { it.startMs }
+                    .map { ov ->
+                        AiCaptionPlan(
+                            startSec = ov.startMs / 1000.0,
+                            endSec = ov.endMs / 1000.0,
+                            text = ov.text.trim(),
+                            speaker = ov.speakerId.coerceIn(1, 6)
+                        )
+                    }
+            } else {
+                emptyList()
+            }
+
             val req = AiServiceRequest(
                 provider = provider,
                 apiKey = apiKey,
@@ -4611,7 +4789,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicCachePath = musicCachePath,
                 musicUriString = musicUriStr,
                 musicDisplayName = musicName,
-                musicDurationMs = musicDurMs
+                musicDurationMs = musicDurMs,
+                forceRetranscribe = forceRetranscribe,
+                existingProjectSubtitles = existingSubs
             )
 
             val svc = aiService
@@ -4662,9 +4842,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 showAiMagicSheet = false,
+                aiForceRetranscribe = false,
                 aiMagicState = AiMagicEditState.Idle
             )
         }
+        refreshCachedAiSrtInfo(sourceClip)
 
         updatedProject.clips.forEach { clip -> loadClipVisuals(clip) }
         updatedProject.audioTracks.forEach { aud ->
@@ -4674,9 +4856,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val cutCount = updatedProject.clips.size
         val subCount = updatedProject.textOverlays.size
         val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
+        val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
         emit(
             EditorEvent.ShowMessage(
-                "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})."
+                "Applied $cutCount editable cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
             )
         )
     }

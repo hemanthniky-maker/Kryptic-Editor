@@ -268,6 +268,7 @@ fun EditorScreen(
     onResetAiKeyVerification: () -> Unit = {},
     onPickAiBackgroundMusic: () -> Unit = {},
     onClearAiBackgroundMusic: () -> Unit = {},
+    onSetAiForceRetranscribe: (Boolean) -> Unit = {},
     onStartAiMagicEdit: (String) -> Unit = {},
     onCancelAiMagicEdit: () -> Unit = {},
     onResolvePending4kImport: (FourKDownscaleOption, Boolean) -> Unit = { _, _ -> },
@@ -895,7 +896,10 @@ fun EditorScreen(
             onTapTimelineItem = onTapTimelineItem,
             onEnsureItemSelectedForMenu = onEnsureItemSelectedForMenu,
             onDeleteSelected = onDeleteSelected,
-            onSeekToClipRelativeSec = onSeekToClipRelativeSec
+            onSeekToClipRelativeSec = onSeekToClipRelativeSec,
+            onToggleKeyframe = onToggleKeyframe,
+            onSetKeyframeEasing = onSetKeyframeEasing,
+            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
         )
     }
 
@@ -1136,6 +1140,9 @@ fun EditorScreen(
             aiMusicName = uiState.aiMusicDisplayName,
             stripMetadata = uiState.exportSettings.stripMetadata,
             editState = uiState.aiMagicState,
+            cachedSrtInfo = uiState.cachedAiSrtInfo,
+            forceRetranscribe = uiState.aiForceRetranscribe,
+            onToggleForceRetranscribe = onSetAiForceRetranscribe,
             onToggleStripMetadata = { enabled ->
                 onUpdateExportSettings { it.copy(stripMetadata = enabled) }
             },

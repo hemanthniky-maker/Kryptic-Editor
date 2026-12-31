@@ -371,4 +371,44 @@ class KrypticUpgradesTest {
         assertTrue("Vertical pan $clampedY must stay within [${-bounds.maxOffsetY}, ${bounds.maxOffsetY}]", kotlin.math.abs(clampedY) <= bounds.maxOffsetY + 0.001f)
         assertNotNull(outClip.keyframes[AnimatableProperty.SCALE])
     }
+
+    @Test
+    fun `429 parser distinguishes insufficient_quota from transient rate limit and scrubs model names`() {
+        val quotaBody = """
+            {
+              "error": {
+                "message": "You exceeded your current quota for gpt-4o-mini, please check your plan and billing details.",
+                "type": "insufficient_quota",
+                "code": "insufficient_quota"
+              }
+            }
+        """.trimIndent()
+        val parsedQuota = AiDirectorService.parseApiError(quotaBody)
+        assertTrue(parsedQuota.isQuotaExhausted)
+        val quotaUiMsg = AiDirectorService.format429Error(AiProvider.OPENAI, parsedQuota)
+        assertTrue(quotaUiMsg.contains("quota exceeded", ignoreCase = true))
+        assertTrue(quotaUiMsg.contains("billing credits", ignoreCase = true))
+        assertFalse(quotaUiMsg.contains("gpt-", ignoreCase = true))
+
+        val rpmBody = """
+            {
+              "error": {
+                "message": "Rate limit reached for gpt-4o-mini on requests per min (RPM): Limit 3, Used 3. Please try again in 20s.",
+                "type": "requests",
+                "code": "rate_limit_exceeded"
+              }
+            }
+        """.trimIndent()
+        val parsedRpm = AiDirectorService.parseApiError(rpmBody)
+        assertFalse(parsedRpm.isQuotaExhausted)
+        val rpmUiMsg = AiDirectorService.format429Error(
+            provider = AiProvider.OPENAI,
+            parsed = parsedRpm,
+            retryAfterSec = AiDirectorService.parseRetryAfterSec("18")
+        )
+        assertTrue(rpmUiMsg.contains("rate limit reached", ignoreCase = true))
+        assertTrue(rpmUiMsg.contains("18s"))
+        assertFalse(rpmUiMsg.contains("gpt-", ignoreCase = true))
+        assertFalse(rpmUiMsg.contains("gemini-", ignoreCase = true))
+    }
 }

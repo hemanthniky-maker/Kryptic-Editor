@@ -179,6 +179,16 @@ fun KrypticEditorExpandedToolSheet(
             ((playheadMs - it.startOffsetMs).coerceIn(0L, it.trimmedDurationMs) / 1000.0)
         } ?: 0.0
     }
+    val activeTextLocalSec = remember(
+        activeText?.id,
+        activeText?.startMs,
+        activeText?.endMs,
+        playheadMs
+    ) {
+        activeText?.let {
+            ((playheadMs - it.startMs).coerceIn(0L, it.durationMs) / 1000.0)
+        } ?: 0.0
+    }
 
     val tabTitles: List<String> = when (sheet) {
         EditorSheetType.COLOR -> listOf("Adjust", "White balance", "HSL", "Detail", "Presets")
@@ -688,10 +698,12 @@ fun KrypticEditorExpandedToolSheet(
                             },
                             project = project,
                             activeText = activeText,
+                            textLocalSec = activeTextLocalSec,
                             onEditTextRequest = { onEditTextRequest(activeText) },
                             onUpdateText = onUpdateText,
                             onResetTransform = onResetActiveTextTransform,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe
                         )
                     }
 
@@ -700,10 +712,12 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = 0,
                             project = project,
                             activeText = activeText,
+                            textLocalSec = activeTextLocalSec,
                             onEditTextRequest = { onEditTextRequest(activeText) },
                             onUpdateText = onUpdateText,
                             onResetTransform = onResetActiveTextTransform,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe
                         )
                     }
 
@@ -712,10 +726,12 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = 1,
                             project = project,
                             activeText = activeText,
+                            textLocalSec = activeTextLocalSec,
                             onEditTextRequest = { onEditTextRequest(activeText) },
                             onUpdateText = onUpdateText,
                             onResetTransform = onResetActiveTextTransform,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe
                         )
                     }
                 }
@@ -1364,13 +1380,20 @@ private fun ExpandedTextContent(
     subTab: Int,
     project: EditorProject,
     activeText: EditorTextOverlay,
+    textLocalSec: Double = 0.0,
     onEditTextRequest: () -> Unit,
     onUpdateText: (String, Boolean, (EditorTextOverlay) -> EditorTextOverlay) -> Unit,
     onResetTransform: () -> Unit,
-    onCommitContinuousEdit: () -> Unit
+    onCommitContinuousEdit: () -> Unit,
+    onToggleKeyframe: (AnimatableProperty) -> Unit = {}
 ) {
     when (subTab) {
-        0 -> { // Free Transform (Pos X, Pos Y, Scale, Angle, Font Size)
+        0 -> { // Free Transform (Pos X, Pos Y, Scale, Angle, Opacity, Font Size)
+            val evalX = activeText.effectivePositionXAt(textLocalSec)
+            val evalY = activeText.effectivePositionYAt(textLocalSec)
+            val evalScale = activeText.effectiveScaleAt(textLocalSec)
+            val evalRot = activeText.effectiveRotationAt(textLocalSec)
+            val evalOpacity = activeText.effectiveOpacityAt(textLocalSec)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SheetPillButton(label = "Edit Text", icon = Icons.Rounded.Edit, selected = false, onClick = onEditTextRequest)
                 if (!activeText.isTransformDefault) {
@@ -1379,47 +1402,77 @@ private fun ExpandedTextContent(
             }
             KrypticSheetSlider(
                 label = "Horizontal Position (X)",
-                valueText = "${(activeText.normalizedX * 100f).roundToInt()}%",
-                value = activeText.normalizedX,
+                valueText = "${(evalX * 100f).roundToInt()}%",
+                value = evalX,
                 range = 0.08f..0.92f,
                 isCenterZero = true,
                 zeroPoint = 0.5f,
                 onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(normalizedX = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateText(activeText.id, true) { it.copy(normalizedX = 0.5f) } }
+                onReset = { onUpdateText(activeText.id, true) { it.copy(normalizedX = 0.5f) } },
+                keyframeTrack = activeText.keyframes[AnimatableProperty.POSITION_X].orEmpty(),
+                keyframeLocalSec = textLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.POSITION_X) },
+                keyframeTagPrefix = "text_position_x"
             )
             KrypticSheetSlider(
                 label = "Vertical Position (Y)",
-                valueText = "${(activeText.normalizedY * 100f).roundToInt()}%",
-                value = activeText.normalizedY,
+                valueText = "${(evalY * 100f).roundToInt()}%",
+                value = evalY,
                 range = 0.08f..0.92f,
                 isCenterZero = true,
                 zeroPoint = 0.5f,
                 onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(normalizedY = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateText(activeText.id, true) { it.copy(normalizedY = 0.78f) } }
+                onReset = { onUpdateText(activeText.id, true) { it.copy(normalizedY = 0.78f) } },
+                keyframeTrack = activeText.keyframes[AnimatableProperty.POSITION_Y].orEmpty(),
+                keyframeLocalSec = textLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.POSITION_Y) },
+                keyframeTagPrefix = "text_position_y"
             )
             KrypticSheetSlider(
                 label = "Scale",
-                valueText = String.format(Locale.US, "%.2fx", activeText.scale),
-                value = activeText.scale,
+                valueText = String.format(Locale.US, "%.2fx", evalScale),
+                value = evalScale,
                 range = 0.4f..3.0f,
                 isCenterZero = true,
                 zeroPoint = 1f,
                 onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(scale = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateText(activeText.id, true) { it.copy(scale = 1f) } }
+                onReset = { onUpdateText(activeText.id, true) { it.copy(scale = 1f) } },
+                keyframeTrack = activeText.keyframes[AnimatableProperty.SCALE].orEmpty(),
+                keyframeLocalSec = textLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.SCALE) },
+                keyframeTagPrefix = "text_scale"
             )
             KrypticSheetSlider(
                 label = "Rotation Angle",
-                valueText = String.format(Locale.US, "%+.0f°", activeText.rotationDeg),
-                value = activeText.rotationDeg,
+                valueText = String.format(Locale.US, "%+.0f°", evalRot),
+                value = evalRot,
                 range = -180f..180f,
                 isCenterZero = true,
                 zeroPoint = 0f,
                 onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(rotationDeg = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateText(activeText.id, true) { it.copy(rotationDeg = 0f) } }
+                onReset = { onUpdateText(activeText.id, true) { it.copy(rotationDeg = 0f) } },
+                keyframeTrack = activeText.keyframes[AnimatableProperty.ROTATION].orEmpty(),
+                keyframeLocalSec = textLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.ROTATION) },
+                keyframeTagPrefix = "text_rotation"
+            )
+            KrypticSheetSlider(
+                label = "Opacity",
+                valueText = "${(evalOpacity * 100f).roundToInt()}%",
+                value = evalOpacity,
+                range = 0f..1f,
+                isCenterZero = false,
+                onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(opacity = v) } },
+                onValueChangeFinished = onCommitContinuousEdit,
+                onReset = { onUpdateText(activeText.id, true) { it.copy(opacity = 1f) } },
+                keyframeTrack = activeText.keyframes[AnimatableProperty.OPACITY].orEmpty(),
+                keyframeLocalSec = textLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.OPACITY) },
+                keyframeTagPrefix = "text_opacity"
             )
             KrypticSheetSlider(
                 label = "Base Font Size",
@@ -2041,12 +2094,6 @@ fun KrypticSheetSlider(
     val activeKf = remember(kfs, keyframeLocalSec) {
         if (kfs.isEmpty()) null else KeyframeInterpolator.findNear(kfs, keyframeLocalSec)
     }
-    val prevKfSec = remember(kfs, keyframeLocalSec) {
-        if (kfs.isEmpty()) null else KeyframeInterpolator.findPreviousTimeSec(kfs, keyframeLocalSec)
-    }
-    val nextKfSec = remember(kfs, keyframeLocalSec) {
-        if (kfs.isEmpty()) null else KeyframeInterpolator.findNextTimeSec(kfs, keyframeLocalSec)
-    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
@@ -2072,15 +2119,15 @@ fun KrypticSheetSlider(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(14.dp)
+                            .size(13.dp)
                             .rotate(45f)
                             .background(
-                                color = if (activeKf != null) accent else Color.Transparent,
+                                color = if (activeKf != null) KeyframeAmberActive else Color.Transparent,
                                 shape = RoundedCornerShape(2.dp)
                             )
                             .border(
                                 width = 1.6.dp,
-                                color = if (activeKf != null) accent else if (kfs.isNotEmpty()) accent.copy(alpha = 0.75f) else labelColor,
+                                color = if (activeKf != null || kfs.isNotEmpty()) KeyframeAmberActive else labelColor,
                                 shape = RoundedCornerShape(2.dp)
                             )
                     )
@@ -2098,61 +2145,6 @@ fun KrypticSheetSlider(
                     style = KrypticMonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     color = valueColor
                 )
-            }
-        }
-
-        if (kfs.isNotEmpty() && (onJumpPrevKeyframe != null || onJumpNextKeyframe != null)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (onJumpPrevKeyframe != null) {
-                    IconButton(
-                        onClick = onJumpPrevKeyframe,
-                        enabled = prevKfSec != null,
-                        modifier = Modifier.testTag(keyframeTagPrefix?.let { "kf_prev_$it" } ?: "kf_prev")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                            contentDescription = "Previous keyframe",
-                            tint = if (prevKfSec != null) accent else labelColor.copy(alpha = 0.35f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                Text(
-                    text = "${kfs.size} kf",
-                    style = KrypticMonoStyle.copy(fontSize = 11.sp),
-                    color = if (activeKf != null) accent else labelColor
-                )
-                if (activeKf != null && onSetKeyframeEasing != null) {
-                    val entries = EasingType.entries
-                    val nextEasing = entries[(entries.indexOf(activeKf.easing) + 1) % entries.size]
-                    SheetPillButton(
-                        label = activeKf.easing.label,
-                        selected = true,
-                        onClick = { onSetKeyframeEasing(nextEasing) },
-                        testTag = keyframeTagPrefix?.let { "kf_easing_$it" } ?: "kf_easing"
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                if (onJumpNextKeyframe != null) {
-                    IconButton(
-                        onClick = onJumpNextKeyframe,
-                        enabled = nextKfSec != null,
-                        modifier = Modifier.testTag(keyframeTagPrefix?.let { "kf_next_$it" } ?: "kf_next")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = "Next keyframe",
-                            tint = if (nextKfSec != null) accent else labelColor.copy(alpha = 0.35f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
             }
         }
 

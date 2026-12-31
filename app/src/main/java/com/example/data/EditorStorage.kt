@@ -526,6 +526,11 @@ object EditorStorage {
                     put("pillPaddingHFactor", t.pillPaddingHFactor.toDouble())
                     put("pillPaddingVFactor", t.pillPaddingVFactor.toDouble())
                     put("isSubtitle", t.isSubtitle)
+                    put("speakerId", t.speakerId)
+                    put("opacity", t.opacity.toDouble())
+                    if (t.keyframes.isNotEmpty()) {
+                        put("keyframes", encodeKeyframes(t.keyframes))
+                    }
                 })
             }
         })
@@ -684,7 +689,10 @@ object EditorStorage {
                     pillCornerRadiusFactor = t.optDouble("pillCornerRadiusFactor", 0.36).toFloat(),
                     pillPaddingHFactor = t.optDouble("pillPaddingHFactor", 0.55).toFloat(),
                     pillPaddingVFactor = t.optDouble("pillPaddingVFactor", 0.28).toFloat(),
-                    isSubtitle = t.optBoolean("isSubtitle", false)
+                    isSubtitle = t.optBoolean("isSubtitle", false),
+                    speakerId = t.optInt("speakerId", 1).coerceIn(1, 6),
+                    opacity = t.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                    keyframes = decodeKeyframes(t.optJSONObject("keyframes"))
                 )
             }
         }

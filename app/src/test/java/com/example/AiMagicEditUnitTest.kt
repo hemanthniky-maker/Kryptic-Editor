@@ -7,12 +7,15 @@ import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
 import com.example.data.MediaProcessor
+import com.example.data.SrtCue
+import com.example.data.SrtParser
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
 import com.example.model.AspectRatioPreset
+import com.example.model.DetectedFace
 import com.example.model.EditorClip
 import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
@@ -557,7 +560,7 @@ class AiMagicEditUnitTest {
     fun mp3ExtractionArgs_andOpenCodeTranscriptGuard_workCleanly() {
         val args = AiVideoAnalyzer.buildMp3ExtractionArgs("/tmp/clip.mp4", "/tmp/temp_audio.mp3", 90).joinToString(" ")
         assertTrue(args.contains("-fflags +genpts"))
-        assertTrue(args.contains("-vn -af aresample=async=1:first_pts=0 -ac 1 -ar 16000 -b:a 32k /tmp/temp_audio.mp3"))
+        assertTrue(args.contains("-vn -af aresample=async=1:first_pts=0 -ac 1 -ar 16000 -b:a 48k /tmp/temp_audio.mp3"))
 
         val baseAnalysis = AiMediaAnalysis(
             durationSec = 6.0,
@@ -731,5 +734,148 @@ class AiMagicEditUnitTest {
         assertTrue(joined.contains("asplit=2[afg_mix][afg_sc]"))
         assertTrue(joined.contains("[afg_mix][abg_duck]amix=inputs=2"))
         assertFalse(joined.contains("eq="))
+    }
+
+    @Test
+    fun srtParser_multiSpeakerTags_roundTripAndDistinctColors() {
+        val rawSrt = """
+            1
+            00:00:00,100 --> 00:00:01,000
+            [S1] Wait did you hear that?
+
+            2
+            00:00:01,050 --> 00:00:02,200
+            [S2] Yes I already shipped it!
+
+            3
+            00:00:02,250 --> 00:00:02,420
+            Speaker 2: Fast reply
+        """.trimIndent()
+
+        val cues = SrtParser.parse(rawSrt)
+        assertEquals(3, cues.size)
+        assertEquals(1, cues[0].speakerId)
+        assertEquals("Wait did you hear that?", cues[0].text)
+        assertEquals(2, cues[1].speakerId)
+        assertEquals("Yes I already shipped it!", cues[1].text)
+        assertEquals(2, cues[2].speakerId)
+        assertEquals("Fast reply", cues[2].text)
+
+        val serialized = SrtParser.formatSrt(cues, includeSpeakerTags = true)
+        val roundTripped = SrtParser.parse(serialized)
+        assertEquals(cues.size, roundTripped.size)
+        assertEquals(2, roundTripped[1].speakerId)
+
+        val overlays = SrtParser.toOverlays(roundTripped, trackId = "t_sub")
+        assertEquals(SrtParser.speakerColorFor(1), overlays[0].colorHex)
+        assertEquals(SrtParser.speakerColorFor(2), overlays[1].colorHex)
+        assertTrue(overlays[0].colorHex != overlays[1].colorHex)
+    }
+
+    @Test
+    fun parseWhisperWordCues_preservesFastSpeechWordsZeroDrops() {
+        val whisperWordsJson = """
+            {
+              "text": "One two three four five six seven",
+              "words": [
+                { "word": "One", "start": 0.00, "end": 0.12 },
+                { "word": "two", "start": 0.13, "end": 0.24 },
+                { "word": "three", "start": 0.25, "end": 0.37 },
+                { "word": "four", "start": 0.38, "end": 0.50 },
+                { "word": "five", "start": 0.90, "end": 1.02 },
+                { "word": "six", "start": 1.03, "end": 1.15 },
+                { "word": "seven", "start": 1.16, "end": 1.29 }
+              ]
+            }
+        """.trimIndent()
+
+        val cues = AiDirectorService.parseWhisperWordCues(whisperWordsJson)
+        val combinedWords = cues.joinToString(" ") { it.text }.split(" ").filter { it.isNotBlank() }
+        assertEquals(listOf("One", "two", "three", "four", "five", "six", "seven"), combinedWords)
+        assertTrue(cues.size >= 2)
+        assertTrue(cues[0].endSec <= cues[1].startSec + 0.001)
+    }
+
+    @Test
+    fun geminiTranscriptAndMultiFaceAndCachedSrtPrompt_workCleanly() {
+        val geminiJson = """
+            {
+              "speakerCount": 2,
+              "cues": [
+                { "startSec": 0.05, "endSec": 0.90, "text": "Look at this speed", "speaker": 1 },
+                { "startSec": 0.92, "endSec": 1.85, "text": "Not a single word missed", "speaker": 2 }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AiDirectorService.parseGeminiTranscriptJson(geminiJson, videoDurationSec = 5.0)
+        assertTrue(parsed != null)
+        val (cues, speakers) = parsed!!
+        assertEquals(2, speakers)
+        assertEquals(2, cues.size)
+        assertEquals(2, cues[1].speaker)
+
+        val multiFaceAnalysis = AiMediaAnalysis(
+            durationSec = 8.0,
+            width = 1920,
+            height = 1080,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = listOf(TimeRangeSec(0.0, 8.0)),
+            beatTimestampsSec = emptyList(),
+            faceSamples = listOf(
+                FaceSample(
+                    timeSec = 1.0,
+                    centerX = 0.25f,
+                    faces = listOf(DetectedFace(0.25f, 0.08f), DetectedFace(0.75f, 0.07f))
+                )
+            ),
+            audioMp3Base64 = null,
+            spokenTranscript = "[0.05s - 0.90s] [S1] Look at this speed",
+            detectedSpeakerCount = 2,
+            usedCachedSrt = true
+        )
+
+        val stage2Payload = AiDirectorService.buildRequestJson(
+            userPrompt = "Make a 9:16 podcast highlight",
+            analysis = multiFaceAnalysis,
+            hasBackgroundMusic = false
+        ).toString()
+
+        assertTrue(stage2Payload.contains("2faces[F1@0.25,F2@0.75]"))
+        assertTrue(stage2Payload.contains("CACHED SRT TRANSCRIPT"))
+        assertTrue(stage2Payload.contains("MULTI-SPEAKER SCENE DETECTED"))
+        assertFalse(stage2Payload.contains("inlineData"))
+
+        val stage1Payload = AiDirectorService.buildGeminiTranscribeRequestJson(
+            multiFaceAnalysis.copy(audioMp3Base64 = "ZmFrZU1QMw==")
+        ).toString()
+        assertTrue(stage1Payload.contains("inlineData"))
+        assertTrue(stage1Payload.contains("\"temperature\":0.0"))
+    }
+
+    @Test
+    fun remapSourceCaptionsToTimeline_keepsFastShortWordsAndSpeakerColors() {
+        val clip = EditorClip(
+            id = "c1",
+            sourceUriString = "file:///in.mp4",
+            cachePath = "/tmp/in.mp4",
+            displayName = "in.mp4",
+            sourceDurationMs = 5_000L,
+            trimStartMs = 0L,
+            trimEndMs = 5_000L,
+            timelineStartMs = 0L,
+            speed = 1.0f
+        )
+        val captions = listOf(
+            AiCaptionPlan(startSec = 0.20, endSec = 0.30, text = "Yeah!", speaker = 1),
+            AiCaptionPlan(startSec = 0.32, endSec = 0.85, text = "That works", speaker = 2)
+        )
+        val overlays = AiTimelineBuilder.remapSourceCaptionsToTimeline(captions, listOf(clip))
+        assertEquals(2, overlays.size)
+        assertEquals("Yeah!", overlays[0].text)
+        assertEquals(1, overlays[0].speakerId)
+        assertEquals(2, overlays[1].speakerId)
+        assertEquals(SrtParser.speakerColorFor(2), overlays[1].colorHex)
     }
 }

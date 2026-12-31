@@ -112,6 +112,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.minimumInteractiveComponentSize
+import com.example.model.AnimatableProperty
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorProject
@@ -284,6 +286,9 @@ fun KrypticEditorTimeline(
     onEnsureItemSelectedForMenu: (EditorTrackType, String) -> Unit = { _, _ -> },
     onDeleteSelected: () -> Unit = {},
     onSeekToClipRelativeSec: (timelineStartMs: Long, localSec: Double) -> Unit = { _, _ -> },
+    onToggleKeyframe: (AnimatableProperty) -> Unit = {},
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val isMultiSelect = selectedTimelineKeys.size >= 2
@@ -322,7 +327,91 @@ fun KrypticEditorTimeline(
     val dpPerSec = zoomPxPerSec.coerceIn(minZoomDpPerSec, maxZoomDpPerSec)
     val canvasWidthDp = ((canvasDurationMs / 1000f) * dpPerSec).coerceAtLeast(laneWidthDp).dp
 
-    val naturalHeightDp = timelineNaturalHeightDp(orderedTracks)
+    val keyframeTarget: KeyframeTargetState? = if (!isMultiSelect) {
+        val selClip = activeClipId?.let { id -> project.clips.firstOrNull { it.id == id } }
+        val selAudio = activeAudioClipId?.let { id -> project.audioTracks.firstOrNull { it.id == id } }
+        val selText = activeTextId?.let { id -> project.textOverlays.firstOrNull { it.id == id } }
+        when {
+            selClip != null -> {
+                val props = buildList {
+                    add(AnimatableProperty.SCALE)
+                    add(AnimatableProperty.POSITION_X)
+                    add(AnimatableProperty.POSITION_Y)
+                    add(AnimatableProperty.ROTATION)
+                    add(AnimatableProperty.OPACITY)
+                    if (selClip.hasAudio) add(AnimatableProperty.AUDIO_VOLUME)
+                    add(AnimatableProperty.COLOR_BRIGHTNESS)
+                    add(AnimatableProperty.COLOR_CONTRAST)
+                    add(AnimatableProperty.COLOR_SATURATION)
+                }
+                KeyframeTargetState(
+                    itemId = selClip.id,
+                    label = selClip.displayName,
+                    timelineStartMs = selClip.timelineStartMs,
+                    durationMs = selClip.effectiveDurationMs,
+                    localSec = ((playheadMs - selClip.timelineStartMs).coerceIn(0L, selClip.effectiveDurationMs)) / 1000.0,
+                    keyframes = selClip.keyframes,
+                    supportedProperties = props,
+                    isLocked = project.isTrackLocked(selClip.trackId)
+                )
+            }
+            selAudio != null -> KeyframeTargetState(
+                itemId = selAudio.id,
+                label = selAudio.displayName,
+                timelineStartMs = selAudio.startOffsetMs,
+                durationMs = selAudio.trimmedDurationMs,
+                localSec = ((playheadMs - selAudio.startOffsetMs).coerceIn(0L, selAudio.trimmedDurationMs)) / 1000.0,
+                keyframes = selAudio.keyframes,
+                supportedProperties = listOf(AnimatableProperty.AUDIO_VOLUME),
+                isLocked = project.isTrackLocked(selAudio.trackId)
+            )
+            selText != null -> KeyframeTargetState(
+                itemId = selText.id,
+                label = selText.text.take(18),
+                timelineStartMs = selText.startMs,
+                durationMs = selText.durationMs,
+                localSec = ((playheadMs - selText.startMs).coerceIn(0L, selText.durationMs)) / 1000.0,
+                keyframes = selText.keyframes,
+                supportedProperties = listOf(
+                    AnimatableProperty.SCALE,
+                    AnimatableProperty.POSITION_X,
+                    AnimatableProperty.POSITION_Y,
+                    AnimatableProperty.ROTATION,
+                    AnimatableProperty.OPACITY
+                ),
+                isLocked = project.isTrackLocked(selText.trackId)
+            )
+            else -> null
+        }
+    } else null
+
+    var kfStripExpanded by remember(keyframeTarget?.itemId) {
+        mutableStateOf((keyframeTarget?.totalCount ?: 0) > 0)
+    }
+    var selectedKfProperty by remember(keyframeTarget?.itemId) {
+        mutableStateOf(
+            keyframeTarget?.keyframes?.entries?.firstOrNull { it.value.isNotEmpty() }?.key
+                ?: keyframeTarget?.supportedProperties?.firstOrNull()
+                ?: AnimatableProperty.SCALE
+        )
+    }
+    val effectiveKfProperty = if (keyframeTarget != null && selectedKfProperty in keyframeTarget.supportedProperties) {
+        selectedKfProperty
+    } else {
+        keyframeTarget?.supportedProperties?.firstOrNull() ?: AnimatableProperty.SCALE
+    }
+    val displayedKfProperties: List<AnimatableProperty> = if (keyframeTarget != null && kfStripExpanded) {
+        val animatedProps = keyframeTarget.supportedProperties.filter {
+            !keyframeTarget.keyframes[it].isNullOrEmpty()
+        }
+        if (animatedProps.isEmpty()) listOf(effectiveKfProperty) else animatedProps
+    } else emptyList()
+
+    val kfStripHeightDp = if (displayedKfProperties.isNotEmpty()) {
+        (displayedKfProperties.size * 52).dp
+    } else 0.dp
+    val naturalHeightDp = timelineNaturalHeightDp(orderedTracks) + kfStripHeightDp +
+        if (keyframeTarget != null) 48.dp else 0.dp
     val extraHeightDp = if (timelineHeightDp != null) {
         (timelineHeightDp - naturalHeightDp).coerceAtLeast(0.dp)
     } else 0.dp
@@ -481,6 +570,25 @@ fun KrypticEditorTimeline(
             .then(containerHeightMod)
             .background(surfaceLow)
     ) {
+        if (keyframeTarget != null) {
+            KrypticKeyframeToolbar(
+                target = keyframeTarget,
+                selectedProperty = effectiveKfProperty,
+                isExpanded = kfStripExpanded,
+                onToggleExpanded = { kfStripExpanded = !kfStripExpanded },
+                onSelectProperty = { prop ->
+                    selectedKfProperty = prop
+                    if (!kfStripExpanded) kfStripExpanded = true
+                },
+                onToggleKeyframe = { prop ->
+                    selectedKfProperty = prop
+                    onToggleKeyframe(prop)
+                    if (!kfStripExpanded) kfStripExpanded = true
+                },
+                onSetKeyframeEasing = onSetKeyframeEasing,
+                onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -785,6 +893,20 @@ fun KrypticEditorTimeline(
                                 }
                             }
                         }
+                    }
+                }
+
+                if (keyframeTarget != null && displayedKfProperties.isNotEmpty()) {
+                    displayedKfProperties.forEach { prop ->
+                        val propKfs = keyframeTarget.keyframes[prop].orEmpty()
+                        val hasAtPlayhead = KeyframeInterpolator.findNear(propKfs, keyframeTarget.localSec) != null
+                        KeyframeStripHeaderCell(
+                            property = prop,
+                            count = propKfs.size,
+                            isActiveProperty = prop == effectiveKfProperty,
+                            hasKeyframeAtPlayhead = hasAtPlayhead,
+                            onSelect = { selectedKfProperty = prop }
+                        )
                     }
                 }
 
@@ -1565,6 +1687,22 @@ fun KrypticEditorTimeline(
                         }
                     }
 
+                    if (keyframeTarget != null && displayedKfProperties.isNotEmpty()) {
+                        displayedKfProperties.forEach { prop ->
+                            KeyframeStripLane(
+                                property = prop,
+                                keyframes = keyframeTarget.keyframes[prop].orEmpty(),
+                                target = keyframeTarget,
+                                dpPerSec = dpPerSec,
+                                isActiveProperty = prop == effectiveKfProperty,
+                                onSelectProperty = { selectedKfProperty = prop },
+                                onSeekToRelativeSec = { sec ->
+                                    onSeekToClipRelativeSec(keyframeTarget.timelineStartMs, sec)
+                                }
+                            )
+                        }
+                    }
+
                     // Blank filler lanes matching extra expanded timeline height (no icons or labels)
                     repeat(emptyRowCount) {
                         Box(
@@ -2079,42 +2217,32 @@ private fun TimelineVideoClipItem(
             onFadesCommit = onCommitFades
         )
 
-        // Clickable amber/gold keyframe diamond markers along selected clip bar
-        if (isSelected && clip.keyframes.isNotEmpty() && widthDp >= 28.dp) {
-            val uniqueTimesSec = remember(clip.keyframes) {
-                KeyframeInterpolator.allUniqueTimestampsSec(clip.keyframes)
-            }
-            val clipDurSec = (clip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
-            val localPlayheadSec = (playheadMs - clip.timelineStartMs) / 1000.0
-            uniqueTimesSec.forEachIndexed { idx, kfSec ->
-                val frac = (kfSec / clipDurSec).toFloat().coerceIn(0f, 1f)
-                val xDp = (frac * (widthDp.value - 18f).coerceAtLeast(0f)).dp
-                val isCurrent = abs(localPlayheadSec - kfSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .offset(x = xDp, y = (-2).dp)
-                        .minimumInteractiveComponentSize()
-                        .size(18.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { onSeekToRelativeSec(kfSec) }
-                        .testTag("timeline_kf_diamond_${clip.id}_$idx")
-                        .semantics { contentDescription = "Jump to keyframe at ${String.format(Locale.US, "%.2fs", kfSec)}" },
-                    contentAlignment = Alignment.Center
+        // Clean subtle amber keyframe count badge on clip bar (clickable diamonds live in dedicated KEYFRAMES strip)
+        val clipKfCount = clip.keyframes.values.sumOf { it.size }
+        if (clipKfCount > 0 && widthDp >= 40.dp) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(4.dp),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 3.dp, end = if (showSingleHandles) handleVisualWidth + 3.dp else 4.dp)
+                    .testTag("timeline_clip_kf_badge_${clip.id}")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (isCurrent) 10.dp else 8.dp)
+                            .size(5.dp)
                             .rotate(45f)
-                            .background(
-                                color = if (isCurrent) Color(0xFFFFD54F) else primary,
-                                shape = RoundedCornerShape(1.5.dp)
-                            )
-                            .border(
-                                width = if (isCurrent) 1.5.dp else 1.dp,
-                                color = Color.White,
-                                shape = RoundedCornerShape(1.5.dp)
-                            )
+                            .background(KeyframeAmberActive, RoundedCornerShape(1.dp))
+                    )
+                    Text(
+                        text = "$clipKfCount",
+                        style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+                        color = KeyframeAmberActive
                     )
                 }
             }
@@ -2527,41 +2655,31 @@ private fun TimelineAudioClipItem(
             onFadesCommit = onCommitFades
         )
 
-        if (isSelected && audioClip.keyframes.isNotEmpty() && widthDp >= 28.dp) {
-            val uniqueTimesSec = remember(audioClip.keyframes) {
-                KeyframeInterpolator.allUniqueTimestampsSec(audioClip.keyframes)
-            }
-            val clipDurSec = (audioClip.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
-            val localPlayheadSec = (playheadMs - audioClip.startOffsetMs) / 1000.0
-            uniqueTimesSec.forEachIndexed { idx, kfSec ->
-                val frac = (kfSec / clipDurSec).toFloat().coerceIn(0f, 1f)
-                val xDp = (frac * (widthDp.value - 18f).coerceAtLeast(0f)).dp
-                val isCurrent = abs(localPlayheadSec - kfSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .offset(x = xDp, y = (-2).dp)
-                        .minimumInteractiveComponentSize()
-                        .size(18.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { onSeekToRelativeSec(kfSec) }
-                        .testTag("timeline_kf_diamond_${audioClip.id}_$idx")
-                        .semantics { contentDescription = "Jump to audio keyframe at ${String.format(Locale.US, "%.2fs", kfSec)}" },
-                    contentAlignment = Alignment.Center
+        val audioKfCount = audioClip.keyframes.values.sumOf { it.size }
+        if (audioKfCount > 0 && widthDp >= 40.dp) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(4.dp),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 3.dp, end = if (showSingleHandles) handleVisualWidth + 3.dp else 4.dp)
+                    .testTag("timeline_audio_kf_badge_${audioClip.id}")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (isCurrent) 10.dp else 8.dp)
+                            .size(5.dp)
                             .rotate(45f)
-                            .background(
-                                color = if (isCurrent) Color(0xFFFFD54F) else primary,
-                                shape = RoundedCornerShape(1.5.dp)
-                            )
-                            .border(
-                                width = if (isCurrent) 1.5.dp else 1.dp,
-                                color = Color.White,
-                                shape = RoundedCornerShape(1.5.dp)
-                            )
+                            .background(KeyframeAmberActive, RoundedCornerShape(1.dp))
+                    )
+                    Text(
+                        text = "$audioKfCount",
+                        style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+                        color = KeyframeAmberActive
                     )
                 }
             }
@@ -2802,8 +2920,34 @@ private fun TimelineTextClipItem(
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
+            val textKfCount = overlay.keyframes.values.sumOf { it.size }
+            if (textKfCount > 0 && widthDp >= 48.dp) {
+                Row(
+                    modifier = Modifier
+                        .padding(start = 3.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                        .testTag("timeline_text_kf_badge_${overlay.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(4.5.dp)
+                            .rotate(45f)
+                            .background(KeyframeAmberActive, RoundedCornerShape(1.dp))
+                    )
+                    Text(
+                        text = "$textKfCount",
+                        style = KrypticMonoStyle.copy(fontSize = 8.sp, fontWeight = FontWeight.Bold),
+                        color = KeyframeAmberActive
+                    )
+                }
+            }
         }
 
         if (showSingleHandles && widthDp >= 38.dp) {

@@ -617,8 +617,15 @@ fun KrypticEditorViewport(
                             Color(ov.pillColorHex).copy(alpha = ov.pillOpacity.coerceIn(0f, 1f))
                         } else Color.Transparent
 
-                        val centerXPx = stageW * ov.normalizedX.coerceIn(0.08f, 0.92f)
-                        val centerYPx = stageH * ov.normalizedY.coerceIn(0.08f, 0.92f)
+                        val textLocalSec = ((playheadMs - ov.startMs).coerceIn(0L, ov.durationMs)) / 1000.0
+                        val evalX = ov.effectivePositionXAt(textLocalSec)
+                        val evalY = ov.effectivePositionYAt(textLocalSec)
+                        val evalScale = ov.effectiveScaleAt(textLocalSec)
+                        val evalRot = ov.effectiveRotationAt(textLocalSec)
+                        val evalOpacity = ov.effectiveOpacityAt(textLocalSec)
+
+                        val centerXPx = stageW * evalX
+                        val centerYPx = stageH * evalY
                         val leftXPx = (centerXPx - overlaySize.width / 2f).roundToInt()
                         val topYPx = (centerYPx - overlaySize.height / 2f).roundToInt()
 
@@ -631,13 +638,14 @@ fun KrypticEditorViewport(
                                 .widthIn(max = maxTextWidthDp)
                                 .onSizeChanged { textOverlaySizes[ov.id] = it }
                                 .graphicsLayer {
-                                    scaleX = ov.scale.coerceIn(0.4f, 3.0f)
-                                    scaleY = ov.scale.coerceIn(0.4f, 3.0f)
-                                    rotationZ = ov.rotationDeg.coerceIn(-180f, 180f)
+                                    scaleX = evalScale
+                                    scaleY = evalScale
+                                    rotationZ = evalRot
+                                    alpha = evalOpacity
                                 }
                                 .then(
                                     if (isSelected) {
-                                        val invScale = 1f / ov.scale.coerceIn(0.4f, 3.0f)
+                                        val invScale = 1f / evalScale.coerceIn(0.4f, 3.0f)
                                         Modifier.drawWithContent {
                                             drawContent()
                                             drawRoundRect(

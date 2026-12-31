@@ -14,6 +14,7 @@ import android.speech.SpeechRecognizer
 import android.util.Base64
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
+import com.example.model.DetectedFace
 import com.example.model.FaceSample
 import com.example.model.TimeRangeSec
 import com.google.mlkit.vision.common.InputImage
@@ -64,13 +65,13 @@ object AiVideoAnalyzer {
         "-af", "aresample=async=1:first_pts=0",
         "-ac", "1",
         "-ar", PCM_SAMPLE_RATE.toString(),
-        "-b:a", "32k",
+        "-b:a", "48k",
         outputMp3Path
     )
 
     /**
      * Extracts speech vs. silence ranges, compact MP3/transcript audio context,
-     * music beat timestamps, and sampled face X positions.
+     * music beat timestamps, and multi-face X positions.
      */
     suspend fun analyze(
         context: Context,
@@ -81,6 +82,7 @@ object AiVideoAnalyzer {
         hasAudio: Boolean,
         provider: AiProvider = AiProvider.GEMINI,
         musicPath: String? = null,
+        skipAudioExtraction: Boolean = false,
         onSessionCreated: (Long) -> Unit = {},
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): AiMediaAnalysis = withContext(Dispatchers.IO) {
@@ -167,7 +169,7 @@ object AiVideoAnalyzer {
             var audioMp3Base64: String? = null
             var audioMp3Bytes: ByteArray? = null
             var spokenTranscript: String? = null
-            if (hasAudio && (speechRanges.isNotEmpty() || provider.supportsAudioUpload)) {
+            if (!skipAudioExtraction && hasAudio && (speechRanges.isNotEmpty() || provider.supportsAudioUpload)) {
                 if (provider.supportsAudioUpload) {
                     onProgress(0.28f, "Extracting speech audio…")
                     val mp3File = File(tempDir, "temp_audio.mp3")
@@ -206,7 +208,7 @@ object AiVideoAnalyzer {
 
             coroutineContext.ensureActive()
 
-            // 4. Smart subject framing: sample frames every ~1 second + ML Kit Face Detection
+            // 4. Smart multi-speaker subject framing: sample frames + ML Kit multi-face detection
             onProgress(0.38f, "Tracking subject faces…")
             val faceSamples = detectFaceCenters(
                 videoPath = videoPath,
@@ -220,7 +222,7 @@ object AiVideoAnalyzer {
                 val pcm = videoPcmBytes ?: extractMonoPcmBytes(
                     videoPath = videoPath,
                     tempDir = tempDir,
-                    maxSec = min(90, maxSec),
+                    maxSec = maxSec,
                     onSessionCreated = onSessionCreated
                 )?.also { videoPcmBytes = it }
                 if (pcm != null && pcm.isNotEmpty()) {
@@ -231,6 +233,8 @@ object AiVideoAnalyzer {
             } else {
                 emptyList()
             }
+
+            val maxVisibleFaces = faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
 
             AiMediaAnalysis(
                 durationSec = durationSec,
@@ -244,7 +248,8 @@ object AiVideoAnalyzer {
                 audioMp3Base64 = audioMp3Base64,
                 audioMp3Bytes = audioMp3Bytes,
                 spokenTranscript = spokenTranscript,
-                fineSpeechWindows = fineSpeechWindows
+                fineSpeechWindows = fineSpeechWindows,
+                detectedSpeakerCount = maxVisibleFaces
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
@@ -550,7 +555,7 @@ object AiVideoAnalyzer {
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.12f)
+            .setMinFaceSize(0.08f)
             .build()
 
         val detector = FaceDetection.getClient(options)
@@ -564,12 +569,13 @@ object AiVideoAnalyzer {
                 val timeUs = (timeSec * 1_000_000.0).toLong().coerceAtLeast(0L)
                 val frame = extractScaledFrame(retriever, timeUs, maxWidth = 480)
                 if (frame != null) {
-                    val centerX = try {
-                        detectLargestFaceCenterX(detector, frame)
+                    val detectedFaces = try {
+                        detectAllFacesInFrame(detector, frame)
                     } finally {
                         if (!frame.isRecycled) frame.recycle()
                     }
-                    samples += FaceSample(timeSec = timeSec, centerX = centerX)
+                    val primaryX = detectedFaces.maxByOrNull { it.areaFrac }?.centerX ?: 0.5f
+                    samples += FaceSample(timeSec = timeSec, centerX = primaryX, faces = detectedFaces)
                 } else {
                     samples += FaceSample(timeSec = timeSec, centerX = 0.5f)
                 }
@@ -612,23 +618,29 @@ object AiVideoAnalyzer {
         }
     }.getOrNull()
 
-    private suspend fun detectLargestFaceCenterX(
+    private suspend fun detectAllFacesInFrame(
         detector: com.google.mlkit.vision.face.FaceDetector,
         bitmap: Bitmap
-    ): Float = suspendCancellableCoroutine { cont ->
+    ): List<DetectedFace> = suspendCancellableCoroutine { cont ->
         val inputImage = InputImage.fromBitmap(bitmap, 0)
+        val frameArea = (bitmap.width * bitmap.height).coerceAtLeast(1).toFloat()
         detector.process(inputImage)
             .addOnSuccessListener { faces ->
-                val largest = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
-                val normalizedX = if (largest != null && bitmap.width > 0) {
-                    (largest.boundingBox.exactCenterX() / bitmap.width.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0.5f
-                }
-                if (cont.isActive) cont.resume(normalizedX)
+                val list = faces
+                    .filter { bitmap.width > 0 && bitmap.height > 0 }
+                    .map { face ->
+                        val box = face.boundingBox
+                        val cx = (box.exactCenterX() / bitmap.width.toFloat()).coerceIn(0f, 1f)
+                        val area = ((box.width().coerceAtLeast(1) * box.height().coerceAtLeast(1)).toFloat() / frameArea)
+                            .coerceIn(0.001f, 1f)
+                        DetectedFace(centerX = round2(cx.toDouble()).toFloat(), areaFrac = area)
+                    }
+                    .sortedBy { it.centerX }
+                    .take(4)
+                if (cont.isActive) cont.resume(list)
             }
             .addOnFailureListener {
-                if (cont.isActive) cont.resume(0.5f)
+                if (cont.isActive) cont.resume(emptyList())
             }
     }
 
@@ -700,7 +712,7 @@ object AiVideoAnalyzer {
                 merged += r
             }
         }
-        return merged.take(120)
+        return merged.take(300)
     }
 
     private fun round2(value: Double): Double =

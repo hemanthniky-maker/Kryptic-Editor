@@ -323,17 +323,40 @@ data class EditorTextOverlay(
     val pillCornerRadiusFactor: Float = 0.36f,
     val pillPaddingHFactor: Float = 0.55f,
     val pillPaddingVFactor: Float = 0.28f,
-    val isSubtitle: Boolean = false
+    val isSubtitle: Boolean = false,
+    val speakerId: Int = 1,
+    val opacity: Float = 1f,
+    val keyframes: Map<AnimatableProperty, List<Keyframe>> = emptyMap()
 ) {
     val durationMs: Long
         get() = (endMs - startMs).coerceAtLeast(250L)
+
+    val hasKeyframes: Boolean
+        get() = keyframes.values.any { it.isNotEmpty() }
+
+    fun effectivePositionXAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.POSITION_X, localTimeSec, normalizedX).coerceIn(0.08f, 0.92f)
+
+    fun effectivePositionYAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.POSITION_Y, localTimeSec, normalizedY).coerceIn(0.08f, 0.92f)
+
+    fun effectiveScaleAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.SCALE, localTimeSec, scale).coerceIn(0.4f, 3.0f)
+
+    fun effectiveRotationAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.ROTATION, localTimeSec, rotationDeg).coerceIn(-180f, 180f)
+
+    fun effectiveOpacityAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.OPACITY, localTimeSec, opacity).coerceIn(0.0f, 1.0f)
 
     val isTransformDefault: Boolean
         get() = abs(normalizedX - 0.5f) < 0.002f &&
             abs(normalizedY - 0.78f) < 0.002f &&
             abs(scale - 1f) < 0.005f &&
             abs(rotationDeg) < 0.1f &&
-            abs(fontSizeSp - 22f) < 0.2f
+            abs(opacity - 1f) < 0.01f &&
+            abs(fontSizeSp - 22f) < 0.2f &&
+            !hasKeyframes
 
     val isStyleModified: Boolean
         get() = fontKey != "nunito_sans" ||
@@ -821,6 +844,8 @@ data class EditorUiState(
     val aiMusicUriString: String? = null,
     val aiMusicDisplayName: String? = null,
     val aiMagicState: AiMagicEditState = AiMagicEditState.Idle,
+    val cachedAiSrtInfo: CachedAiSrtInfo? = null,
+    val aiForceRetranscribe: Boolean = false,
     val pending4kImportPrompt: Pending4kImportPrompt? = null,
     val fourKTranscodeState: FourKTranscodeState = FourKTranscodeState.Idle
 ) {

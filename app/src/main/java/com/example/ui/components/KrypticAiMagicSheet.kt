@@ -22,10 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -74,6 +76,7 @@ import com.example.model.AiMagicEditState
 import com.example.model.AiMagicPreset
 import com.example.model.AiProvider
 import com.example.model.AiProviderSettings
+import com.example.model.CachedAiSrtInfo
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -424,6 +427,9 @@ fun KrypticAiMagicBottomSheet(
     aiMusicName: String?,
     stripMetadata: Boolean,
     editState: AiMagicEditState,
+    cachedSrtInfo: CachedAiSrtInfo? = null,
+    forceRetranscribe: Boolean = false,
+    onToggleForceRetranscribe: (Boolean) -> Unit = {},
     onToggleStripMetadata: (Boolean) -> Unit,
     onPickMusic: () -> Unit,
     onClearMusic: () -> Unit,
@@ -565,6 +571,87 @@ fun KrypticAiMagicBottomSheet(
                     .fillMaxWidth()
                     .testTag("ai_magic_prompt_input")
             )
+
+            // Saved SRT transcript cache banner (avoids repeated audio uploads/credits)
+            if (cachedSrtInfo != null) {
+                val usingCachedSrt = !forceRetranscribe
+                Surface(
+                    color = if (usingCachedSrt) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (usingCachedSrt) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_magic_cached_srt_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (usingCachedSrt) Icons.Rounded.ClosedCaption else Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = if (usingCachedSrt) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            val speakerSuffix = if (cachedSrtInfo.speakerCount > 1) {
+                                " · ${cachedSrtInfo.speakerCount} speakers"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = if (usingCachedSrt) {
+                                    "Saved SRT ready · ${cachedSrtInfo.cueCount} cues$speakerSuffix"
+                                } else {
+                                    "Will re-transcribe audio"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (usingCachedSrt) {
+                                    "Reuses saved SRT without re-sending audio"
+                                } else {
+                                    "Refreshes saved SRT from clip audio"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onToggleForceRetranscribe(!forceRetranscribe) },
+                            enabled = !isRunning,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("ai_magic_retranscribe_toggle")
+                        ) {
+                            Text(
+                                text = if (usingCachedSrt) "Re-transcribe" else "Use SRT",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+                    }
+                }
+            }
 
             // Optional background music picker
             Surface(

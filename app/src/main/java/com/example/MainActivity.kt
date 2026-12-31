@@ -298,6 +298,7 @@ private fun KrypticEditorApp(
                     editorAiMusicPickerLauncher.launch(arrayOf("audio/*"))
                 },
                 onClearAiBackgroundMusic = editorViewModel::clearAiBackgroundMusic,
+                onSetAiForceRetranscribe = editorViewModel::setAiForceRetranscribe,
                 onStartAiMagicEdit = { prompt ->
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)

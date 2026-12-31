@@ -462,7 +462,68 @@ object EditorExporter {
             val clampedEnd = overlay.endMs.coerceIn(clampedStart + 100L, totalDurationMs)
             val startSec = fmtSec(clampedStart)
             val endSec = fmtSec(clampedEnd)
-            filterParts += "[$currentVLabel][$inputIdx:v]overlay=0:0:enable='between(t,$startSec,$endSec)'[$nextLabel]"
+            val durSec = ((clampedEnd - clampedStart).coerceAtLeast(100L)) / 1000.0
+
+            val opKfs = overlay.keyframes[AnimatableProperty.OPACITY].orEmpty()
+            val posXKfs = overlay.keyframes[AnimatableProperty.POSITION_X].orEmpty()
+            val posYKfs = overlay.keyframes[AnimatableProperty.POSITION_Y].orEmpty()
+
+            val ovInputRef = if (opKfs.isNotEmpty()) {
+                val rawExpr = KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = opKfs,
+                    defaultValue = overlay.opacity.coerceIn(0f, 1f),
+                    timeVar = "t",
+                    timeShiftSec = clampedStart / 1000.0,
+                    clampMin = 0.0f,
+                    clampMax = 1.0f
+                )
+                val alphaLabel = "vova$idx"
+                filterParts += "[$inputIdx:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*($rawExpr)'[$alphaLabel]"
+                "[$alphaLabel]"
+            } else if (overlay.opacity < 0.995f) {
+                val alphaLabel = "vova$idx"
+                val opStr = fmtFloat(overlay.opacity.coerceIn(0f, 1f))
+                filterParts += "[$inputIdx:v]format=rgba,colorchannelmixer=aa=$opStr[$alphaLabel]"
+                "[$alphaLabel]"
+            } else {
+                "[$inputIdx:v]"
+            }
+
+            val xExpr = if (posXKfs.isNotEmpty()) {
+                val shifted = posXKfs.map { kf ->
+                    kf.copy(timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, durSec))
+                }
+                val kfExpr = KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = shifted,
+                    defaultValue = overlay.normalizedX.coerceIn(0.08f, 0.92f),
+                    timeVar = "t",
+                    timeShiftSec = clampedStart / 1000.0,
+                    clampMin = 0.08f,
+                    clampMax = 0.92f
+                )
+                val baseX = fmtFloat(overlay.normalizedX.coerceIn(0.08f, 0.92f))
+                "(($kfExpr)-($baseX))*W"
+            } else {
+                "0"
+            }
+            val yExpr = if (posYKfs.isNotEmpty()) {
+                val shifted = posYKfs.map { kf ->
+                    kf.copy(timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, durSec))
+                }
+                val kfExpr = KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = shifted,
+                    defaultValue = overlay.normalizedY.coerceIn(0.08f, 0.92f),
+                    timeVar = "t",
+                    timeShiftSec = clampedStart / 1000.0,
+                    clampMin = 0.08f,
+                    clampMax = 0.92f
+                )
+                val baseY = fmtFloat(overlay.normalizedY.coerceIn(0.08f, 0.92f))
+                "(($kfExpr)-($baseY))*H"
+            } else {
+                "0"
+            }
+            filterParts += "[$currentVLabel]${ovInputRef}overlay=x='$xExpr':y='$yExpr':enable='between(t,$startSec,$endSec)'[$nextLabel]"
             currentVLabel = nextLabel
         }
 

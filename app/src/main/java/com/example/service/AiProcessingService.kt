@@ -15,8 +15,10 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.AiDirectorService
+import com.example.data.AiTranscriptCache
 import com.example.data.AiVideoAnalyzer
 import com.example.data.MediaProcessor
+import com.example.model.AiCaptionPlan
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
@@ -61,7 +63,9 @@ data class AiServiceRequest(
     val musicCachePath: String?,
     val musicUriString: String?,
     val musicDisplayName: String?,
-    val musicDurationMs: Long
+    val musicDurationMs: Long,
+    val forceRetranscribe: Boolean = false,
+    val existingProjectSubtitles: List<AiCaptionPlan> = emptyList()
 )
 
 class AiProcessingService : Service() {
@@ -105,24 +109,87 @@ class AiProcessingService : Service() {
 
         activeJob = serviceScope.launch {
             try {
-                val analysis = AiVideoAnalyzer.analyze(
-                    context = applicationContext,
+                val mediaSig = AiTranscriptCache.computeMediaSignature(
                     videoPath = request.videoPath,
-                    durationMs = request.durationMs,
-                    width = request.width,
-                    height = request.height,
-                    hasAudio = request.hasAudio,
-                    provider = request.provider,
-                    musicPath = request.musicCachePath,
-                    onSessionCreated = { activeFfmpegSessionId = it },
-                    onProgress = { pct, stage ->
-                        updateProgress(pct, stage)
-                    }
+                    durationMs = request.durationMs
                 )
+                var cachedSrt = if (!request.forceRetranscribe) {
+                    AiTranscriptCache.loadCachedSrtBySignature(applicationContext, mediaSig)
+                } else {
+                    null
+                }
+                if (cachedSrt == null &&
+                    !request.forceRetranscribe &&
+                    request.existingProjectSubtitles.isNotEmpty()
+                ) {
+                    cachedSrt = AiTranscriptCache.saveCachedSrt(
+                        context = applicationContext,
+                        signature = mediaSig,
+                        captions = request.existingProjectSubtitles
+                    )
+                }
+
+                val hasMusic = !request.musicCachePath.isNullOrBlank()
+                val cachedFeatures = if (!hasMusic) {
+                    AiTranscriptCache.loadCachedMediaFeatures(applicationContext, mediaSig)
+                } else {
+                    null
+                }
+
+                val rawAnalysis = if (cachedFeatures != null && (cachedSrt != null || !request.hasAudio)) {
+                    updateProgress(0.45f, "Reusing saved SRT & media analysis…")
+                    val faceSpeakers = cachedFeatures.faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
+                    AiMediaAnalysis(
+                        durationSec = cachedFeatures.durationSec,
+                        width = cachedFeatures.width,
+                        height = cachedFeatures.height,
+                        hasAudio = cachedFeatures.hasAudio,
+                        silenceRanges = cachedFeatures.silenceRanges,
+                        speechRanges = cachedFeatures.speechRanges,
+                        beatTimestampsSec = cachedFeatures.beatTimestampsSec,
+                        faceSamples = cachedFeatures.faceSamples,
+                        fineSpeechWindows = cachedFeatures.fineSpeechWindows,
+                        detectedSpeakerCount = faceSpeakers
+                    )
+                } else {
+                    AiVideoAnalyzer.analyze(
+                        context = applicationContext,
+                        videoPath = request.videoPath,
+                        durationMs = request.durationMs,
+                        width = request.width,
+                        height = request.height,
+                        hasAudio = request.hasAudio,
+                        provider = request.provider,
+                        musicPath = request.musicCachePath,
+                        skipAudioExtraction = (cachedSrt != null),
+                        onSessionCreated = { activeFfmpegSessionId = it },
+                        onProgress = { pct, stage ->
+                            updateProgress(pct, stage)
+                        }
+                    ).also { analyzed ->
+                        if (!hasMusic) {
+                            AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
+                        }
+                    }
+                }
+
+                val analysis = if (cachedSrt != null) {
+                    updateProgress(0.64f, "Reusing saved SRT (${cachedSrt.info.cueCount} cues · audio skipped)…")
+                    rawAnalysis.copy(
+                        audioMp3Base64 = null,
+                        audioMp3Bytes = null,
+                        spokenTranscript = cachedSrt.promptTranscript,
+                        detectedSpeakerCount = maxOf(rawAnalysis.detectedSpeakerCount, cachedSrt.info.speakerCount),
+                        usedCachedSrt = true
+                    )
+                } else {
+                    rawAnalysis
+                }
 
                 val providerName = request.provider.displayName
                 updateProgress(0.68f, "Directing edit with $providerName…")
 
+                var transcriptSaved = false
                 val planResult = AiDirectorService.generateEditPlan(
                     context = applicationContext,
                     provider = request.provider,
@@ -131,7 +198,16 @@ class AiProcessingService : Service() {
                     customBaseUrl = request.customBaseUrl,
                     userPrompt = request.userPrompt,
                     analysis = analysis,
-                    hasBackgroundMusic = !request.musicCachePath.isNullOrBlank()
+                    hasBackgroundMusic = hasMusic,
+                    onTranscriptGenerated = { captions, _ ->
+                        if (captions.isNotEmpty()) {
+                            AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
+                            transcriptSaved = true
+                        }
+                    },
+                    onStageProgress = { pct, stage ->
+                        updateProgress(pct, stage)
+                    }
                 )
 
                 val plan = planResult.getOrElse { err ->
@@ -140,6 +216,10 @@ class AiProcessingService : Service() {
                     )
                     finishForeground()
                     return@launch
+                }
+
+                if (!transcriptSaved && cachedSrt == null && plan.captions.isNotEmpty()) {
+                    AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, plan.captions)
                 }
 
                 updateProgress(0.96f, "Applying timeline edits…")

@@ -524,7 +524,8 @@ object AiFfmpegMapper {
                 append(" --> ")
                 append(formatSrtTime(cap.endSec))
                 append('\n')
-                append(cap.text.replace('\r', ' ').replace('\n', ' ').replace("-->", "->").trim())
+                val (_, clean) = SrtParser.extractSpeakerAndCleanText(cap.text)
+                append(clean.replace('\r', ' ').replace('\n', ' ').replace("-->", "->").trim())
                 append("\n\n")
             }
         }

@@ -99,15 +99,16 @@ object AiTimelineBuilder {
                 val overlapStart = maxOf(cut.startSec, cap.startSec)
                 val overlapEnd = minOf(cut.endSec, cap.endSec)
                 val srcOverlap = overlapEnd - overlapStart
-                if (srcOverlap < 0.10) continue
+                if (srcOverlap < 0.06) continue
 
                 val outStart = timelineCursorSec + ((overlapStart - cut.startSec) / speed)
                 val outEnd = timelineCursorSec + ((overlapEnd - cut.startSec) / speed)
-                if (outEnd - outStart >= 0.15) {
+                if (outEnd - outStart >= 0.09) {
                     mapped += AiCaptionPlan(
                         startSec = round3(outStart),
                         endSec = round3(outEnd),
-                        text = txt
+                        text = txt,
+                        speaker = cap.speaker.coerceIn(1, 6)
                     )
                 }
             }
@@ -119,17 +120,17 @@ object AiTimelineBuilder {
         for (item in sorted) {
             val prev = nonOverlapping.lastOrNull()
             if (prev != null && item.startSec < prev.endSec) {
-                if (item.startSec - prev.startSec >= 0.16) {
+                if (item.startSec - prev.startSec >= 0.11) {
                     nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endSec = round3(item.startSec))
-                    if (item.endSec - item.startSec >= 0.14) {
+                    if (item.endSec - item.startSec >= 0.09) {
                         nonOverlapping += item
                     }
                 } else {
                     val mid = round3((prev.endSec + item.startSec) * 0.5)
-                    if (mid - prev.startSec >= 0.14 && item.endSec - mid >= 0.14) {
+                    if (mid - prev.startSec >= 0.09 && item.endSec - mid >= 0.09) {
                         nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endSec = mid)
                         nonOverlapping += item.copy(startSec = mid)
-                    } else if (item.endSec - prev.endSec >= 0.16) {
+                    } else if (item.endSec - prev.endSec >= 0.11) {
                         nonOverlapping += item.copy(startSec = round3(prev.endSec))
                     }
                 }
@@ -142,7 +143,8 @@ object AiTimelineBuilder {
 
     /**
      * Remaps source-audio-time captions onto edited timeline V1 clips as EditorTextOverlay cues.
-     * Anchors start times tightly to spoken onset without cumulative late domino drift.
+     * Anchors start times tightly to spoken onset without cumulative late domino drift,
+     * and preserves speaker diarization + distinct multi-speaker colors.
      */
     fun remapSourceCaptionsToTimeline(
         captions: List<AiCaptionPlan>,
@@ -152,6 +154,7 @@ object AiTimelineBuilder {
     ): List<EditorTextOverlay> {
         if (captions.isEmpty() || timelineClips.isEmpty()) return emptyList()
         val orderedClips = timelineClips.sortedBy { it.timelineStartMs }
+        val hasMultiSpeakers = captions.any { it.speaker > 1 }
         val speechMs = speechWindows.map {
             (it.startSec * 1000.0).roundToLong() to (it.endSec * 1000.0).roundToLong()
         }
@@ -170,7 +173,7 @@ object AiTimelineBuilder {
                     // Gently snap leading edge within [-80ms, +120ms] if a word onset starts nearby
                     val nearStart = speechMs.minByOrNull { abs(it.first - capStartSrcMs) }
                     if (nearStart != null && (nearStart.first - capStartSrcMs) in -80L..120L &&
-                        nearStart.first < capEndSrcMs - 140L
+                        nearStart.first < capEndSrcMs - 90L
                     ) {
                         capStartSrcMs = nearStart.first
                     }
@@ -178,17 +181,18 @@ object AiTimelineBuilder {
 
                 val overlapStartSrc = maxOf(clip.trimStartMs, capStartSrcMs)
                 val overlapEndSrc = minOf(clip.trimEndMs, capEndSrcMs)
-                if (overlapEndSrc - overlapStartSrc < 100L) continue
+                if (overlapEndSrc - overlapStartSrc < 60L) continue
 
                 val mappedStartMs = clip.timelineStartMs +
                     ((overlapStartSrc - clip.trimStartMs) / spd).roundToLong()
                 val rawMappedEndMs = clip.timelineStartMs +
                     ((overlapEndSrc - clip.trimStartMs) / spd).roundToLong()
-                val maxAllowedStart = (clipEndMs - 140L).coerceAtLeast(clip.timelineStartMs)
+                val maxAllowedStart = (clipEndMs - 90L).coerceAtLeast(clip.timelineStartMs)
                 val safeStart = mappedStartMs.coerceIn(clip.timelineStartMs, maxAllowedStart)
-                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 140L).coerceAtMost(clipEndMs)
-                if (safeEnd - safeStart < 140L) continue
+                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 90L).coerceAtMost(clipEndMs)
+                if (safeEnd - safeStart < 90L) continue
 
+                val speakerId = cap.speaker.coerceIn(1, 6)
                 rawOverlays += EditorTextOverlay(
                     trackId = subtitleTrackId,
                     text = text,
@@ -196,7 +200,9 @@ object AiTimelineBuilder {
                     endMs = safeEnd,
                     normalizedX = 0.5f,
                     normalizedY = 0.78f,
-                    isSubtitle = true
+                    colorHex = if (hasMultiSpeakers) SrtParser.speakerColorFor(speakerId) else 0xFFFFFFFFL,
+                    isSubtitle = true,
+                    speakerId = speakerId
                 )
             }
         }
@@ -207,17 +213,17 @@ object AiTimelineBuilder {
             val prev = nonOverlapping.lastOrNull()
             if (prev != null && ov.startMs < prev.endMs) {
                 // Trim previous cue end to preserve current cue onset without domino-shifting late
-                if (ov.startMs - prev.startMs >= 150L) {
+                if (ov.startMs - prev.startMs >= 100L) {
                     nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = ov.startMs)
-                    if (ov.endMs - ov.startMs >= 140L) {
+                    if (ov.endMs - ov.startMs >= 90L) {
                         nonOverlapping += ov
                     }
                 } else {
                     val mid = (prev.endMs + ov.startMs) / 2L
-                    if (mid - prev.startMs >= 140L && ov.endMs - mid >= 140L) {
+                    if (mid - prev.startMs >= 90L && ov.endMs - mid >= 90L) {
                         nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = mid)
                         nonOverlapping += ov.copy(startMs = mid)
-                    } else if (ov.endMs - prev.endMs >= 150L) {
+                    } else if (ov.endMs - prev.endMs >= 100L) {
                         nonOverlapping += ov.copy(startMs = prev.endMs)
                     }
                 }
