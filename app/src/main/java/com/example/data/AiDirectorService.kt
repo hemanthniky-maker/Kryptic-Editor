@@ -28,9 +28,12 @@ import java.util.concurrent.TimeUnit
 
 object AiDirectorService {
 
-    private const val MODEL_ID = "gemini-2.5-flash-lite"
-    private const val ENDPOINT_URL =
-        "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_ID:generateContent"
+    private const val BASE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    private val PREFERRED_MODEL_IDS = listOf(
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash"
+    )
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val validAspectRatios = setOf("9:16", "16:9", "1:1")
@@ -67,35 +70,149 @@ object AiDirectorService {
             hasBackgroundMusic = hasBackgroundMusic
         ).toString()
 
+        runCatching {
+            val triedModels = mutableSetOf<String>()
+            var lastNotFoundMessage: String? = null
+
+            for (modelId in PREFERRED_MODEL_IDS) {
+                triedModels += modelId
+                val attempt = callGenerateContent(modelId, cleanedKey, requestPayload)
+                if (attempt.succeeded) {
+                    return@runCatching parseAndSanitizePlan(
+                        rawPlanJson = attempt.candidateText!!,
+                        videoDurationSec = analysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic
+                    )
+                }
+                if (attempt.httpCode != 404) {
+                    throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
+                }
+                lastNotFoundMessage = attempt.errorMessage
+            }
+
+            // If all preferred model IDs returned 404, query ListModels for this key's authorized model
+            val discovered = discoverAvailableModel(cleanedKey, exclude = triedModels)
+            if (discovered != null) {
+                val attempt = callGenerateContent(discovered, cleanedKey, requestPayload)
+                if (attempt.succeeded) {
+                    return@runCatching parseAndSanitizePlan(
+                        rawPlanJson = attempt.candidateText!!,
+                        videoDurationSec = analysis.durationSec,
+                        hasBackgroundMusic = hasBackgroundMusic
+                    )
+                }
+                throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
+            }
+
+            throw IOException(
+                lastNotFoundMessage ?: "No compatible Gemini Flash model was found for this API key (HTTP 404)."
+            )
+        }
+    }
+
+    private data class GenerateAttempt(
+        val succeeded: Boolean,
+        val httpCode: Int,
+        val candidateText: String? = null,
+        val errorMessage: String? = null
+    )
+
+    private fun callGenerateContent(
+        modelId: String,
+        apiKey: String,
+        requestPayload: String
+    ): GenerateAttempt {
         val request = Request.Builder()
-            .url(ENDPOINT_URL)
+            .url("$BASE_MODELS_URL/$modelId:generateContent")
             .header("Content-Type", "application/json")
-            .header("x-goog-api-key", cleanedKey)
+            .header("x-goog-api-key", apiKey)
             .post(requestPayload.toRequestBody(jsonMediaType))
             .build()
 
-        runCatching {
-            httpClient.newCall(request).execute().use { response ->
-                val bodyString = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val friendly = when (response.code) {
-                        400 -> "Gemini rejected the request. Check your prompt or API key format."
-                        401, 403 -> "Invalid or unauthorized Gemini API key. Update it in AI Settings."
-                        429 -> "Gemini rate limit reached. Wait a moment and try again."
-                        else -> "Gemini API error (HTTP ${response.code})."
-                    }
-                    throw IOException(friendly)
+        return httpClient.newCall(request).execute().use { response ->
+            val bodyString = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = extractErrorMessage(bodyString, apiKey)
+                val friendly = when (response.code) {
+                    400 -> detail?.let { "Gemini rejected the request: $it" }
+                        ?: "Gemini rejected the request. Check your prompt or API key format."
+                    401, 403 -> "Invalid or unauthorized Gemini API key. Update it in AI Settings."
+                    404 -> detail?.let { "Model '$modelId' unavailable (HTTP 404): $it" }
+                        ?: "Model '$modelId' not found (HTTP 404)."
+                    429 -> "Gemini rate limit reached. Wait a moment and try again."
+                    else -> detail?.let { "Gemini API error (HTTP ${response.code}): $it" }
+                        ?: "Gemini API error (HTTP ${response.code})."
                 }
-                val candidateText = extractCandidateText(bodyString)
-                    ?: throw IOException("Gemini returned an empty edit plan.")
-                parseAndSanitizePlan(
-                    rawPlanJson = candidateText,
-                    videoDurationSec = analysis.durationSec,
-                    hasBackgroundMusic = hasBackgroundMusic
+                return GenerateAttempt(
+                    succeeded = false,
+                    httpCode = response.code,
+                    errorMessage = friendly
                 )
             }
+            val candidateText = extractCandidateText(bodyString)
+                ?: return GenerateAttempt(
+                    succeeded = false,
+                    httpCode = 200,
+                    errorMessage = "Gemini returned an empty edit plan."
+                )
+            GenerateAttempt(
+                succeeded = true,
+                httpCode = 200,
+                candidateText = candidateText
+            )
         }
     }
+
+    private fun discoverAvailableModel(apiKey: String, exclude: Set<String>): String? = runCatching {
+        val request = Request.Builder()
+            .url(BASE_MODELS_URL)
+            .header("x-goog-api-key", apiKey)
+            .get()
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val body = response.body?.string().orEmpty()
+            selectBestAvailableModel(body, exclude)
+        }
+    }.getOrNull()
+
+    internal fun selectBestAvailableModel(listModelsBody: String, exclude: Set<String> = emptySet()): String? =
+        runCatching {
+            val models = jsonCodec.parseToJsonElement(listModelsBody)
+                .jsonObject["models"]?.jsonArray ?: return@runCatching null
+
+            val excludedTokens = listOf("tts", "image", "embedding", "live", "audio", "robotics", "computer-use", "whisper", "veo", "imagen")
+            val candidates = models.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val fullName = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val modelId = fullName.removePrefix("models/")
+                if (modelId in exclude) return@mapNotNull null
+                val lower = modelId.lowercase(Locale.US)
+                if (!lower.contains("gemini") || excludedTokens.any { lower.contains(it) }) return@mapNotNull null
+                val methods = obj["supportedGenerationMethods"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?: return@mapNotNull null
+                if ("generateContent" !in methods) return@mapNotNull null
+                modelId
+            }
+
+            candidates.firstOrNull { it.contains("flash-lite", ignoreCase = true) && !it.contains("preview", ignoreCase = true) }
+                ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) && !it.contains("preview", ignoreCase = true) }
+                ?: candidates.firstOrNull { it.contains("flash-lite", ignoreCase = true) }
+                ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) }
+                ?: candidates.firstOrNull()
+        }.getOrNull()
+
+    internal fun extractErrorMessage(responseBody: String, redactKey: String = ""): String? = runCatching {
+        val raw = jsonCodec.parseToJsonElement(responseBody)
+            .jsonObject["error"]?.jsonObject
+            ?.get("message")?.jsonPrimitive?.contentOrNull
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return@runCatching null
+        val sanitized = if (redactKey.isNotBlank()) raw.replace(redactKey, "[REDACTED]") else raw
+        sanitized.take(200)
+    }.getOrNull()
 
     fun buildRequestJson(
         userPrompt: String,

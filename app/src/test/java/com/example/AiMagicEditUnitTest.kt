@@ -228,4 +228,29 @@ class AiMagicEditUnitTest {
         assertEquals("AIza••••1234", ApiKeyManager.buildMaskedHint("AIzaSyABCDEF1234"))
         assertEquals("••••", ApiKeyManager.buildMaskedHint("short"))
     }
+
+    @Test
+    fun selectBestAvailableModel_andExtractErrorMessage_workCleanly() {
+        val listModels = """
+            {
+              "models": [
+                { "name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"] },
+                { "name": "models/gemini-3.1-flash-lite", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.1-pro", "supportedGenerationMethods": ["generateContent"] }
+              ]
+            }
+        """.trimIndent()
+        assertEquals("gemini-3.1-flash-lite", AiDirectorService.selectBestAvailableModel(listModels))
+        assertEquals(
+            "gemini-3.1-pro",
+            AiDirectorService.selectBestAvailableModel(listModels, exclude = setOf("gemini-3.1-flash-lite"))
+        )
+
+        val errBody = """{ "error": { "code": 404, "message": "Model not found for key SECRET123" } }"""
+        assertEquals(
+            "Model not found for key [REDACTED]",
+            AiDirectorService.extractErrorMessage(errBody, redactKey = "SECRET123")
+        )
+    }
 }
