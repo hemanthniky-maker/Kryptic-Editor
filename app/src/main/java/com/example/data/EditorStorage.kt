@@ -8,7 +8,9 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
@@ -19,6 +21,7 @@ import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
 import com.example.model.HslBandShift
+import com.example.model.Keyframe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -494,6 +497,10 @@ object EditorStorage {
                     })
                     put("transitionInType", c.transitionInType.name)
                     put("transitionInDurationMs", c.transitionInDurationMs)
+                    put("fillAspectFrame", c.fillAspectFrame)
+                    if (c.keyframes.isNotEmpty()) {
+                        put("keyframes", encodeKeyframes(c.keyframes))
+                    }
                 })
             }
         })
@@ -543,6 +550,9 @@ object EditorStorage {
                     put("isReversed", a.isReversed)
                     a.reversedCachePath?.let { put("reversedCachePath", it) }
                     put("duckUnderSpeech", a.duckUnderSpeech)
+                    if (a.keyframes.isNotEmpty()) {
+                        put("keyframes", encodeKeyframes(a.keyframes))
+                    }
                 })
             }
         })
@@ -616,6 +626,8 @@ object EditorStorage {
                         EditorTransitionType.valueOf(c.optString("transitionInType", EditorTransitionType.NONE.name))
                     }.getOrDefault(EditorTransitionType.NONE),
                     transitionInDurationMs = c.optLong("transitionInDurationMs", 500L),
+                    fillAspectFrame = c.optBoolean("fillAspectFrame", false),
+                    keyframes = decodeKeyframes(c.optJSONObject("keyframes")),
                     colorGrade = if (g != null) {
                         val bandsArr = g.optJSONArray("hslBands")
                         val decodedBands = List(HslBandShift.BAND_COUNT) { idx ->
@@ -703,7 +715,8 @@ object EditorStorage {
                     speed = a.optDouble("speed", 1.0).toFloat(),
                     isReversed = hasRev,
                     reversedCachePath = if (hasRev) revPath else null,
-                    duckUnderSpeech = a.optBoolean("duckUnderSpeech", false)
+                    duckUnderSpeech = a.optBoolean("duckUnderSpeech", false),
+                    keyframes = decodeKeyframes(a.optJSONObject("keyframes"))
                 )
             }
         }
@@ -722,5 +735,49 @@ object EditorStorage {
             textOverlays = texts,
             audioTracks = audios
         ).ensureTracksAndClamp()
+    }
+
+    private fun encodeKeyframes(tracks: Map<AnimatableProperty, List<Keyframe>>): JSONObject = JSONObject().apply {
+        tracks.forEach { (prop, list) ->
+            if (list.isNotEmpty()) {
+                put(prop.id, JSONArray().apply {
+                    list.sortedBy { it.timeOffsetSec }.forEach { kf ->
+                        put(JSONObject().apply {
+                            put("id", kf.id)
+                            put("t", kf.timeOffsetSec)
+                            put("v", kf.value.toDouble())
+                            put("e", kf.easing.id)
+                        })
+                    }
+                })
+            }
+        }
+    }
+
+    private fun decodeKeyframes(obj: JSONObject?): Map<AnimatableProperty, List<Keyframe>> {
+        if (obj == null) return emptyMap()
+        val result = mutableMapOf<AnimatableProperty, List<Keyframe>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val rawKey = keys.next()
+            val prop = AnimatableProperty.fromId(rawKey) ?: continue
+            val arr = obj.optJSONArray(rawKey) ?: continue
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val t = item.optDouble("t", Double.NaN)
+                    val v = item.optDouble("v", Double.NaN)
+                    if (!t.isNaN() && !v.isNaN()) {
+                        val id = item.optString("id", "").ifBlank { java.util.UUID.randomUUID().toString() }
+                        val easing = EasingType.fromId(item.optString("e", EasingType.EASE_IN_OUT.id))
+                        add(Keyframe(id = id, timeOffsetSec = t, value = v.toFloat(), easing = easing))
+                    }
+                }
+            }.sortedBy { it.timeOffsetSec }
+            if (list.isNotEmpty()) {
+                result[prop] = list
+            }
+        }
+        return result
     }
 }

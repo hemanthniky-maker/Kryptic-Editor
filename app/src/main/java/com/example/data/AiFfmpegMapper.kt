@@ -4,6 +4,9 @@ import android.content.Context
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
+import com.example.model.AnimatableProperty
+import com.example.model.EasingType
+import com.example.model.Keyframe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -135,9 +138,29 @@ object AiFfmpegMapper {
                 srcWidth = inputWidth,
                 srcHeight = inputHeight
             )
+            val clipKfs = convertAiKeyframes(clip, clipOutDurSec)
+            val scaleKfs = clipKfs[AnimatableProperty.SCALE].orEmpty()
+            val posXKfs = clipKfs[AnimatableProperty.POSITION_X].orEmpty()
+            val posYKfs = clipKfs[AnimatableProperty.POSITION_Y].orEmpty()
+            val rotKfs = clipKfs[AnimatableProperty.ROTATION].orEmpty()
+            val opKfs = clipKfs[AnimatableProperty.OPACITY].orEmpty()
+            val brightKfs = clipKfs[AnimatableProperty.COLOR_BRIGHTNESS].orEmpty()
+            val satKfs = clipKfs[AnimatableProperty.COLOR_SATURATION].orEmpty()
+            val contrastKfs = clipKfs[AnimatableProperty.COLOR_CONTRAST].orEmpty()
+            val volKfs = clipKfs[AnimatableProperty.AUDIO_VOLUME].orEmpty()
+
             val z0 = clip.startZoom.coerceIn(1.0, 1.3)
             val z1 = clip.endZoom.coerceIn(1.0, 1.3)
-            val zoomStage = buildZoomPunchFilter(z0, z1, outW, outH, clipOutDurSec)
+            val zoomStage = buildAnimatedZoomCropFilter(
+                scaleKfs = scaleKfs,
+                posXKfs = posXKfs,
+                posYKfs = posYKfs,
+                startZoom = z0,
+                endZoom = z1,
+                outW = outW,
+                outH = outH,
+                clipDurSec = clipOutDurSec
+            )
 
             val fadeStages = mutableListOf<String>()
             val fadeIn = clip.fadeInSec.coerceIn(0.0, minOf(1.0, clipOutDurSec * 0.45))
@@ -157,8 +180,34 @@ object AiFfmpegMapper {
                 add("trim=start=$start:end=$end")
                 add("setpts=$setPtsFactor*(PTS-STARTPTS)")
                 add(cropExpr)
-                add("scale=$outW:$outH")
+                // Full-bleed cover-scale + exact target crop guarantees zero empty borders
+                add("scale=$outW:$outH:force_original_aspect_ratio=increase")
+                add("crop=$outW:$outH:(iw-$outW)/2:(ih-$outH)/2")
                 if (zoomStage != null) add(zoomStage)
+                if (contrastKfs.isNotEmpty()) {
+                    val cExpr = KeyframeFfmpegCompiler.compileExpression(contrastKfs, 1f, "T", 0.0, 0.5f, 1.8f)
+                    add("geq=lum='clip((lum(X,Y)-128)*($cExpr)+128,16,235)':cb='cb(X,Y)':cr='cr(X,Y)'")
+                }
+                if (brightKfs.isNotEmpty() || satKfs.isNotEmpty()) {
+                    val hueArgs = mutableListOf<String>()
+                    if (satKfs.isNotEmpty()) {
+                        val sExpr = KeyframeFfmpegCompiler.compileExpression(satKfs, 1f, "t", 0.0, 0f, 2f)
+                        hueArgs += "s='$sExpr'"
+                    }
+                    if (brightKfs.isNotEmpty()) {
+                        val bExpr = KeyframeFfmpegCompiler.compileExpression(brightKfs, 0f, "t", 0.0, -0.5f, 0.5f)
+                        hueArgs += "b='($bExpr)*4.0'"
+                    }
+                    add("hue=${hueArgs.joinToString(":")}")
+                }
+                if (rotKfs.isNotEmpty()) {
+                    val rExpr = KeyframeFfmpegCompiler.compileExpression(rotKfs, 0f, "t", 0.0, -180f, 180f)
+                    add("rotate=a='($rExpr)*PI/180':ow=iw:oh=ih:fillcolor=black@0.0")
+                }
+                if (opKfs.isNotEmpty()) {
+                    val oExpr = KeyframeFfmpegCompiler.compileExpression(opKfs, 1f, "T", 0.0, 0f, 1f)
+                    add("format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*($oExpr)'")
+                }
                 add("setsar=1")
                 addAll(fadeStages)
             }.joinToString(",")
@@ -170,7 +219,10 @@ object AiFfmpegMapper {
                     "asetpts=PTS-STARTPTS"
                 )
                 audioSteps += buildAtempoChain(speed)
-                if (abs(voiceGain - 1.0) > 0.01) {
+                if (volKfs.isNotEmpty()) {
+                    val vExpr = KeyframeFfmpegCompiler.compileExpression(volKfs, voiceGain.toFloat(), "t", 0.0, 0f, 2f)
+                    audioSteps += "volume='clip(($vExpr)*${fmt2(voiceGain)},0,2)':eval=frame"
+                } else if (abs(voiceGain - 1.0) > 0.01) {
                     audioSteps += "volume=${fmt2(voiceGain)}"
                 }
                 val audioFadeIn = maxOf(fadeIn, 0.08).coerceAtMost(clipOutDurSec * 0.45)
@@ -256,6 +308,65 @@ object AiFfmpegMapper {
         return args.toTypedArray()
     }
 
+    private fun convertAiKeyframes(
+        clip: AiClipPlan,
+        clipDurSec: Double
+    ): Map<AnimatableProperty, List<Keyframe>> {
+        if (clip.keyframes.isEmpty()) return emptyMap()
+        val maxSec = clipDurSec.coerceAtLeast(0.25)
+        val out = mutableMapOf<AnimatableProperty, MutableList<Keyframe>>()
+        clip.keyframes.forEach { kfPlan ->
+            val prop = AnimatableProperty.fromId(kfPlan.property) ?: return@forEach
+            val safeVal = if (prop == AnimatableProperty.SCALE) {
+                kfPlan.value.toFloat().coerceIn(1.0f, 3.0f)
+            } else {
+                prop.clamp(kfPlan.value.toFloat())
+            }
+            out.getOrPut(prop) { mutableListOf() }.add(
+                Keyframe(
+                    timeOffsetSec = kfPlan.timeOffsetSec.coerceIn(0.0, maxSec),
+                    value = safeVal,
+                    easing = EasingType.fromId(kfPlan.easing)
+                )
+            )
+        }
+        return out.mapValues { (_, list) -> list.sortedBy { it.timeOffsetSec } }
+    }
+
+    fun buildAnimatedZoomCropFilter(
+        scaleKfs: List<Keyframe>,
+        posXKfs: List<Keyframe>,
+        posYKfs: List<Keyframe>,
+        startZoom: Double,
+        endZoom: Double,
+        outW: Int,
+        outH: Int,
+        clipDurSec: Double
+    ): String? {
+        if (scaleKfs.isEmpty() && posXKfs.isEmpty() && posYKfs.isEmpty()) {
+            return buildZoomPunchFilter(startZoom, endZoom, outW, outH, clipDurSec)
+        }
+        val scaleExpr = if (scaleKfs.isNotEmpty()) {
+            KeyframeFfmpegCompiler.compileExpression(scaleKfs, startZoom.toFloat(), "t", 0.0, 1.0f, 3.0f)
+        } else {
+            val z0 = startZoom.coerceIn(1.0, 1.3)
+            val z1 = endZoom.coerceIn(1.0, 1.3)
+            val dur = fmt3(clipDurSec.coerceAtLeast(0.25))
+            "${fmt3(z0)}+(${fmt3(z1 - z0)})*min(1,t/$dur)"
+        }
+        val xShiftExpr = if (posXKfs.isNotEmpty()) {
+            KeyframeFfmpegCompiler.compileExpression(posXKfs, 0f, "t", 0.0, -1f, 1f)
+        } else "0"
+        val yShiftExpr = if (posYKfs.isNotEmpty()) {
+            KeyframeFfmpegCompiler.compileExpression(posYKfs, 0f, "t", 0.0, -1f, 1f)
+        } else "0"
+
+        // Always cover-crop within scaled overhang so panning never leaks black borders
+        val cropX = "clip((iw-$outW)/2+($xShiftExpr)*$outW,0,max(0,iw-$outW))"
+        val cropY = "clip((ih-$outH)/2+($yShiftExpr)*$outH,0,max(0,ih-$outH))"
+        return "scale=w='max($outW,trunc($outW*($scaleExpr)/2)*2)':h='max($outH,trunc($outH*($scaleExpr)/2)*2)':eval=frame,crop=$outW:$outH:'$cropX':'$cropY'"
+    }
+
     fun buildZoomPunchFilter(
         startZoom: Double,
         endZoom: Double,
@@ -268,7 +379,7 @@ object AiFfmpegMapper {
         if (abs(z0 - 1.0) <= 0.005 && abs(z1 - 1.0) <= 0.005) return null
         val dur = fmt3(clipDurSec.coerceAtLeast(0.25))
         val expr = "${fmt3(z0)}+(${fmt3(z1 - z0)})*min(1,t/$dur)"
-        return "scale=w='max(16,trunc($outW*($expr)/2)*2)':h='max(16,trunc($outH*($expr)/2)*2)':eval=frame,crop=$outW:$outH:(iw-$outW)/2:(ih-$outH)/2"
+        return "scale=w='max($outW,trunc($outW*($expr)/2)*2)':h='max($outH,trunc($outH*($expr)/2)*2)':eval=frame,crop=$outW:$outH:(iw-$outW)/2:(ih-$outH)/2"
     }
 
     /**

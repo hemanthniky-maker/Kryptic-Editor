@@ -3,7 +3,9 @@ package com.example.data
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
@@ -11,6 +13,8 @@ import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
+import com.example.model.Keyframe
+import com.example.model.TimeRangeSec
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -115,9 +119,19 @@ object AiTimelineBuilder {
         for (item in sorted) {
             val prev = nonOverlapping.lastOrNull()
             if (prev != null && item.startSec < prev.endSec) {
-                val adjustedStart = round3(prev.endSec)
-                if (item.endSec - adjustedStart >= 0.18) {
-                    nonOverlapping += item.copy(startSec = adjustedStart)
+                if (item.startSec - prev.startSec >= 0.16) {
+                    nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endSec = round3(item.startSec))
+                    if (item.endSec - item.startSec >= 0.14) {
+                        nonOverlapping += item
+                    }
+                } else {
+                    val mid = round3((prev.endSec + item.startSec) * 0.5)
+                    if (mid - prev.startSec >= 0.14 && item.endSec - mid >= 0.14) {
+                        nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endSec = mid)
+                        nonOverlapping += item.copy(startSec = mid)
+                    } else if (item.endSec - prev.endSec >= 0.16) {
+                        nonOverlapping += item.copy(startSec = round3(prev.endSec))
+                    }
                 }
             } else {
                 nonOverlapping += item
@@ -128,14 +142,19 @@ object AiTimelineBuilder {
 
     /**
      * Remaps source-audio-time captions onto edited timeline V1 clips as EditorTextOverlay cues.
+     * Anchors start times tightly to spoken onset without cumulative late domino drift.
      */
     fun remapSourceCaptionsToTimeline(
         captions: List<AiCaptionPlan>,
         timelineClips: List<EditorClip>,
-        subtitleTrackId: String = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
+        subtitleTrackId: String = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID,
+        speechWindows: List<TimeRangeSec> = emptyList()
     ): List<EditorTextOverlay> {
         if (captions.isEmpty() || timelineClips.isEmpty()) return emptyList()
         val orderedClips = timelineClips.sortedBy { it.timelineStartMs }
+        val speechMs = speechWindows.map {
+            (it.startSec * 1000.0).roundToLong() to (it.endSec * 1000.0).roundToLong()
+        }
         val rawOverlays = mutableListOf<EditorTextOverlay>()
 
         for (clip in orderedClips) {
@@ -144,8 +163,19 @@ object AiTimelineBuilder {
             for (cap in captions) {
                 val text = cap.text.trim()
                 if (text.isEmpty()) continue
-                val capStartSrcMs = (cap.startSec * 1000.0).roundToLong()
-                val capEndSrcMs = (cap.endSec * 1000.0).roundToLong()
+                var capStartSrcMs = (cap.startSec * 1000.0).roundToLong()
+                var capEndSrcMs = (cap.endSec * 1000.0).roundToLong()
+
+                if (speechMs.isNotEmpty()) {
+                    // Gently snap leading edge within [-80ms, +120ms] if a word onset starts nearby
+                    val nearStart = speechMs.minByOrNull { abs(it.first - capStartSrcMs) }
+                    if (nearStart != null && (nearStart.first - capStartSrcMs) in -80L..120L &&
+                        nearStart.first < capEndSrcMs - 140L
+                    ) {
+                        capStartSrcMs = nearStart.first
+                    }
+                }
+
                 val overlapStartSrc = maxOf(clip.trimStartMs, capStartSrcMs)
                 val overlapEndSrc = minOf(clip.trimEndMs, capEndSrcMs)
                 if (overlapEndSrc - overlapStartSrc < 100L) continue
@@ -154,16 +184,16 @@ object AiTimelineBuilder {
                     ((overlapStartSrc - clip.trimStartMs) / spd).roundToLong()
                 val rawMappedEndMs = clip.timelineStartMs +
                     ((overlapEndSrc - clip.trimStartMs) / spd).roundToLong()
-                val maxAllowedStart = (clipEndMs - 200L).coerceAtLeast(clip.timelineStartMs)
+                val maxAllowedStart = (clipEndMs - 140L).coerceAtLeast(clip.timelineStartMs)
                 val safeStart = mappedStartMs.coerceIn(clip.timelineStartMs, maxAllowedStart)
-                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 250L).coerceAtMost(clipEndMs)
-                if (safeEnd - safeStart < 150L) continue
+                val safeEnd = rawMappedEndMs.coerceAtLeast(safeStart + 140L).coerceAtMost(clipEndMs)
+                if (safeEnd - safeStart < 140L) continue
 
                 rawOverlays += EditorTextOverlay(
                     trackId = subtitleTrackId,
                     text = text,
                     startMs = safeStart,
-                    endMs = safeEnd.coerceAtLeast(safeStart + 250L),
+                    endMs = safeEnd,
                     normalizedX = 0.5f,
                     normalizedY = 0.78f,
                     isSubtitle = true
@@ -176,9 +206,20 @@ object AiTimelineBuilder {
         for (ov in sorted) {
             val prev = nonOverlapping.lastOrNull()
             if (prev != null && ov.startMs < prev.endMs) {
-                val shiftedStart = prev.endMs
-                if (ov.endMs - shiftedStart >= 250L) {
-                    nonOverlapping += ov.copy(startMs = shiftedStart)
+                // Trim previous cue end to preserve current cue onset without domino-shifting late
+                if (ov.startMs - prev.startMs >= 150L) {
+                    nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = ov.startMs)
+                    if (ov.endMs - ov.startMs >= 140L) {
+                        nonOverlapping += ov
+                    }
+                } else {
+                    val mid = (prev.endMs + ov.startMs) / 2L
+                    if (mid - prev.startMs >= 140L && ov.endMs - mid >= 140L) {
+                        nonOverlapping[nonOverlapping.lastIndex] = prev.copy(endMs = mid)
+                        nonOverlapping += ov.copy(startMs = mid)
+                    } else if (ov.endMs - prev.endMs >= 150L) {
+                        nonOverlapping += ov.copy(startMs = prev.endMs)
+                    }
                 }
             } else {
                 nonOverlapping += ov
@@ -199,6 +240,7 @@ object AiTimelineBuilder {
         sourceClip: EditorClip,
         plan: AiEditPlan,
         beatTimestampsSec: List<Double> = emptyList(),
+        speechWindows: List<TimeRangeSec> = emptyList(),
         musicCachePath: String? = null,
         musicUriString: String? = null,
         musicDisplayName: String? = null,
@@ -255,6 +297,9 @@ object AiTimelineBuilder {
             "1:1" -> AspectRatioPreset.R_1_1
             else -> baseProject.aspectRatio
         }
+        val stageRatio = aspectPreset.ratio ?: (sourceClip.width.coerceAtLeast(1).toFloat() / sourceClip.height.coerceAtLeast(1).toFloat())
+        val stageRefW = stageRatio * 1080f
+        val stageRefH = 1080f
         val voiceVol = plan.voiceGain.toFloat().coerceIn(0.5f, 1.5f)
 
         val newClips = mutableListOf<EditorClip>()
@@ -267,21 +312,66 @@ object AiTimelineBuilder {
             val trimEndMs = (cut.endSec * 1000.0).roundToLong()
                 .coerceIn(trimStartMs + 250L, sourceClip.sourceDurationMs.coerceAtLeast(trimStartMs + 250L))
             val speed = cut.speed.toFloat().coerceIn(0.5f, 2.0f)
-            val cropOffsetX = ((0.5 - cut.cropCenterX.coerceIn(0.0, 1.0)) * 0.8)
-                .toFloat()
-                .coerceIn(-0.45f, 0.45f)
             val startScale = cut.startZoom.toFloat().coerceIn(1.0f, 1.3f)
             val endZoomVal = cut.endZoom.toFloat().coerceIn(1.0f, 1.3f)
             val resolvedEndScale = endZoomVal.takeIf {
                 abs(it - startScale) > 0.005f || abs(it - 1.0f) > 0.005f
             }
             val effDurMs = (((trimEndMs - trimStartMs).coerceAtLeast(250L)) / speed).toLong().coerceAtLeast(250L)
+            val effDurSec = (effDurMs / 1000.0).coerceAtLeast(0.25)
             val maxFadeMs = (effDurMs / 2L).coerceAtLeast(0L)
             val visualFadeInMs = (cut.fadeInSec.coerceIn(0.0, 1.0) * 1000.0).roundToLong().coerceIn(0L, maxFadeMs)
             val visualFadeOutMs = (cut.fadeOutSec.coerceIn(0.0, 1.0) * 1000.0).roundToLong().coerceIn(0L, maxFadeMs)
             val audioFadeInMs = maxOf(visualFadeInMs, MIN_AUDIO_CUT_FADE_MS).coerceIn(0L, maxFadeMs)
             val audioFadeOutMs = maxOf(visualFadeOutMs, MIN_AUDIO_CUT_FADE_MS).coerceIn(0L, maxFadeMs)
             val linkId = if (sourceClip.hasAudio) UUID.randomUUID().toString() else null
+
+            val rawOffsetX = ((0.5 - cut.cropCenterX.coerceIn(0.0, 1.0)) * 0.8)
+                .toFloat()
+                .coerceIn(-0.45f, 0.45f)
+
+            val tempForBounds = sourceClip.copy(fillAspectFrame = true, scale = startScale)
+            val bounds = tempForBounds.computeCoverAndPanBounds(stageRefW, stageRefH, startScale)
+            val safeOffsetX = rawOffsetX.coerceIn(-bounds.maxOffsetX, bounds.maxOffsetX)
+
+            // Convert AI keyframes + startZoom/endZoom cleanly into clip keyframes
+            val kfMap = linkedMapOf<AnimatableProperty, MutableList<Keyframe>>()
+            cut.keyframes.forEach { kfPlan ->
+                val prop = AnimatableProperty.entries.firstOrNull {
+                    it.name.equals(kfPlan.property.trim(), ignoreCase = true)
+                } ?: return@forEach
+                val easing = when (kfPlan.easing.trim().lowercase(Locale.US)) {
+                    "linear" -> EasingType.LINEAR
+                    "ease_in" -> EasingType.EASE_IN
+                    "ease_out" -> EasingType.EASE_OUT
+                    else -> EasingType.EASE_IN_OUT
+                }
+                val rawVal = kfPlan.value.toFloat()
+                val clampedVal = when (prop) {
+                    AnimatableProperty.POSITION_X -> rawVal.coerceIn(-bounds.maxOffsetX, bounds.maxOffsetX)
+                    AnimatableProperty.POSITION_Y -> rawVal.coerceIn(-bounds.maxOffsetY, bounds.maxOffsetY)
+                    else -> prop.clamp(rawVal)
+                }
+                kfMap.getOrPut(prop) { mutableListOf() }.add(
+                    Keyframe(
+                        timeOffsetSec = kfPlan.timeOffsetSec.coerceIn(0.0, effDurSec),
+                        value = clampedVal,
+                        easing = easing
+                    )
+                )
+            }
+            if (!kfMap.containsKey(AnimatableProperty.SCALE) &&
+                abs(endZoomVal - startScale) > 0.005f
+            ) {
+                kfMap[AnimatableProperty.SCALE] = mutableListOf(
+                    Keyframe(timeOffsetSec = 0.0, value = startScale, easing = EasingType.EASE_IN_OUT),
+                    Keyframe(timeOffsetSec = effDurSec, value = endZoomVal, easing = EasingType.EASE_IN_OUT)
+                )
+            }
+
+            val clipKeyframes = kfMap.mapValues { (_, list) ->
+                list.sortedBy { it.timeOffsetSec }
+            }.filterValues { it.isNotEmpty() }
 
             val cutClip = EditorClip(
                 trackId = videoTrackId,
@@ -299,18 +389,22 @@ object AiTimelineBuilder {
                 hasAudio = sourceClip.hasAudio,
                 speed = speed,
                 volume = voiceVol,
-                offsetXFraction = cropOffsetX,
+                offsetXFraction = safeOffsetX,
+                offsetYFraction = 0f,
                 scale = startScale,
                 endScale = resolvedEndScale,
+                fillAspectFrame = true,
                 fadeInMs = visualFadeInMs,
                 fadeOutMs = visualFadeOutMs,
                 colorGrade = colorGrade,
                 linkGroupId = linkId,
-                hasDetachedAudio = sourceClip.hasAudio
+                hasDetachedAudio = sourceClip.hasAudio,
+                keyframes = clipKeyframes
             )
             newClips += cutClip
 
             if (sourceClip.hasAudio && linkId != null) {
+                val audioVolKfs = clipKeyframes[AnimatableProperty.AUDIO_VOLUME]
                 newAudios += EditorAudioTrack(
                     trackId = primaryAudioTrackId,
                     sourceUriString = sourceClip.sourceUriString,
@@ -325,7 +419,10 @@ object AiTimelineBuilder {
                     fadeInMs = audioFadeInMs,
                     fadeOutMs = audioFadeOutMs,
                     linkGroupId = linkId,
-                    speed = speed
+                    speed = speed,
+                    keyframes = if (!audioVolKfs.isNullOrEmpty()) {
+                        mapOf(AnimatableProperty.AUDIO_VOLUME to audioVolKfs)
+                    } else emptyMap()
                 )
             }
 
@@ -338,7 +435,8 @@ object AiTimelineBuilder {
         val newSubtitles = remapSourceCaptionsToTimeline(
             captions = plan.captions,
             timelineClips = newClips,
-            subtitleTrackId = subtitleTrackId
+            subtitleTrackId = subtitleTrackId,
+            speechWindows = speechWindows
         )
 
         // Optional background music track added as an editable audio clip with auto-ducking enabled

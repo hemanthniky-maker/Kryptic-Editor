@@ -129,6 +129,12 @@ enum class EditorTransitionType(val label: String) {
     ZOOM("Zoom")
 }
 
+data class CoverAndPanBounds(
+    val coverFactor: Float,
+    val maxOffsetX: Float,
+    val maxOffsetY: Float
+)
+
 data class EditorClip(
     val id: String = UUID.randomUUID().toString(),
     val trackId: String = DEFAULT_VIDEO_TRACK_ID,
@@ -164,7 +170,9 @@ data class EditorClip(
     val isReversed: Boolean = false,
     val reversedCachePath: String? = null,
     val transitionInType: EditorTransitionType = EditorTransitionType.NONE,
-    val transitionInDurationMs: Long = 500L
+    val transitionInDurationMs: Long = 500L,
+    val fillAspectFrame: Boolean = false,
+    val keyframes: Map<AnimatableProperty, List<Keyframe>> = emptyMap()
 ) {
     val isTransformDefault: Boolean
         get() = offsetXFraction == 0f &&
@@ -175,16 +183,107 @@ data class EditorClip(
             rotationDeg == 0 &&
             !flipH &&
             !flipV &&
-            abs(opacity - 1f) < 0.005f
+            abs(opacity - 1f) < 0.005f &&
+            !fillAspectFrame &&
+            keyframes.keys.none {
+                it == AnimatableProperty.SCALE ||
+                    it == AnimatableProperty.POSITION_X ||
+                    it == AnimatableProperty.POSITION_Y ||
+                    it == AnimatableProperty.ROTATION ||
+                    it == AnimatableProperty.OPACITY
+            }
 
-    val isSpeedModified: Boolean get() = !isImage && abs(speed - 1f) > 0.01f
-    val isColorModified: Boolean get() = !colorGrade.isNeutral
-    val isAudioModified: Boolean get() = muted || abs(volume - 1f) > 0.01f
+    val isColorModified: Boolean
+        get() = !colorGrade.isNeutral ||
+            keyframes.keys.any {
+                it == AnimatableProperty.COLOR_BRIGHTNESS ||
+                    it == AnimatableProperty.COLOR_CONTRAST ||
+                    it == AnimatableProperty.COLOR_SATURATION
+            }
+
+    val isAudioModified: Boolean
+        get() = muted || abs(volume - 1f) > 0.01f || keyframes[AnimatableProperty.AUDIO_VOLUME]?.isNotEmpty() == true
+
+    val isSpeedModified: Boolean get() = abs(speed - 1f) > 0.01f
     val isFadesModified: Boolean get() = fadeInMs > 0L || fadeOutMs > 0L
     val isTrimModified: Boolean get() = if (isImage) false else (trimStartMs > 0L || trimEndMs < sourceDurationMs)
     val isDurationModified: Boolean get() = isImage && effectiveDurationMs != 4_000L
     val effectivePlaybackPath: String
         get() = if (isReversed && !reversedCachePath.isNullOrBlank()) reversedCachePath else cachePath
+
+    fun effectiveScaleAt(localTimeSec: Double): Float {
+        val track = keyframes[AnimatableProperty.SCALE]
+        if (!track.isNullOrEmpty()) {
+            return KeyframeInterpolator.evaluateAt(track, localTimeSec, scale).coerceIn(0.20f, 4.0f)
+        }
+        val base = scale.coerceIn(0.20f, 4.0f)
+        val end = (endScale ?: base).coerceIn(0.20f, 4.0f)
+        if (abs(end - base) <= 0.005f) return base
+        val totalSec = (effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+        val frac = (localTimeSec / totalSec).coerceIn(0.0, 1.0).toFloat()
+        return (base + (end - base) * frac).coerceIn(0.20f, 4.0f)
+    }
+
+    fun effectivePositionXAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.POSITION_X, localTimeSec, offsetXFraction).coerceIn(-1f, 1f)
+
+    fun effectivePositionYAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.POSITION_Y, localTimeSec, offsetYFraction).coerceIn(-1f, 1f)
+
+    fun effectiveFreeRotationAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.ROTATION, localTimeSec, freeRotationDeg).coerceIn(-180f, 180f)
+
+    fun effectiveOpacityAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.OPACITY, localTimeSec, opacity).coerceIn(0.0f, 1f)
+
+    fun effectiveVolumeAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.AUDIO_VOLUME, localTimeSec, volume).coerceIn(0.0f, 2.0f)
+
+    fun effectiveColorGradeAt(localTimeSec: Double): EditorColorGrade {
+        val hasColorKfs = keyframes.keys.any {
+            it == AnimatableProperty.COLOR_BRIGHTNESS ||
+                it == AnimatableProperty.COLOR_CONTRAST ||
+                it == AnimatableProperty.COLOR_SATURATION
+        }
+        if (!hasColorKfs) return colorGrade
+        return colorGrade.copy(
+            brightness = keyframes.evaluateProperty(
+                AnimatableProperty.COLOR_BRIGHTNESS, localTimeSec, colorGrade.brightness
+            ).coerceIn(-0.5f, 0.5f),
+            contrast = keyframes.evaluateProperty(
+                AnimatableProperty.COLOR_CONTRAST, localTimeSec, colorGrade.contrast
+            ).coerceIn(0.5f, 1.8f),
+            saturation = keyframes.evaluateProperty(
+                AnimatableProperty.COLOR_SATURATION, localTimeSec, colorGrade.saturation
+            ).coerceIn(0.0f, 2.0f)
+        )
+    }
+
+    /**
+     * Computes cover scale multiplier (when fillAspectFrame is enabled) plus exact safe X/Y
+     * pan bounds so shifting never pulls a clip edge inside the visible stage.
+     */
+    fun computeCoverAndPanBounds(
+        stageW: Float,
+        stageH: Float,
+        userScale: Float
+    ): CoverAndPanBounds {
+        if (stageW <= 1f || stageH <= 1f) return CoverAndPanBounds(1f, 0f, 0f)
+        val isQuarter = rotationDeg % 180 != 0
+        val effW = (if (isQuarter) height else width).coerceAtLeast(1).toFloat()
+        val effH = (if (isQuarter) width else height).coerceAtLeast(1).toFloat()
+        val fitScale = minOf(stageW / effW, stageH / effH)
+        val fitW = effW * fitScale
+        val fitH = effH * fitScale
+        val coverFactor = if (fillAspectFrame) {
+            maxOf(stageW / fitW.coerceAtLeast(1f), stageH / fitH.coerceAtLeast(1f)).coerceAtLeast(1f)
+        } else 1f
+        val renderedWFrac = (fitW * coverFactor * userScale) / stageW
+        val renderedHFrac = (fitH * coverFactor * userScale) / stageH
+        val maxPanX = ((renderedWFrac - 1f) / 2f).coerceAtLeast(0f)
+        val maxPanY = ((renderedHFrac - 1f) / 2f).coerceAtLeast(0f)
+        return CoverAndPanBounds(coverFactor, maxPanX, maxPanY)
+    }
 
     val trimmedSourceMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(250L)
@@ -270,7 +369,8 @@ data class EditorAudioTrack(
     val speed: Float = 1f,
     val isReversed: Boolean = false,
     val reversedCachePath: String? = null,
-    val duckUnderSpeech: Boolean = false
+    val duckUnderSpeech: Boolean = false,
+    val keyframes: Map<AnimatableProperty, List<Keyframe>> = emptyMap()
 ) {
     val effectivePlaybackPath: String
         get() = if (isReversed && !reversedCachePath.isNullOrBlank()) reversedCachePath else cachePath
@@ -285,9 +385,14 @@ data class EditorAudioTrack(
         get() = startOffsetMs + trimmedDurationMs
 
     val isSpeedModified: Boolean get() = abs(speed - 1f) > 0.01f
-    val isVolumeModified: Boolean get() = muted || duckUnderSpeech || abs(volume - 0.85f) > 0.01f
+    val isVolumeModified: Boolean
+        get() = muted || duckUnderSpeech || abs(volume - 0.85f) > 0.01f ||
+            keyframes[AnimatableProperty.AUDIO_VOLUME]?.isNotEmpty() == true
     val isFadesModified: Boolean get() = fadeInMs > 0L || fadeOutMs > 0L
     val isTrimModified: Boolean get() = trimStartMs > 0L || trimEndMs < durationMs
+
+    fun effectiveVolumeAt(localTimeSec: Double): Float =
+        keyframes.evaluateProperty(AnimatableProperty.AUDIO_VOLUME, localTimeSec, volume).coerceIn(0.0f, 2.0f)
 
     companion object {
         const val DEFAULT_AUDIO_TRACK_ID = "track_a1"
@@ -495,8 +600,23 @@ data class EditorProject(
                 )
             }
             val maxFade = (temp.effectiveDurationMs / 2L).coerceAtLeast(0L)
+            val maxSec = (temp.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+            val clampedClipKeyframes = temp.keyframes
+                .mapValues { (prop, list) ->
+                    list.map { kf ->
+                        kf.copy(
+                            timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, maxSec),
+                            value = if (prop == AnimatableProperty.SCALE) {
+                                kf.value.coerceIn(0.20f, 4.0f)
+                            } else {
+                                prop.clamp(kf.value)
+                            }
+                        )
+                    }.sortedBy { it.timeOffsetSec }
+                }
+                .filterValues { it.isNotEmpty() }
             temp.copy(
-                opacity = temp.opacity.coerceIn(0.15f, 1f),
+                opacity = temp.opacity.coerceIn(0.0f, 1f),
                 offsetXFraction = temp.offsetXFraction.coerceIn(-1f, 1f),
                 offsetYFraction = temp.offsetYFraction.coerceIn(-1f, 1f),
                 scale = temp.scale.coerceIn(0.20f, 4.0f),
@@ -505,7 +625,8 @@ data class EditorProject(
                 fadeInMs = temp.fadeInMs.coerceIn(0L, maxFade),
                 fadeOutMs = temp.fadeOutMs.coerceIn(0L, maxFade),
                 transitionInDurationMs = temp.transitionInDurationMs.coerceIn(200L, maxFade.coerceAtLeast(200L).coerceAtMost(1500L)),
-                colorGrade = safeGrade
+                colorGrade = safeGrade,
+                keyframes = clampedClipKeyframes
             )
         }
 
@@ -516,7 +637,18 @@ data class EditorProject(
             val safeSpeed = tr.speed.coerceIn(0.25f, 4f)
             val eff = ((tEnd - tStart).coerceAtLeast(250L) / safeSpeed).toLong().coerceAtLeast(250L)
             val maxFade = (eff / 2L).coerceAtLeast(0L)
+            val maxAudioSec = (eff / 1000.0).coerceAtLeast(0.25)
             val safeTrack = if (tr.trackId in validAudioIds) tr.trackId else defaultAudioId
+            val clampedAudioKfs = tr.keyframes
+                .mapValues { (prop, list) ->
+                    list.map { kf ->
+                        kf.copy(
+                            timeOffsetSec = kf.timeOffsetSec.coerceIn(0.0, maxAudioSec),
+                            value = prop.clamp(kf.value)
+                        )
+                    }.sortedBy { it.timeOffsetSec }
+                }
+                .filterValues { it.isNotEmpty() }
             tr.copy(
                 trackId = safeTrack,
                 trimStartMs = tStart,
@@ -524,7 +656,8 @@ data class EditorProject(
                 speed = safeSpeed,
                 startOffsetMs = tr.startOffsetMs.coerceAtLeast(0L),
                 fadeInMs = tr.fadeInMs.coerceIn(0L, maxFade),
-                fadeOutMs = tr.fadeOutMs.coerceIn(0L, maxFade)
+                fadeOutMs = tr.fadeOutMs.coerceIn(0L, maxFade),
+                keyframes = clampedAudioKfs
             )
         }
 
@@ -633,6 +766,30 @@ enum class EditorSheetType(val label: String) {
     TEXT_TIMING("Timing")
 }
 
+enum class FourKDownscaleOption(
+    val label: String,
+    val subtitle: String,
+    val maxShortSide: Int?
+) {
+    KEEP_ORIGINAL("Keep Original (4K)", "Zero re-encoding, full 4K quality", null),
+    DOWNSCALE_1080P("Downscale to 1080p", "Recommended · Smooth scrubbing & faster AI", 1080),
+    DOWNSCALE_720P("Downscale to 720p", "Fastest proxy & smallest storage", 720)
+}
+
+data class Pending4kImportPrompt(
+    val displayName: String,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long,
+    val fileSizeBytes: Long,
+    val remaining4kCount: Int
+)
+
+sealed interface FourKTranscodeState {
+    data object Idle : FourKTranscodeState
+    data class Running(val displayName: String, val targetLabel: String, val progress: Float) : FourKTranscodeState
+}
+
 data class EditorUiState(
     val project: EditorProject? = null,
     val savedDrafts: List<EditorDraftSummary> = emptyList(),
@@ -663,7 +820,9 @@ data class EditorUiState(
     val showAiMagicSheet: Boolean = false,
     val aiMusicUriString: String? = null,
     val aiMusicDisplayName: String? = null,
-    val aiMagicState: AiMagicEditState = AiMagicEditState.Idle
+    val aiMagicState: AiMagicEditState = AiMagicEditState.Idle,
+    val pending4kImportPrompt: Pending4kImportPrompt? = null,
+    val fourKTranscodeState: FourKTranscodeState = FourKTranscodeState.Idle
 ) {
     val activeClip: EditorClip?
         get() = if (activeClipId != null) project?.clips?.firstOrNull { it.id == activeClipId } else null

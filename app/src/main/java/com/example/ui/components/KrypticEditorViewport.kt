@@ -181,6 +181,7 @@ fun KrypticEditorViewport(
         }
 
         val latestProject by rememberUpdatedState(project)
+        val latestPlayheadMs by rememberUpdatedState(playheadMs)
         val latestActiveVisuals by rememberUpdatedState(activeVisuals)
         val latestVisibleTexts by rememberUpdatedState(visibleTexts)
         val latestActiveClip by rememberUpdatedState(activeClip)
@@ -220,23 +221,33 @@ fun KrypticEditorViewport(
                     val ep = trackPlayers[track.id]
                     val isSelectedClip = clip != null && clip.id == activeClip?.id
 
-                    val grade = clip?.colorGrade ?: EditorColorGrade()
-                    val rotZ = (clip?.rotationDeg ?: 0).toFloat()
-                    val freeRotZ = clip?.freeRotationDeg ?: 0f
-                    val isQuarterTurn = (clip?.rotationDeg ?: 0) % 180 != 0
-                    val sX = if (clip?.flipH == true) -1f else 1f
-                    val sY = if (clip?.flipV == true) -1f else 1f
                     val localEffMs = if (clip != null) {
                         (playheadMs - clip.timelineStartMs).coerceIn(0L, clip.effectiveDurationMs)
                     } else 0L
-                    val baseScale = clip?.scale?.coerceIn(0.20f, 4.0f) ?: 1f
-                    val endZoom = (clip?.endScale ?: baseScale).coerceIn(0.20f, 4.0f)
-                    val clipFrac = if (clip != null && clip.effectiveDurationMs > 0L) {
-                        (localEffMs.toFloat() / clip.effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
-                    } else 0f
-                    val userScale = baseScale + (endZoom - baseScale) * clipFrac
-                    val tx = (clip?.offsetXFraction ?: 0f) * stageSize.width.toFloat()
-                    val ty = (clip?.offsetYFraction ?: 0f) * stageSize.height.toFloat()
+                    val localSec = localEffMs / 1000.0
+                    val grade = clip?.effectiveColorGradeAt(localSec) ?: EditorColorGrade()
+                    val rotZ = (clip?.rotationDeg ?: 0).toFloat()
+                    val freeRotZ = clip?.effectiveFreeRotationAt(localSec) ?: 0f
+                    val isQuarterTurn = (clip?.rotationDeg ?: 0) % 180 != 0
+                    val sX = if (clip?.flipH == true) -1f else 1f
+                    val sY = if (clip?.flipV == true) -1f else 1f
+                    val userScale = clip?.effectiveScaleAt(localSec)?.coerceIn(0.20f, 4.0f) ?: 1f
+                    val coverBounds = clip?.computeCoverAndPanBounds(
+                        stageW = stageSize.width.toFloat(),
+                        stageH = stageSize.height.toFloat(),
+                        userScale = userScale
+                    )
+                    val coverFactor = coverBounds?.coverFactor ?: 1f
+                    val rawOx = clip?.effectivePositionXAt(localSec) ?: 0f
+                    val rawOy = clip?.effectivePositionYAt(localSec) ?: 0f
+                    val clampedOx = if (clip?.fillAspectFrame == true && coverBounds != null) {
+                        rawOx.coerceIn(-coverBounds.maxOffsetX, coverBounds.maxOffsetX)
+                    } else rawOx
+                    val clampedOy = if (clip?.fillAspectFrame == true && coverBounds != null) {
+                        rawOy.coerceIn(-coverBounds.maxOffsetY, coverBounds.maxOffsetY)
+                    } else rawOy
+                    val tx = clampedOx * stageSize.width.toFloat()
+                    val ty = clampedOy * stageSize.height.toFloat()
 
                     val fadeMult = clip?.let { computeFadeMultiplier(it, localEffMs) } ?: 1f
 
@@ -276,7 +287,7 @@ fun KrypticEditorViewport(
                     }
 
                     val alphaVal = if (clip != null && track.visible) {
-                        (clip.opacity.coerceIn(0.15f, 1f) * fadeMult * transAlpha).coerceIn(0f, 1f)
+                        (clip.effectiveOpacityAt(localSec).coerceIn(0.0f, 1f) * fadeMult * transAlpha).coerceIn(0f, 1f)
                     } else 0f
 
                     // Remember outgoing adjacent clip WITHOUT transProgress so project.clips is not re-filtered every frame.
@@ -380,8 +391,8 @@ fun KrypticEditorViewport(
                         .graphicsLayer {
                             translationX = tx + transSlideX
                             translationY = ty
-                            scaleX = userScale * transScale * sX
-                            scaleY = userScale * transScale * sY
+                            scaleX = userScale * coverFactor * transScale * sX
+                            scaleY = userScale * coverFactor * transScale * sY
                             rotationZ = freeRotZ
                             if (transType == EditorTransitionType.WIPE_LEFT && transProgress < 0.999f) {
                                 this.clip = true
@@ -487,18 +498,19 @@ fun KrypticEditorViewport(
                         }
                     }
 
-                    // Show selection outline hugging the actual fitted media rect (even at default transform)
+                    // Show selection outline hugging the actual fitted/covered media rect
                     if (isSelectedClip && track.visible) {
                         val effectiveSrcW = if (isQuarterTurn) clip!!.height else clip!!.width
                         val effectiveSrcH = if (isQuarterTurn) clip.width else clip.height
+                        val boxScale = (userScale * coverFactor).coerceAtLeast(0.20f)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
                                     translationX = tx
                                     translationY = ty
-                                    scaleX = userScale
-                                    scaleY = userScale
+                                    scaleX = boxScale
+                                    scaleY = boxScale
                                     rotationZ = freeRotZ
                                 }
                                 .drawWithContent {
@@ -507,7 +519,7 @@ fun KrypticEditorViewport(
                                     val sh = size.height
                                     if (sw > 1f && sh > 1f) {
                                         val rect = computeFittedMediaRect(sw, sh, effectiveSrcW, effectiveSrcH)
-                                        val invScale = 1f / userScale.coerceAtLeast(0.25f)
+                                        val invScale = 1f / boxScale.coerceAtLeast(0.25f)
                                         drawRoundRect(
                                             color = primaryColor.copy(alpha = if (isTransformingLayer) 1f else 0.85f),
                                             topLeft = Offset(rect.left, rect.top),
@@ -671,6 +683,7 @@ fun KrypticEditorViewport(
                                 point = down.position,
                                 stageW = sw,
                                 stageH = sh,
+                                playheadMs = latestPlayheadMs,
                                 visibleTexts = latestVisibleTexts,
                                 textSizes = textOverlaySizes,
                                 activeVisuals = latestActiveVisuals,
@@ -698,10 +711,12 @@ fun KrypticEditorViewport(
                                     }
                                     is StageHitTarget.ClipTarget -> {
                                         val latest = latestProject.clips.firstOrNull { it.id == t.clip.id } ?: t.clip
-                                        workScale = latest.scale
-                                        workX = latest.offsetXFraction
-                                        workY = latest.offsetYFraction
-                                        workRot = latest.freeRotationDeg
+                                        val clipLocalSec = ((latestPlayheadMs - latest.timelineStartMs)
+                                            .coerceIn(0L, latest.effectiveDurationMs)) / 1000.0
+                                        workScale = latest.effectiveScaleAt(clipLocalSec)
+                                        workX = latest.effectivePositionXAt(clipLocalSec)
+                                        workY = latest.effectivePositionYAt(clipLocalSec)
+                                        workRot = latest.effectiveFreeRotationAt(clipLocalSec)
                                     }
                                 }
                             }
@@ -819,9 +834,16 @@ fun KrypticEditorViewport(
                                                 }
                                             }
                                             is StageHitTarget.ClipTarget -> {
+                                                val liveClip = latestProject.clips.firstOrNull { it.id == currentTarget.clip.id }
+                                                    ?: currentTarget.clip
                                                 workScale = (workScale * zoomChange).coerceIn(0.20f, 4.0f)
                                                 workX = (workX + panChange.x / sw).coerceIn(-1f, 1f)
                                                 workY = (workY + panChange.y / sh).coerceIn(-1f, 1f)
+                                                if (liveClip.fillAspectFrame) {
+                                                    val b = liveClip.computeCoverAndPanBounds(sw, sh, workScale)
+                                                    workX = workX.coerceIn(-b.maxOffsetX, b.maxOffsetX)
+                                                    workY = workY.coerceIn(-b.maxOffsetY, b.maxOffsetY)
+                                                }
                                                 workRot = normalizeSignedDeg(workRot + rotChange)
 
                                                 val snapX = latestSnapEnabled && abs(workX) < 0.028f
@@ -952,6 +974,7 @@ private fun hitTestStage(
     point: Offset,
     stageW: Float,
     stageH: Float,
+    playheadMs: Long,
     visibleTexts: List<EditorTextOverlay>,
     textSizes: Map<String, IntSize>,
     activeVisuals: List<EditorClip>,
@@ -979,19 +1002,29 @@ private fun hitTestStage(
         }
     }
 
-    // 2. Check visible video/photo clips top-to-bottom (inverse transform against fitted media rect)
+    // 2. Check visible video/photo clips top-to-bottom (inverse transform against fitted/covered media rect)
     for (clip in activeVisuals.asReversed()) {
         if (!project.isTrackVisible(clip.trackId)) continue
-        val cx = stageW * 0.5f + clip.offsetXFraction * stageW
-        val cy = stageH * 0.5f + clip.offsetYFraction * stageH
+        val localSec = ((playheadMs - clip.timelineStartMs).coerceIn(0L, clip.effectiveDurationMs)) / 1000.0
+        val evalScale = clip.effectiveScaleAt(localSec).coerceIn(0.20f, 4.0f)
+        val bounds = clip.computeCoverAndPanBounds(stageW, stageH, evalScale)
+        val ox = clip.effectivePositionXAt(localSec).let {
+            if (clip.fillAspectFrame) it.coerceIn(-bounds.maxOffsetX, bounds.maxOffsetX) else it
+        }
+        val oy = clip.effectivePositionYAt(localSec).let {
+            if (clip.fillAspectFrame) it.coerceIn(-bounds.maxOffsetY, bounds.maxOffsetY) else it
+        }
+        val cx = stageW * 0.5f + ox * stageW
+        val cy = stageH * 0.5f + oy * stageH
         val dx = point.x - cx
         val dy = point.y - cy
-        val rad = Math.toRadians((-clip.freeRotationDeg).toDouble())
+        val rot = clip.effectiveFreeRotationAt(localSec)
+        val rad = Math.toRadians((-rot).toDouble())
         val cosA = cos(rad).toFloat()
         val sinA = sin(rad).toFloat()
-        val scale = clip.scale.coerceIn(0.20f, 4.0f)
-        val localX = (dx * cosA - dy * sinA) / scale
-        val localY = (dx * sinA + dy * cosA) / scale
+        val effBoxScale = (evalScale * bounds.coverFactor).coerceAtLeast(0.20f)
+        val localX = (dx * cosA - dy * sinA) / effBoxScale
+        val localY = (dx * sinA + dy * cosA) / effBoxScale
 
         val isQuarter = clip.rotationDeg % 180 != 0
         val effW = if (isQuarter) clip.height else clip.width

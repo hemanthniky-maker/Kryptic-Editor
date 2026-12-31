@@ -78,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -101,6 +102,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -109,6 +111,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.minimumInteractiveComponentSize
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorProject
@@ -116,6 +119,7 @@ import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
+import com.example.model.KeyframeInterpolator
 import com.example.model.timelineItemKey
 import com.example.ui.EditorViewModel
 import com.example.ui.theme.KrypticMonoStyle
@@ -279,6 +283,7 @@ fun KrypticEditorTimeline(
     onTapTimelineItem: (EditorTrackType, String, Boolean) -> Unit = { _, _, _ -> },
     onEnsureItemSelectedForMenu: (EditorTrackType, String) -> Unit = { _, _ -> },
     onDeleteSelected: () -> Unit = {},
+    onSeekToClipRelativeSec: (timelineStartMs: Long, localSec: Double) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val isMultiSelect = selectedTimelineKeys.size >= 2
@@ -936,6 +941,7 @@ fun KrypticEditorTimeline(
 
                                         TimelineVideoClipItem(
                                             clip = clip,
+                                            playheadMs = playheadMs,
                                             startDp = startDp,
                                             widthDp = widthDp,
                                             pxPerMsProvider = { latestPxPerMs },
@@ -951,6 +957,7 @@ fun KrypticEditorTimeline(
                                             isReversing = clip.id in reversingClipIds,
                                             menuExpanded = contextMenuTargetKey == itemKey && !isMultiSelect,
                                             onDismissMenu = { if (contextMenuTargetKey == itemKey) contextMenuTargetKey = null },
+                                            onSeekToRelativeSec = { sec -> onSeekToClipRelativeSec(clip.timelineStartMs, sec) },
                                             frames = filmstrips[clip.id].orEmpty(),
                                             peaks = waveforms[clip.id].orEmpty(),
                                             primary = primary,
@@ -1155,6 +1162,7 @@ fun KrypticEditorTimeline(
 
                                         TimelineAudioClipItem(
                                             audioClip = audioClip,
+                                            playheadMs = playheadMs,
                                             startDp = startDp,
                                             widthDp = widthDp,
                                             pxPerMsProvider = { latestPxPerMs },
@@ -1169,6 +1177,7 @@ fun KrypticEditorTimeline(
                                             isSwapTarget = dragPreview?.swapTargetId == audioClip.id,
                                             menuExpanded = contextMenuTargetKey == itemKey && !isMultiSelect,
                                             onDismissMenu = { if (contextMenuTargetKey == itemKey) contextMenuTargetKey = null },
+                                            onSeekToRelativeSec = { sec -> onSeekToClipRelativeSec(audioClip.startOffsetMs, sec) },
                                             peaks = waveforms[audioClip.id].orEmpty(),
                                             primary = primary,
                                             secondary = secondary,
@@ -1801,6 +1810,7 @@ private fun Modifier.timelineClipBodyGestures(
 @Composable
 private fun TimelineVideoClipItem(
     clip: EditorClip,
+    playheadMs: Long,
     startDp: Dp,
     widthDp: Dp,
     pxPerMsProvider: () -> Float,
@@ -1816,6 +1826,7 @@ private fun TimelineVideoClipItem(
     isReversing: Boolean,
     menuExpanded: Boolean,
     onDismissMenu: () -> Unit,
+    onSeekToRelativeSec: (Double) -> Unit,
     frames: List<Bitmap>,
     peaks: List<Float>,
     primary: Color,
@@ -2068,6 +2079,47 @@ private fun TimelineVideoClipItem(
             onFadesCommit = onCommitFades
         )
 
+        // Clickable amber/gold keyframe diamond markers along selected clip bar
+        if (isSelected && clip.keyframes.isNotEmpty() && widthDp >= 28.dp) {
+            val uniqueTimesSec = remember(clip.keyframes) {
+                KeyframeInterpolator.allUniqueTimestampsSec(clip.keyframes)
+            }
+            val clipDurSec = (clip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+            val localPlayheadSec = (playheadMs - clip.timelineStartMs) / 1000.0
+            uniqueTimesSec.forEachIndexed { idx, kfSec ->
+                val frac = (kfSec / clipDurSec).toFloat().coerceIn(0f, 1f)
+                val xDp = (frac * (widthDp.value - 18f).coerceAtLeast(0f)).dp
+                val isCurrent = abs(localPlayheadSec - kfSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .offset(x = xDp, y = (-2).dp)
+                        .minimumInteractiveComponentSize()
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onSeekToRelativeSec(kfSec) }
+                        .testTag("timeline_kf_diamond_${clip.id}_$idx")
+                        .semantics { contentDescription = "Jump to keyframe at ${String.format(Locale.US, "%.2fs", kfSec)}" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (isCurrent) 10.dp else 8.dp)
+                            .rotate(45f)
+                            .background(
+                                color = if (isCurrent) Color(0xFFFFD54F) else primary,
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                            .border(
+                                width = if (isCurrent) 1.5.dp else 1.dp,
+                                color = Color.White,
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                    )
+                }
+            }
+        }
+
         // Enlarged Edge Trim Handles (only when single-selected, unlocked, wide enough, and not yielded to Fades mode)
         if (showSingleHandles && widthDp >= 36.dp && !yieldTrimToFades) {
             TrimHandleEdge(
@@ -2211,6 +2263,7 @@ private fun TimelineVideoClipItem(
 @Composable
 private fun TimelineAudioClipItem(
     audioClip: EditorAudioTrack,
+    playheadMs: Long,
     startDp: Dp,
     widthDp: Dp,
     pxPerMsProvider: () -> Float,
@@ -2225,6 +2278,7 @@ private fun TimelineAudioClipItem(
     isSwapTarget: Boolean = false,
     menuExpanded: Boolean,
     onDismissMenu: () -> Unit,
+    onSeekToRelativeSec: (Double) -> Unit,
     peaks: List<Float>,
     primary: Color,
     secondary: Color,
@@ -2472,6 +2526,46 @@ private fun TimelineAudioClipItem(
             onFadesChange = onSetFades,
             onFadesCommit = onCommitFades
         )
+
+        if (isSelected && audioClip.keyframes.isNotEmpty() && widthDp >= 28.dp) {
+            val uniqueTimesSec = remember(audioClip.keyframes) {
+                KeyframeInterpolator.allUniqueTimestampsSec(audioClip.keyframes)
+            }
+            val clipDurSec = (audioClip.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+            val localPlayheadSec = (playheadMs - audioClip.startOffsetMs) / 1000.0
+            uniqueTimesSec.forEachIndexed { idx, kfSec ->
+                val frac = (kfSec / clipDurSec).toFloat().coerceIn(0f, 1f)
+                val xDp = (frac * (widthDp.value - 18f).coerceAtLeast(0f)).dp
+                val isCurrent = abs(localPlayheadSec - kfSec) <= KeyframeInterpolator.MATCH_TOLERANCE_SEC
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .offset(x = xDp, y = (-2).dp)
+                        .minimumInteractiveComponentSize()
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onSeekToRelativeSec(kfSec) }
+                        .testTag("timeline_kf_diamond_${audioClip.id}_$idx")
+                        .semantics { contentDescription = "Jump to audio keyframe at ${String.format(Locale.US, "%.2fs", kfSec)}" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (isCurrent) 10.dp else 8.dp)
+                            .rotate(45f)
+                            .background(
+                                color = if (isCurrent) Color(0xFFFFD54F) else primary,
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                            .border(
+                                width = if (isCurrent) 1.5.dp else 1.dp,
+                                color = Color.White,
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                    )
+                }
+            }
+        }
 
         if (showSingleHandles && widthDp >= 36.dp && !yieldTrimToFades) {
             TrimHandleEdge(

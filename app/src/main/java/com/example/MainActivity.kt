@@ -307,7 +307,14 @@ private fun KrypticEditorApp(
                     }
                     editorViewModel.runAiMagicEdit(prompt)
                 },
-                onCancelAiMagicEdit = editorViewModel::cancelAiMagicEdit
+                onCancelAiMagicEdit = editorViewModel::cancelAiMagicEdit,
+                onResolvePending4kImport = editorViewModel::resolvePending4kImport,
+                onCancel4kTranscode = editorViewModel::cancel4kTranscode,
+                onToggleFillAspectFrame = editorViewModel::toggleActiveFillAspectFrame,
+                onToggleKeyframe = editorViewModel::toggleKeyframeAtPlayhead,
+                onSetKeyframeEasing = editorViewModel::setKeyframeEasingAtPlayhead,
+                onJumpAdjacentKeyframe = editorViewModel::jumpToAdjacentKeyframe,
+                onSeekToClipRelativeSec = editorViewModel::seekToClipRelativeSec
             )
         }
     }

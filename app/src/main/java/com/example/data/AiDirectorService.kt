@@ -4,8 +4,10 @@ import android.content.Context
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
+import com.example.model.AiKeyframePlan
 import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
+import com.example.model.AnimatableProperty
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,6 +30,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object AiDirectorService {
@@ -35,11 +38,13 @@ object AiDirectorService {
     private const val GEMINI_BASE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
     private const val ANTHROPIC_VERSION = "2023-06-01"
 
-    private val PREFERRED_GEMINI_MODELS = listOf(
-        "gemini-3.1-flash-lite",
+    private val FALLBACK_GEMINI_MODELS = listOf(
+        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
-        "gemini-2.5-flash"
+        "gemini-2.0-flash"
     )
+    private val geminiModelCache = ConcurrentHashMap<Int, List<String>>()
+    private val versionRegex = Regex("""(?:gemini|helium)[-_]?(\d+)(?:\.(\d+))?""", RegexOption.IGNORE_CASE)
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val mp3MediaType = "audio/mpeg".toMediaType()
@@ -121,13 +126,20 @@ Rules:
             )
         }
 
-        val resolvedModel = modelId?.trim()?.takeIf { it.isNotEmpty() } ?: provider.defaultModelId
+        val resolvedModel = modelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+            ?: provider.defaultModelId
 
         runCatching {
             val probeReq = buildVerificationModelsRequest(provider, baseUrl, cleanedKey)
             httpClient.newCall(probeReq).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
+                    if (provider == AiProvider.GEMINI) {
+                        val ranked = rankAvailableGeminiModels(body)
+                        if (ranked.isNotEmpty()) {
+                            geminiModelCache[cleanedKey.hashCode()] = ranked
+                        }
+                    }
                     return@runCatching "Verified & Connected (${provider.displayName})"
                 }
                 if (resp.code == 401 || resp.code == 403) {
@@ -301,15 +313,30 @@ Rules:
             manualText = manualText
         ).toString()
 
+        val keyHash = apiKey.hashCode()
+        val cachedRanked = geminiModelCache[keyHash]
+        val liveRanked = cachedRanked?.takeIf { it.isNotEmpty() }
+            ?: discoverAvailableGeminiModels(apiKey, emptySet()).also { discovered ->
+                if (discovered.isNotEmpty()) geminiModelCache[keyHash] = discovered
+            }
+
+        val explicitOverride = customModelId?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+
         val candidates = buildList {
-            customModelId?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
-            PREFERRED_GEMINI_MODELS.forEach { if (it !in this) add(it) }
+            if (liveRanked.isNotEmpty()) {
+                liveRanked.forEach { if (it !in this) add(it) }
+            }
+            if (explicitOverride != null && explicitOverride !in this && explicitOverride != "gemini-3.1-flash-lite") {
+                add(explicitOverride)
+            }
+            FALLBACK_GEMINI_MODELS.forEach { if (it !in this) add(it) }
         }
 
         val triedModels = mutableSetOf<String>()
         var lastNotFoundMessage: String? = null
 
-        for (modelId in candidates) {
+        for (modelId in candidates.take(6)) {
             triedModels += modelId
             val attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
             if (attempt.succeeded) {
@@ -325,9 +352,12 @@ Rules:
             lastNotFoundMessage = attempt.errorMessage
         }
 
-        val discovered = discoverAvailableGeminiModel(apiKey, exclude = triedModels)
-        if (discovered != null) {
-            val attempt = callGeminiGenerateContent(discovered, apiKey, requestPayload)
+        // Refresh discovery cache in case cached list became stale
+        val refreshed = discoverAvailableGeminiModels(apiKey, exclude = triedModels).also { list ->
+            if (list.isNotEmpty()) geminiModelCache[keyHash] = list
+        }
+        for (modelId in refreshed.take(3)) {
+            val attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
             if (attempt.succeeded) {
                 return@runCatching parseAndSanitizePlan(
                     rawPlanJson = attempt.candidateText!!,
@@ -335,11 +365,14 @@ Rules:
                     hasBackgroundMusic = hasBackgroundMusic
                 )
             }
-            throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
+            if (attempt.httpCode != 404) {
+                throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
+            }
+            lastNotFoundMessage = attempt.errorMessage
         }
 
         throw IOException(
-            lastNotFoundMessage ?: "No compatible Gemini Flash model was found for this API key (HTTP 404)."
+            lastNotFoundMessage ?: "No compatible Gemini endpoint was found for this API key (HTTP 404)."
         )
     }
 
@@ -353,7 +386,8 @@ Rules:
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
     ): Result<AiEditPlan> = runCatching {
-        val modelId = customModelId?.trim()?.takeIf { it.isNotEmpty() } ?: provider.defaultModelId
+        val modelId = customModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+            ?: provider.defaultModelId
         var enrichedAnalysis = analysis
 
         // For OpenAI and Groq, transcribe the extracted MP3 audio via Whisper before asking for the edit plan
@@ -418,7 +452,8 @@ Rules:
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
     ): Result<AiEditPlan> = runCatching {
-        val modelId = customModelId?.trim()?.takeIf { it.isNotEmpty() } ?: AiProvider.CLAUDE.defaultModelId
+        val modelId = customModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+            ?: AiProvider.CLAUDE.defaultModelId
         val allowCaptions = !analysis.spokenTranscript.isNullOrBlank()
         val payload = buildClaudeRequestJson(
             modelId = modelId,
@@ -442,8 +477,8 @@ Rules:
                 val detail = extractErrorMessage(bodyString, apiKey)
                 val friendly = when (response.code) {
                     401, 403 -> "Invalid or unauthorized Anthropic API key. Check AI API Key Settings."
-                    404 -> detail?.let { "Claude model '$modelId' unavailable (HTTP 404): $it" }
-                        ?: "Claude model '$modelId' not found (HTTP 404)."
+                    404 -> detail?.let { "Anthropic endpoint unavailable (HTTP 404): $it" }
+                        ?: "Anthropic endpoint unavailable (HTTP 404)."
                     429 -> "Anthropic rate limit reached. Wait a moment and try again."
                     else -> detail?.let { "Anthropic API error (HTTP ${response.code}): $it" }
                         ?: "Anthropic API error (HTTP ${response.code})."
@@ -470,7 +505,7 @@ Rules:
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
     ): Result<AiEditPlan> = runCatching {
-        val requested = customModelId?.trim()?.takeIf { it.isNotEmpty() }
+        val requested = customModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
             ?: AiProvider.OPENCODE.defaultModelId
         val normalizedCandidates = buildList {
             val stripped = requested.removePrefix("opencode/")
@@ -534,7 +569,7 @@ Rules:
         }
 
         throw IOException(
-            lastError ?: "OpenCode model '$requested' not found. Update Model ID in AI API Key Settings."
+            lastError ?: "No compatible OpenCode endpoint was found for this API key (HTTP 404)."
         )
     }
 
@@ -620,8 +655,8 @@ Rules:
                     400 -> detail?.let { "Gemini rejected request: $it" }
                         ?: "Gemini rejected the request. Check your prompt or API key."
                     401, 403 -> "Invalid or unauthorized Gemini API key. Check AI API Key Settings."
-                    404 -> detail?.let { "Model '$modelId' unavailable (HTTP 404): $it" }
-                        ?: "Model '$modelId' not found (HTTP 404)."
+                    404 -> detail?.let { "Gemini AI endpoint unavailable (HTTP 404): $it" }
+                        ?: "Gemini AI endpoint unavailable (HTTP 404)."
                     429 -> "Gemini rate limit reached. Wait a moment and try again."
                     else -> detail?.let { "Gemini API error (HTTP ${response.code}): $it" }
                         ?: "Gemini API error (HTTP ${response.code})."
@@ -673,10 +708,10 @@ Rules:
                 val detail = extractErrorMessage(bodyString, apiKey)
                 val friendly = when (response.code) {
                     400 -> detail?.let { "${provider.displayName} rejected request: $it" }
-                        ?: "${provider.displayName} rejected the request. Check your Model ID."
+                        ?: "${provider.displayName} rejected the request. Check your prompt or API key."
                     401, 403 -> "Invalid or unauthorized ${provider.displayName} API key. Check AI API Key Settings."
-                    404 -> detail?.let { "${provider.displayName} model '$modelId' unavailable (HTTP 404): $it" }
-                        ?: "${provider.displayName} model '$modelId' not found (HTTP 404)."
+                    404 -> detail?.let { "${provider.displayName} endpoint unavailable (HTTP 404): $it" }
+                        ?: "${provider.displayName} endpoint unavailable (HTTP 404)."
                     429 -> "${provider.displayName} rate limit reached. Wait a moment and try again."
                     else -> detail?.let { "${provider.displayName} error (HTTP ${response.code}): $it" }
                         ?: "${provider.displayName} error (HTTP ${response.code})."
@@ -689,18 +724,18 @@ Rules:
         }
     }
 
-    private fun discoverAvailableGeminiModel(apiKey: String, exclude: Set<String>): String? = runCatching {
+    private fun discoverAvailableGeminiModels(apiKey: String, exclude: Set<String>): List<String> = runCatching {
         val request = Request.Builder()
             .url(GEMINI_BASE_MODELS_URL)
             .header("x-goog-api-key", apiKey)
             .get()
             .build()
         httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@use null
+            if (!response.isSuccessful) return@use emptyList()
             val body = response.body?.string().orEmpty()
-            selectBestAvailableModel(body, exclude)
+            rankAvailableGeminiModels(body, exclude)
         }
-    }.getOrNull()
+    }.getOrDefault(emptyList())
 
     private fun discoverAvailableOpenCodeModel(baseUrl: String, apiKey: String, exclude: Set<String>): String? = runCatching {
         val request = Request.Builder()
@@ -726,32 +761,57 @@ Rules:
                 ?: ids.firstOrNull()
         }.getOrNull()
 
+    internal fun rankAvailableGeminiModels(
+        listModelsBody: String,
+        exclude: Set<String> = emptySet()
+    ): List<String> = runCatching {
+        val models = jsonCodec.parseToJsonElement(listModelsBody)
+            .jsonObject["models"]?.jsonArray ?: return@runCatching emptyList()
+
+        val excludedTokens = listOf(
+            "tts", "image", "embedding", "live", "audio", "robotics",
+            "computer-use", "whisper", "veo", "imagen", "aqa"
+        )
+        val candidates = models.mapNotNull { elem ->
+            val obj = elem.jsonObject
+            val fullName = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val modelId = fullName.removePrefix("models/")
+            if (modelId in exclude) return@mapNotNull null
+            val lower = modelId.lowercase(Locale.US)
+            val isGenerativeFamily = lower.contains("gemini") || lower.contains("helium")
+            if (!isGenerativeFamily || excludedTokens.any { lower.contains(it) }) return@mapNotNull null
+            val methods = obj["supportedGenerationMethods"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                ?: return@mapNotNull null
+            if ("generateContent" !in methods) return@mapNotNull null
+            modelId
+        }
+
+        candidates.sortedByDescending { scoreGeminiCandidate(it) }
+    }.getOrDefault(emptyList())
+
+    private fun scoreGeminiCandidate(modelId: String): Long {
+        val lower = modelId.lowercase(Locale.US)
+        val match = versionRegex.find(lower)
+        val major = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: if (lower.contains("helium")) 4L else 0L
+        val minor = match?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
+        val genScore = major * 1_000_000L + minor * 10_000L
+        val isPreviewOrExp = lower.contains("preview") || lower.contains("-exp") || lower.contains("experimental")
+        val stabilityBonus = if (!isPreviewOrExp) 5_000L else 0L
+        val tierBonus = when {
+            lower.contains("helium") -> 4_500L
+            lower.contains("flash-lite") -> 4_000L
+            lower.contains("flash") -> 3_500L
+            lower.contains("pro") -> 2_500L
+            else -> 1_000L
+        }
+        val latestPenalty = if (lower.endsWith("-latest")) -200L else 0L
+        return genScore + stabilityBonus + tierBonus + latestPenalty
+    }
+
     internal fun selectBestAvailableModel(listModelsBody: String, exclude: Set<String> = emptySet()): String? =
-        runCatching {
-            val models = jsonCodec.parseToJsonElement(listModelsBody)
-                .jsonObject["models"]?.jsonArray ?: return@runCatching null
-
-            val excludedTokens = listOf("tts", "image", "embedding", "live", "audio", "robotics", "computer-use", "whisper", "veo", "imagen")
-            val candidates = models.mapNotNull { elem ->
-                val obj = elem.jsonObject
-                val fullName = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val modelId = fullName.removePrefix("models/")
-                if (modelId in exclude) return@mapNotNull null
-                val lower = modelId.lowercase(Locale.US)
-                if (!lower.contains("gemini") || excludedTokens.any { lower.contains(it) }) return@mapNotNull null
-                val methods = obj["supportedGenerationMethods"]?.jsonArray
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?: return@mapNotNull null
-                if ("generateContent" !in methods) return@mapNotNull null
-                modelId
-            }
-
-            candidates.firstOrNull { it.contains("flash-lite", ignoreCase = true) && !it.contains("preview", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) && !it.contains("preview", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.contains("flash-lite", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) }
-                ?: candidates.firstOrNull()
-        }.getOrNull()
+        rankAvailableGeminiModels(listModelsBody, exclude).firstOrNull()
 
     internal fun extractErrorMessage(responseBody: String, redactKey: String = ""): String? = runCatching {
         val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
@@ -920,9 +980,15 @@ Rules:
             appendLine("SPEECH RANGES (sec): [$speechJson]")
             appendLine("BEAT TIMESTAMPS (sec): [$beatsJson]")
             appendLine("FACE CENTER X TIMELINE (time:0.0-1.0): [$facesJson]")
+            if (analysis.fineSpeechWindows.isNotEmpty()) {
+                val fineJson = analysis.fineSpeechWindows.take(80).joinToString(", ") {
+                    "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
+                }
+                appendLine("HIGH-RES SPEECH WINDOWS (sec — anchor caption onset/offset cleanly to these active voice windows): [$fineJson]")
+            }
             if (!analysis.audioMp3Base64.isNullOrBlank()) {
                 appendLine(
-                    "ATTACHED AUDIO: 16kHz mono MP3 audio of this video is attached. Listen carefully, transcribe ONLY actual spoken words verbatim into captions[] in ORIGINAL SOURCE SECONDS [0.0, ${fmt2(analysis.durationSec)}] using punchy 3-5 word blocks with zero gaps during speech. If no speech is audible, return captions: []."
+                    "ATTACHED AUDIO: Timestamp-normalized 16kHz mono MP3 audio of this video is attached. Listen carefully, transcribe ONLY actual spoken words verbatim into captions[] in ORIGINAL SOURCE SECONDS [0.0, ${fmt2(analysis.durationSec)}] using punchy 3-5 word blocks aligned strictly to word onset/offset without progressive late drift. If no speech is audible, return captions: []."
                 )
             } else if (includeSpeechTranscript) {
                 val transcript = analysis.spokenTranscript?.trim().orEmpty()
@@ -985,6 +1051,33 @@ Rules:
                         putJsonObject("endZoom") { put("type", "NUMBER") }
                         putJsonObject("fadeInSec") { put("type", "NUMBER") }
                         putJsonObject("fadeOutSec") { put("type", "NUMBER") }
+                        putJsonObject("keyframes") {
+                            put("type", "ARRAY")
+                            putJsonObject("items") {
+                                put("type", "OBJECT")
+                                put("required", JsonArray(listOf("property", "timeOffsetSec", "value").map { JsonPrimitive(it) }))
+                                putJsonObject("properties") {
+                                    putJsonObject("property") {
+                                        put("type", "STRING")
+                                        put(
+                                            "enum",
+                                            JsonArray(
+                                                listOf(
+                                                    "scale", "position_x", "position_y",
+                                                    "rotation", "opacity", "audio_volume"
+                                                ).map { JsonPrimitive(it) }
+                                            )
+                                        )
+                                    }
+                                    putJsonObject("timeOffsetSec") { put("type", "NUMBER") }
+                                    putJsonObject("value") { put("type", "NUMBER") }
+                                    putJsonObject("easing") {
+                                        put("type", "STRING")
+                                        put("enum", JsonArray(listOf("linear", "ease_in", "ease_out", "ease_in_out").map { JsonPrimitive(it) }))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1073,7 +1166,23 @@ Rules:
                 val end = clip.endSec.coerceIn(start + 0.25, safeDur)
                 if (end - start < 0.25) return@mapNotNull null
                 val speed = round2(clip.speed.coerceIn(0.5, 2.0))
-                val maxFadeSec = ((end - start) / speed) * 0.45
+                val maxEffSec = ((end - start) / speed).coerceAtLeast(0.25)
+                val maxFadeSec = maxEffSec * 0.45
+                val sanitizedKeyframes = clip.keyframes.mapNotNull { kf ->
+                    val propKey = kf.property.trim().lowercase(Locale.US)
+                    val animProp = AnimatableProperty.entries.firstOrNull { it.name.lowercase(Locale.US) == propKey }
+                        ?: return@mapNotNull null
+                    val clampedVal = animProp.clamp(kf.value.toFloat()).toDouble()
+                    val easingKey = kf.easing.trim().lowercase(Locale.US)
+                        .takeIf { it in setOf("linear", "ease_in", "ease_out", "ease_in_out") }
+                        ?: "ease_in_out"
+                    AiKeyframePlan(
+                        property = animProp.name.lowercase(Locale.US),
+                        timeOffsetSec = round2(kf.timeOffsetSec.coerceIn(0.0, maxEffSec)),
+                        value = round2(clampedVal),
+                        easing = easingKey
+                    )
+                }.take(24)
                 AiClipPlan(
                     startSec = round2(start),
                     endSec = round2(end),
@@ -1082,7 +1191,8 @@ Rules:
                     startZoom = round2(clip.startZoom.coerceIn(1.0, 1.3)),
                     endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
                     fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
-                    fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec)))
+                    fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                    keyframes = sanitizedKeyframes
                 )
             }
             .take(24)

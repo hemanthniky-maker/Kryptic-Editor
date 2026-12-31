@@ -25,6 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
@@ -62,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -69,11 +72,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
@@ -82,6 +89,8 @@ import com.example.model.EditorProject
 import com.example.model.EditorSheetType
 import com.example.model.EditorTextOverlay
 import com.example.model.HslBandShift
+import com.example.model.Keyframe
+import com.example.model.KeyframeInterpolator
 import com.example.ui.theme.KrypticMonoStyle
 import java.util.Locale
 import kotlin.math.abs
@@ -130,6 +139,11 @@ fun KrypticEditorExpandedToolSheet(
     onUpdateAudioTrack: (String, Boolean, (EditorAudioTrack) -> EditorAudioTrack) -> Unit,
     onToggleAudioTrackMute: (String) -> Unit,
     onSetAspectRatio: (AspectRatioPreset) -> Unit = {},
+    playheadMs: Long = 0L,
+    onToggleFillAspectFrame: () -> Unit = {},
+    onToggleKeyframe: (AnimatableProperty) -> Unit = {},
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
@@ -145,6 +159,26 @@ fun KrypticEditorExpandedToolSheet(
         }
     }
     val resolvedAudio = activeAudioClip ?: linkedAudio
+    val activeClipLocalSec = remember(
+        activeClip?.id,
+        activeClip?.timelineStartMs,
+        activeClip?.effectiveDurationMs,
+        playheadMs
+    ) {
+        activeClip?.let {
+            ((playheadMs - it.timelineStartMs).coerceIn(0L, it.effectiveDurationMs) / 1000.0)
+        } ?: 0.0
+    }
+    val resolvedAudioLocalSec = remember(
+        resolvedAudio?.id,
+        resolvedAudio?.startOffsetMs,
+        resolvedAudio?.trimmedDurationMs,
+        playheadMs
+    ) {
+        resolvedAudio?.let {
+            ((playheadMs - it.startOffsetMs).coerceIn(0L, it.trimmedDurationMs) / 1000.0)
+        } ?: 0.0
+    }
 
     val tabTitles: List<String> = when (sheet) {
         EditorSheetType.COLOR -> listOf("Adjust", "White balance", "HSL", "Detail", "Presets")
@@ -436,9 +470,13 @@ fun KrypticEditorExpandedToolSheet(
                         ExpandedStyleContent(
                             subTab = safeTabIdx,
                             clip = activeClip,
+                            clipLocalSec = activeClipLocalSec,
                             onApplyPreset = onApplyPreset,
                             onUpdateGrade = onUpdateGrade,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe,
+                            onSetKeyframeEasing = onSetKeyframeEasing,
+                            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
                         )
                     }
 
@@ -446,14 +484,19 @@ fun KrypticEditorExpandedToolSheet(
                         ExpandedTransformContent(
                             subTab = safeTabIdx,
                             clip = activeClip,
+                            clipLocalSec = activeClipLocalSec,
                             activeAspectRatio = project.aspectRatio,
                             onSetAspectRatio = onSetAspectRatio,
+                            onToggleFillAspectFrame = onToggleFillAspectFrame,
                             onUpdateTransform = onUpdateActiveClipTransform,
                             onRotate90 = onRotate90,
                             onFlipH = onFlipH,
                             onFlipV = onFlipV,
                             onSetOpacity = onSetOpacity,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe,
+                            onSetKeyframeEasing = onSetKeyframeEasing,
+                            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
                         )
                     }
 
@@ -519,10 +562,14 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = if (safeTabIdx == 0) 1 else 2,
                             project = project,
                             audio = activeAudioClip,
+                            audioLocalSec = resolvedAudioLocalSec,
                             onToggleMute = { onToggleAudioTrackMute(activeAudioClip.id) },
                             onTrimAudioClip = onTrimAudioClip,
                             onUpdateAudioTrack = onUpdateAudioTrack,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe,
+                            onSetKeyframeEasing = onSetKeyframeEasing,
+                            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
                         )
                         activeClip != null && !activeClip.isImage -> ExpandedEditContent(
                             subTab = 0,
@@ -544,10 +591,14 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = 3,
                             project = project,
                             audio = activeAudioClip,
+                            audioLocalSec = resolvedAudioLocalSec,
                             onToggleMute = { onToggleAudioTrackMute(activeAudioClip.id) },
                             onTrimAudioClip = onTrimAudioClip,
                             onUpdateAudioTrack = onUpdateAudioTrack,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe,
+                            onSetKeyframeEasing = onSetKeyframeEasing,
+                            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
                         )
                         activeClip != null -> ExpandedFadeSliders(
                             fadeInMs = activeClip.fadeInMs,
@@ -564,10 +615,14 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = 0,
                             project = project,
                             audio = resolvedAudio,
+                            audioLocalSec = resolvedAudioLocalSec,
                             onToggleMute = { onToggleAudioTrackMute(resolvedAudio.id) },
                             onTrimAudioClip = onTrimAudioClip,
                             onUpdateAudioTrack = onUpdateAudioTrack,
-                            onCommitContinuousEdit = onCommitContinuousEdit
+                            onCommitContinuousEdit = onCommitContinuousEdit,
+                            onToggleKeyframe = onToggleKeyframe,
+                            onSetKeyframeEasing = onSetKeyframeEasing,
+                            onJumpAdjacentKeyframe = onJumpAdjacentKeyframe
                         )
                         activeClip != null && !activeClip.hasDetachedAudio -> {
                             Row(
@@ -590,10 +645,11 @@ fun KrypticEditorExpandedToolSheet(
                                     )
                                 }
                                 if (activeClip.hasAudio && !activeClip.isImage) {
+                                    val clipVol = activeClip.effectiveVolumeAt(activeClipLocalSec)
                                     KrypticSheetSlider(
                                         label = "Clip Volume",
-                                        valueText = if (activeClip.muted) "Muted" else "${(activeClip.volume * 100f).roundToInt()}%",
-                                        value = if (activeClip.muted) 0f else activeClip.volume,
+                                        valueText = if (activeClip.muted) "Muted" else "${(clipVol * 100f).roundToInt()}%",
+                                        value = if (activeClip.muted) 0f else clipVol,
                                         range = 0f..1.5f,
                                         isCenterZero = false,
                                         onValueChange = onSetClipVolume,
@@ -602,6 +658,13 @@ fun KrypticEditorExpandedToolSheet(
                                             onSetClipVolume(1f)
                                             onCommitContinuousEdit()
                                         },
+                                        keyframeTrack = activeClip.keyframes[AnimatableProperty.AUDIO_VOLUME].orEmpty(),
+                                        keyframeLocalSec = activeClipLocalSec,
+                                        onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.AUDIO_VOLUME) },
+                                        onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.AUDIO_VOLUME) },
+                                        onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.AUDIO_VOLUME) },
+                                        onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.AUDIO_VOLUME, easing) },
+                                        keyframeTagPrefix = "clip_audio_volume",
                                         modifier = Modifier.weight(1f)
                                     )
                                 } else {
@@ -665,17 +728,22 @@ fun KrypticEditorExpandedToolSheet(
 private fun ExpandedStyleContent(
     subTab: Int,
     clip: EditorClip,
+    clipLocalSec: Double,
     onApplyPreset: (EditorColorGrade) -> Unit,
     onUpdateGrade: ((EditorColorGrade) -> EditorColorGrade) -> Unit,
-    onCommitContinuousEdit: () -> Unit
+    onCommitContinuousEdit: () -> Unit,
+    onToggleKeyframe: (AnimatableProperty) -> Unit,
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit,
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit
 ) {
+    val evalGrade = remember(clip, clipLocalSec) { clip.effectiveColorGradeAt(clipLocalSec) }
     val grade = clip.colorGrade
     when (subTab) {
-        0 -> { // Adjust (Exposure, Clarity/Contrast, Highlights, Shadows matching screenshot 2 left)
+        0 -> { // Adjust (Exposure, Clarity/Contrast, Highlights, Shadows)
             KrypticSheetSlider(
                 label = "Exposure",
-                valueText = String.format(Locale.US, "%d", (grade.brightness * 100f).roundToInt()),
-                value = grade.brightness * 100f,
+                valueText = String.format(Locale.US, "%d", (evalGrade.brightness * 100f).roundToInt()),
+                value = evalGrade.brightness * 100f,
                 range = -50f..50f,
                 isCenterZero = true,
                 zeroPoint = 0f,
@@ -684,12 +752,19 @@ private fun ExpandedStyleContent(
                 onReset = {
                     onUpdateGrade { it.copy(brightness = 0f, presetName = "Custom") }
                     onCommitContinuousEdit()
-                }
+                },
+                keyframeTrack = clip.keyframes[AnimatableProperty.COLOR_BRIGHTNESS].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.COLOR_BRIGHTNESS) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.COLOR_BRIGHTNESS) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.COLOR_BRIGHTNESS) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.COLOR_BRIGHTNESS, easing) },
+                keyframeTagPrefix = "color_brightness"
             )
             KrypticSheetSlider(
                 label = "Contrast",
-                valueText = String.format(Locale.US, "%d", ((grade.contrast - 1f) * 100f).roundToInt()),
-                value = (grade.contrast - 1f) * 100f,
+                valueText = String.format(Locale.US, "%d", ((evalGrade.contrast - 1f) * 100f).roundToInt()),
+                value = (evalGrade.contrast - 1f) * 100f,
                 range = -50f..80f,
                 isCenterZero = true,
                 zeroPoint = 0f,
@@ -698,7 +773,14 @@ private fun ExpandedStyleContent(
                 onReset = {
                     onUpdateGrade { it.copy(contrast = 1f, presetName = "Custom") }
                     onCommitContinuousEdit()
-                }
+                },
+                keyframeTrack = clip.keyframes[AnimatableProperty.COLOR_CONTRAST].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.COLOR_CONTRAST) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.COLOR_CONTRAST) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.COLOR_CONTRAST) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.COLOR_CONTRAST, easing) },
+                keyframeTagPrefix = "color_contrast"
             )
             KrypticSheetSlider(
                 label = "Highlights",
@@ -761,8 +843,8 @@ private fun ExpandedStyleContent(
             )
             KrypticSheetSlider(
                 label = "Saturation",
-                valueText = String.format(Locale.US, "%d", ((grade.saturation - 1f) * 100f).roundToInt()),
-                value = (grade.saturation - 1f) * 100f,
+                valueText = String.format(Locale.US, "%d", ((evalGrade.saturation - 1f) * 100f).roundToInt()),
+                value = (evalGrade.saturation - 1f) * 100f,
                 range = -100f..100f,
                 isCenterZero = true,
                 zeroPoint = 0f,
@@ -771,7 +853,14 @@ private fun ExpandedStyleContent(
                 onReset = {
                     onUpdateGrade { it.copy(saturation = 1f, presetName = "Custom") }
                     onCommitContinuousEdit()
-                }
+                },
+                keyframeTrack = clip.keyframes[AnimatableProperty.COLOR_SATURATION].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.COLOR_SATURATION) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.COLOR_SATURATION) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.COLOR_SATURATION) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.COLOR_SATURATION, easing) },
+                keyframeTagPrefix = "color_saturation"
             )
         }
 
@@ -1084,39 +1173,74 @@ private fun ExpandedEditContent(
 private fun ExpandedTransformContent(
     subTab: Int,
     clip: EditorClip,
+    clipLocalSec: Double,
     activeAspectRatio: AspectRatioPreset,
     onSetAspectRatio: (AspectRatioPreset) -> Unit,
+    onToggleFillAspectFrame: () -> Unit,
     onUpdateTransform: (Boolean, (EditorClip) -> EditorClip) -> Unit,
     onRotate90: () -> Unit,
     onFlipH: () -> Unit,
     onFlipV: () -> Unit,
     onSetOpacity: (Float) -> Unit,
-    onCommitContinuousEdit: () -> Unit
+    onCommitContinuousEdit: () -> Unit,
+    onToggleKeyframe: (AnimatableProperty) -> Unit,
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit,
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit
 ) {
     when (subTab) {
-        0 -> { // Position + Aspect Ratio
+        0 -> { // Position + Fill Frame + Aspect Ratio
+            val evalX = clip.effectivePositionXAt(clipLocalSec)
+            val evalY = clip.effectivePositionYAt(clipLocalSec)
             KrypticSheetSlider(
                 label = "Horizontal Position (X)",
-                valueText = String.format(Locale.US, "%+d%%", (clip.offsetXFraction * 100f).roundToInt()),
-                value = clip.offsetXFraction,
+                valueText = String.format(Locale.US, "%+d%%", (evalX * 100f).roundToInt()),
+                value = evalX,
                 range = -1f..1f,
                 isCenterZero = true,
                 zeroPoint = 0f,
                 onValueChange = { v -> onUpdateTransform(false) { it.copy(offsetXFraction = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateTransform(true) { it.copy(offsetXFraction = 0f) } }
+                onReset = { onUpdateTransform(true) { it.copy(offsetXFraction = 0f) } },
+                keyframeTrack = clip.keyframes[AnimatableProperty.POSITION_X].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.POSITION_X) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.POSITION_X) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.POSITION_X) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.POSITION_X, easing) },
+                keyframeTagPrefix = "position_x"
             )
             KrypticSheetSlider(
                 label = "Vertical Position (Y)",
-                valueText = String.format(Locale.US, "%+d%%", (clip.offsetYFraction * 100f).roundToInt()),
-                value = clip.offsetYFraction,
+                valueText = String.format(Locale.US, "%+d%%", (evalY * 100f).roundToInt()),
+                value = evalY,
                 range = -1f..1f,
                 isCenterZero = true,
                 zeroPoint = 0f,
                 onValueChange = { v -> onUpdateTransform(false) { it.copy(offsetYFraction = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateTransform(true) { it.copy(offsetYFraction = 0f) } }
+                onReset = { onUpdateTransform(true) { it.copy(offsetYFraction = 0f) } },
+                keyframeTrack = clip.keyframes[AnimatableProperty.POSITION_Y].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.POSITION_Y) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.POSITION_Y) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.POSITION_Y) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.POSITION_Y, easing) },
+                keyframeTagPrefix = "position_y"
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SheetPillButton(
+                    label = if (clip.fillAspectFrame) "Fill Frame ✓" else "Fill Frame (No Black Bars)",
+                    selected = clip.fillAspectFrame,
+                    onClick = onToggleFillAspectFrame,
+                    testTag = "editor_fill_frame_toggle"
+                )
+            }
             Text(
                 text = "Canvas Aspect Ratio",
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
@@ -1140,43 +1264,62 @@ private fun ExpandedTransformContent(
         }
 
         1 -> { // Scale, Keyframe End Zoom & Angle
+            val evalScale = clip.effectiveScaleAt(clipLocalSec)
+            val evalRot = clip.effectiveFreeRotationAt(clipLocalSec)
+            val scaleKfs = clip.keyframes[AnimatableProperty.SCALE].orEmpty()
             KrypticSheetSlider(
                 label = "Scale",
-                valueText = String.format(Locale.US, "%.2fx", clip.scale),
-                value = clip.scale,
+                valueText = String.format(Locale.US, "%.2fx", evalScale),
+                value = evalScale,
                 range = 0.20f..4.0f,
                 isCenterZero = true,
                 zeroPoint = 1f,
                 onValueChange = { v -> onUpdateTransform(false) { it.copy(scale = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateTransform(true) { it.copy(scale = 1f) } }
+                onReset = { onUpdateTransform(true) { it.copy(scale = 1f) } },
+                keyframeTrack = scaleKfs,
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.SCALE) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.SCALE) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.SCALE) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.SCALE, easing) },
+                keyframeTagPrefix = "scale"
             )
-            val endScaleVal = (clip.endScale ?: clip.scale).coerceIn(0.20f, 4.0f)
-            KrypticSheetSlider(
-                label = "End Zoom (Keyframe)",
-                valueText = if (clip.endScale == null) {
-                    "Off (${String.format(Locale.US, "%.2fx", clip.scale)})"
-                } else {
-                    String.format(Locale.US, "%.2fx", endScaleVal)
-                },
-                value = endScaleVal,
-                range = 0.20f..4.0f,
-                isCenterZero = true,
-                zeroPoint = clip.scale.coerceIn(0.20f, 4.0f),
-                onValueChange = { v -> onUpdateTransform(false) { it.copy(endScale = v) } },
-                onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateTransform(true) { it.copy(endScale = null) } }
-            )
+            if (scaleKfs.isEmpty()) {
+                val endScaleVal = (clip.endScale ?: clip.scale).coerceIn(0.20f, 4.0f)
+                KrypticSheetSlider(
+                    label = "End Zoom (Keyframe)",
+                    valueText = if (clip.endScale == null) {
+                        "Off (${String.format(Locale.US, "%.2fx", clip.scale)})"
+                    } else {
+                        String.format(Locale.US, "%.2fx", endScaleVal)
+                    },
+                    value = endScaleVal,
+                    range = 0.20f..4.0f,
+                    isCenterZero = true,
+                    zeroPoint = clip.scale.coerceIn(0.20f, 4.0f),
+                    onValueChange = { v -> onUpdateTransform(false) { it.copy(endScale = v) } },
+                    onValueChangeFinished = onCommitContinuousEdit,
+                    onReset = { onUpdateTransform(true) { it.copy(endScale = null) } }
+                )
+            }
             KrypticSheetSlider(
                 label = "Rotation Angle",
-                valueText = String.format(Locale.US, "%+.1f°", clip.freeRotationDeg),
-                value = clip.freeRotationDeg,
+                valueText = String.format(Locale.US, "%+.1f°", evalRot),
+                value = evalRot,
                 range = -180f..180f,
                 isCenterZero = true,
                 zeroPoint = 0f,
                 onValueChange = { v -> onUpdateTransform(false) { it.copy(freeRotationDeg = v) } },
                 onValueChangeFinished = onCommitContinuousEdit,
-                onReset = { onUpdateTransform(true) { it.copy(freeRotationDeg = 0f) } }
+                onReset = { onUpdateTransform(true) { it.copy(freeRotationDeg = 0f) } },
+                keyframeTrack = clip.keyframes[AnimatableProperty.ROTATION].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.ROTATION) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.ROTATION) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.ROTATION) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.ROTATION, easing) },
+                keyframeTagPrefix = "rotation"
             )
             Row(
                 modifier = Modifier
@@ -1191,18 +1334,26 @@ private fun ExpandedTransformContent(
         }
 
         else -> { // Opacity
+            val evalOpacity = clip.effectiveOpacityAt(clipLocalSec)
             KrypticSheetSlider(
                 label = "Opacity",
-                valueText = "${(clip.opacity * 100f).roundToInt()}%",
-                value = clip.opacity,
-                range = 0.15f..1f,
+                valueText = "${(evalOpacity * 100f).roundToInt()}%",
+                value = evalOpacity,
+                range = 0f..1f,
                 isCenterZero = false,
                 onValueChange = onSetOpacity,
                 onValueChangeFinished = onCommitContinuousEdit,
                 onReset = {
                     onSetOpacity(1f)
                     onCommitContinuousEdit()
-                }
+                },
+                keyframeTrack = clip.keyframes[AnimatableProperty.OPACITY].orEmpty(),
+                keyframeLocalSec = clipLocalSec,
+                onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.OPACITY) },
+                onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.OPACITY) },
+                onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.OPACITY) },
+                onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.OPACITY, easing) },
+                keyframeTagPrefix = "opacity"
             )
         }
     }
@@ -1407,14 +1558,19 @@ private fun ExpandedAudioContent(
     subTab: Int,
     project: EditorProject,
     audio: EditorAudioTrack,
+    audioLocalSec: Double,
     onToggleMute: () -> Unit,
     onTrimAudioClip: (String, Long, Long) -> Unit,
     onUpdateAudioTrack: (String, Boolean, (EditorAudioTrack) -> EditorAudioTrack) -> Unit,
-    onCommitContinuousEdit: () -> Unit
+    onCommitContinuousEdit: () -> Unit,
+    onToggleKeyframe: (AnimatableProperty) -> Unit,
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit,
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit
 ) {
     val totalDur = maxOf(project.totalDurationMs, audio.timelineEndMs, 4000L)
     when (subTab) {
         0 -> { // Level + Auto-Ducking
+            val evalVol = audio.effectiveVolumeAt(audioLocalSec)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1429,13 +1585,20 @@ private fun ExpandedAudioContent(
                 }
                 KrypticSheetSlider(
                     label = "Track Volume",
-                    valueText = if (audio.muted) "Muted" else "${(audio.volume * 100f).roundToInt()}%",
-                    value = if (audio.muted) 0f else audio.volume,
+                    valueText = if (audio.muted) "Muted" else "${(evalVol * 100f).roundToInt()}%",
+                    value = if (audio.muted) 0f else evalVol,
                     range = 0f..1.5f,
                     isCenterZero = false,
                     onValueChange = { v -> onUpdateAudioTrack(audio.id, false) { it.copy(volume = v, muted = v <= 0.001f) } },
                     onValueChangeFinished = onCommitContinuousEdit,
                     onReset = { onUpdateAudioTrack(audio.id, true) { it.copy(volume = 1f, muted = false) } },
+                    keyframeTrack = audio.keyframes[AnimatableProperty.AUDIO_VOLUME].orEmpty(),
+                    keyframeLocalSec = audioLocalSec,
+                    onToggleKeyframe = { onToggleKeyframe(AnimatableProperty.AUDIO_VOLUME) },
+                    onJumpPrevKeyframe = { onJumpAdjacentKeyframe(false, AnimatableProperty.AUDIO_VOLUME) },
+                    onJumpNextKeyframe = { onJumpAdjacentKeyframe(true, AnimatableProperty.AUDIO_VOLUME) },
+                    onSetKeyframeEasing = { easing -> onSetKeyframeEasing(AnimatableProperty.AUDIO_VOLUME, easing) },
+                    keyframeTagPrefix = "audio_track_volume",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1853,6 +2016,13 @@ fun KrypticSheetSlider(
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: (() -> Unit)? = null,
     onReset: (() -> Unit)? = null,
+    keyframeTrack: List<Keyframe>? = null,
+    keyframeLocalSec: Double = 0.0,
+    onToggleKeyframe: (() -> Unit)? = null,
+    onJumpPrevKeyframe: (() -> Unit)? = null,
+    onJumpNextKeyframe: (() -> Unit)? = null,
+    onSetKeyframeEasing: ((EasingType) -> Unit)? = null,
+    keyframeTagPrefix: String? = null,
     modifier: Modifier = Modifier
 ) {
     val minV = range.start
@@ -1867,6 +2037,16 @@ fun KrypticSheetSlider(
     val trackMuted = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val valueColor = if (abs(value - zeroPoint) > span * 0.01f && isCenterZero) accent else MaterialTheme.colorScheme.onSurface
+    val kfs = keyframeTrack.orEmpty()
+    val activeKf = remember(kfs, keyframeLocalSec) {
+        if (kfs.isEmpty()) null else KeyframeInterpolator.findNear(kfs, keyframeLocalSec)
+    }
+    val prevKfSec = remember(kfs, keyframeLocalSec) {
+        if (kfs.isEmpty()) null else KeyframeInterpolator.findPreviousTimeSec(kfs, keyframeLocalSec)
+    }
+    val nextKfSec = remember(kfs, keyframeLocalSec) {
+        if (kfs.isEmpty()) null else KeyframeInterpolator.findNextTimeSec(kfs, keyframeLocalSec)
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
@@ -1877,12 +2057,39 @@ fun KrypticSheetSlider(
             Text(
                 text = label,
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                color = labelColor
+                color = labelColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
+            if (onToggleKeyframe != null) {
+                val kfToggleTag = keyframeTagPrefix?.let { "kf_toggle_$it" } ?: "kf_toggle"
+                IconButton(
+                    onClick = onToggleKeyframe,
+                    modifier = Modifier
+                        .testTag(kfToggleTag)
+                        .semantics { contentDescription = "Toggle keyframe for $label" }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .rotate(45f)
+                            .background(
+                                color = if (activeKf != null) accent else Color.Transparent,
+                                shape = RoundedCornerShape(2.dp)
+                            )
+                            .border(
+                                width = 1.6.dp,
+                                color = if (activeKf != null) accent else if (kfs.isNotEmpty()) accent.copy(alpha = 0.75f) else labelColor,
+                                shape = RoundedCornerShape(2.dp)
+                            )
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .then(
-                        if (onReset != null) Modifier.clickable(onClick = onReset) else Modifier
+                        if (onReset != null) Modifier.minimumInteractiveComponentSize().clickable(onClick = onReset) else Modifier
                     )
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
@@ -1891,6 +2098,61 @@ fun KrypticSheetSlider(
                     style = KrypticMonoStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     color = valueColor
                 )
+            }
+        }
+
+        if (kfs.isNotEmpty() && (onJumpPrevKeyframe != null || onJumpNextKeyframe != null)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (onJumpPrevKeyframe != null) {
+                    IconButton(
+                        onClick = onJumpPrevKeyframe,
+                        enabled = prevKfSec != null,
+                        modifier = Modifier.testTag(keyframeTagPrefix?.let { "kf_prev_$it" } ?: "kf_prev")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = "Previous keyframe",
+                            tint = if (prevKfSec != null) accent else labelColor.copy(alpha = 0.35f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = "${kfs.size} kf",
+                    style = KrypticMonoStyle.copy(fontSize = 11.sp),
+                    color = if (activeKf != null) accent else labelColor
+                )
+                if (activeKf != null && onSetKeyframeEasing != null) {
+                    val entries = EasingType.entries
+                    val nextEasing = entries[(entries.indexOf(activeKf.easing) + 1) % entries.size]
+                    SheetPillButton(
+                        label = activeKf.easing.label,
+                        selected = true,
+                        onClick = { onSetKeyframeEasing(nextEasing) },
+                        testTag = keyframeTagPrefix?.let { "kf_easing_$it" } ?: "kf_easing"
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (onJumpNextKeyframe != null) {
+                    IconButton(
+                        onClick = onJumpNextKeyframe,
+                        enabled = nextKfSec != null,
+                        modifier = Modifier.testTag(keyframeTagPrefix?.let { "kf_next_$it" } ?: "kf_next")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Next keyframe",
+                            tint = if (nextKfSec != null) accent else labelColor.copy(alpha = 0.35f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
         }
 

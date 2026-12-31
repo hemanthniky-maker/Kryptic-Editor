@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,7 +60,9 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -96,7 +99,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import android.util.Log
 import com.example.R
 import com.example.model.AiProvider
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorColorGrade
@@ -110,7 +115,10 @@ import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
 import com.example.model.EditorUiState
 import com.example.model.ExportResolution
+import com.example.model.FourKDownscaleOption
+import com.example.model.FourKTranscodeState
 import com.example.model.NewProjectConfig
+import com.example.model.Pending4kImportPrompt
 import com.example.ui.components.AmbientObsidianBackdrop
 import com.example.ui.components.KrypticAiMagicBottomSheet
 import com.example.ui.components.KrypticEditorExpandedToolSheet
@@ -262,8 +270,22 @@ fun EditorScreen(
     onClearAiBackgroundMusic: () -> Unit = {},
     onStartAiMagicEdit: (String) -> Unit = {},
     onCancelAiMagicEdit: () -> Unit = {},
+    onResolvePending4kImport: (FourKDownscaleOption, Boolean) -> Unit = { _, _ -> },
+    onCancel4kTranscode: () -> Unit = {},
+    onToggleFillAspectFrame: () -> Unit = {},
+    onToggleKeyframe: (AnimatableProperty) -> Unit = {},
+    onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit = { _, _ -> },
+    onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit = { _, _ -> },
+    onSeekToClipRelativeSec: (Long, Double) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
+    Kryptic4kImportOverlay(
+        pendingPrompt = uiState.pending4kImportPrompt,
+        transcodeState = uiState.fourKTranscodeState,
+        onResolve = onResolvePending4kImport,
+        onCancelTranscode = onCancel4kTranscode
+    )
+
     val project = uiState.project
     if (project == null) {
         EditorStudioHome(
@@ -572,10 +594,11 @@ fun EditorScreen(
             }
 
             val fadeMult = computeFadeMultiplier(clip, localTimelineMs)
+            val clipVolAtPlayhead = clip.effectiveVolumeAt(localTimelineMs / 1000.0)
             val desiredVol = if (muted || track.muted || clip.muted || !clip.hasAudio || clip.hasDetachedAudio) {
                 0f
             } else {
-                (clip.volume.coerceIn(0f, 1.5f).coerceAtMost(1f) * fadeMult)
+                (clipVolAtPlayhead.coerceIn(0f, 1.5f).coerceAtMost(1f) * fadeMult)
             }
             if (abs(ep.volume - desiredVol) > 0.01f) {
                 ep.volume = desiredVol
@@ -586,18 +609,20 @@ fun EditorScreen(
         }
 
         val hasActiveForegroundClipAudio = activeClips.any { clip ->
+            val localSec = ((atMs - clip.timelineStartMs).coerceIn(0L, clip.effectiveDurationMs)) / 1000.0
             !proj.isTrackMuted(clip.trackId) &&
                 !clip.muted &&
                 !clip.hasDetachedAudio &&
                 !clip.isImage &&
                 clip.hasAudio &&
-                clip.volume > 0.05f
+                clip.effectiveVolumeAt(localSec) > 0.05f
         }
         val hasActiveNonDuckAudioTrack = proj.audioTracks.any { aud ->
+            val localSec = ((atMs - aud.startOffsetMs).coerceIn(0L, aud.trimmedDurationMs)) / 1000.0
             !aud.duckUnderSpeech &&
                 !proj.isTrackMuted(aud.trackId) &&
                 !aud.muted &&
-                aud.volume > 0.05f &&
+                aud.effectiveVolumeAt(localSec) > 0.05f &&
                 atMs >= aud.startOffsetMs &&
                 atMs < aud.timelineEndMs
         }
@@ -611,8 +636,9 @@ fun EditorScreen(
                 lastAppliedSpeedPerAudio[audio.id] = spd
             }
             val inRange = playing && atMs >= audio.startOffsetMs && atMs < audio.timelineEndMs
-            if (inRange && !proj.isTrackMuted(audio.trackId) && !audio.muted && !muted && audio.volume > 0.001f) {
-                val localPos = (atMs - audio.startOffsetMs).coerceIn(0L, audio.trimmedDurationMs)
+            val localPos = (atMs - audio.startOffsetMs).coerceIn(0L, audio.trimmedDurationMs)
+            val audioVolAtPlayhead = audio.effectiveVolumeAt(localPos / 1000.0)
+            if (inRange && !proj.isTrackMuted(audio.trackId) && !audio.muted && !muted && audioVolAtPlayhead > 0.001f) {
                 val targetSrc = (audio.trimStartMs + (localPos * spd).toLong()).coerceIn(audio.trimStartMs, audio.trimEndMs)
                 val lastSeekAt = lastSeekAtPerAudio[audio.id] ?: 0L
                 val driftSeek = (nowElapsed - lastSeekAt > 950L) &&
@@ -625,7 +651,7 @@ fun EditorScreen(
                 }
                 val fadeMult = computeAudioFadeMultiplier(audio, localPos)
                 val duckMult = if (audio.duckUnderSpeech && foregroundAudioActive) 0.32f else 1f
-                val desiredVol = (audio.volume.coerceIn(0f, 1f) * fadeMult * duckMult)
+                val desiredVol = (audioVolAtPlayhead.coerceIn(0f, 1f) * fadeMult * duckMult)
                 if (abs(ap.volume - desiredVol) > 0.01f) ap.volume = desiredVol
                 if (!ap.playWhenReady) ap.playWhenReady = true
             } else {
@@ -868,7 +894,8 @@ fun EditorScreen(
             selectedTimelineKeys = uiState.selectedTimelineKeys,
             onTapTimelineItem = onTapTimelineItem,
             onEnsureItemSelectedForMenu = onEnsureItemSelectedForMenu,
-            onDeleteSelected = onDeleteSelected
+            onDeleteSelected = onDeleteSelected,
+            onSeekToClipRelativeSec = onSeekToClipRelativeSec
         )
     }
 
@@ -929,6 +956,11 @@ fun EditorScreen(
                 onTrimAudioClip = onTrimAudioClip,
                 onUpdateAudioTrack = onUpdateAudioTrack,
                 onToggleAudioTrackMute = onToggleAudioTrackMute,
+                playheadMs = uiState.playheadMs,
+                onToggleFillAspectFrame = onToggleFillAspectFrame,
+                onToggleKeyframe = onToggleKeyframe,
+                onSetKeyframeEasing = onSetKeyframeEasing,
+                onJumpAdjacentKeyframe = onJumpAdjacentKeyframe,
                 modifier = sheetMod
             )
         }
@@ -1701,3 +1733,183 @@ private fun computeAudioFadeMultiplier(audio: EditorAudioTrack, localPosMs: Long
     } else 1f
     return minOf(inFactor, outFactor)
 }
+
+@Composable
+internal fun Kryptic4kImportOverlay(
+    pendingPrompt: Pending4kImportPrompt?,
+    transcodeState: FourKTranscodeState,
+    onResolve: (FourKDownscaleOption, Boolean) -> Unit,
+    onCancelTranscode: () -> Unit
+) {
+    if (pendingPrompt != null) {
+        var selectedOption by remember(pendingPrompt.displayName) {
+            mutableStateOf(FourKDownscaleOption.DOWNSCALE_1080P)
+        }
+        var applyToAll by remember(pendingPrompt.displayName) { mutableStateOf(false) }
+        val sizeMb = remember(pendingPrompt.fileSizeBytes) {
+            val mb = pendingPrompt.fileSizeBytes / (1024.0 * 1024.0)
+            if (mb >= 1024.0) String.format(Locale.US, "%.2f GB", mb / 1024.0)
+            else String.format(Locale.US, "%.0f MB", mb)
+        }
+        AlertDialog(
+            onDismissRequest = { onResolve(FourKDownscaleOption.KEEP_ORIGINAL, false) },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.MovieCreation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Optimize 4K Video?") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "${pendingPrompt.displayName} (${pendingPrompt.width}×${pendingPrompt.height} · ${formatTimecode(pendingPrompt.durationMs)} · $sizeMb)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Optimized copies are saved inside the app's working cache for smoother editing and faster AI analysis. Your original gallery file is untouched.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    listOf(
+                        FourKDownscaleOption.DOWNSCALE_1080P,
+                        FourKDownscaleOption.DOWNSCALE_720P,
+                        FourKDownscaleOption.KEEP_ORIGINAL
+                    ).forEach { opt ->
+                        val isSelected = selectedOption == opt
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            border = androidx.compose.foundation.BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { selectedOption = opt }
+                                .testTag("fourk_option_${opt.name.lowercase()}")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = opt.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    if (pendingPrompt.remaining4kCount > 0) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { applyToAll = !applyToAll }
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = applyToAll,
+                                onCheckedChange = { applyToAll = it },
+                                modifier = Modifier.testTag("fourk_apply_all_checkbox")
+                            )
+                            Text(
+                                text = "Apply choice to remaining ${pendingPrompt.remaining4kCount} 4K clip${if (pendingPrompt.remaining4kCount == 1) "" else "s"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onResolve(selectedOption, applyToAll) },
+                    modifier = Modifier.testTag("fourk_confirm_button")
+                ) {
+                    Text(if (selectedOption == FourKDownscaleOption.KEEP_ORIGINAL) "Import Original" else "Optimize & Import")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { onResolve(FourKDownscaleOption.KEEP_ORIGINAL, false) },
+                    modifier = Modifier.testTag("fourk_skip_button")
+                ) {
+                    Text("Keep Original")
+                }
+            }
+        )
+    }
+
+    if (transcodeState is FourKTranscodeState.Running) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Optimizing 4K Clip") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "${transcodeState.displayName} → ${transcodeState.targetLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { transcodeState.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                    )
+                    Text(
+                        text = "${(transcodeState.progress * 100).toInt()}% · Hardware H.264",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
+            confirmButton = {
+                OutlinedButton(
+                    onClick = onCancelTranscode,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("fourk_transcode_cancel_button")
+                ) {
+                    Text("Cancel (Keep Original)")
+                }
+            }
+        )
+    }
+}
+

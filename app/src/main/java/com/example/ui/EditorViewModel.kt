@@ -31,7 +31,9 @@ import com.example.data.SrtParser
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiProvider
+import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.service.AiProcessingService
@@ -48,9 +50,16 @@ import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
 import com.example.model.EditorUiState
+import com.example.model.FourKDownscaleOption
+import com.example.model.FourKTranscodeState
+import com.example.model.Keyframe
+import com.example.model.KeyframeInterpolator
 import com.example.model.NewProjectConfig
+import com.example.model.Pending4kImportPrompt
+import com.example.model.evaluateProperty
 import com.example.model.timelineItemKey
 import com.example.util.FileHelper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +68,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToLong
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -95,6 +105,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private var exportJob: Job? = null
     private var activeExportSessionId: Long? = null
+    private var pending4kDecision: CompletableDeferred<Pair<FourKDownscaleOption, Boolean>>? = null
+    private var active4kSessionId: Long? = null
 
     private var aiService: AiProcessingService? = null
     private var aiServiceBound: Boolean = false
@@ -194,23 +206,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val existingAudioClips = (existing?.audioTracks ?: emptyList()).toMutableList()
             val imported = mutableListOf<EditorClip>()
             val importedAudios = mutableListOf<EditorAudioTrack>()
+            var batch4kChoice: FourKDownscaleOption? = null
 
-            for (uri in uris) {
+            for ((uriIndex, uri) in uris.withIndex()) {
                 runCatching {
                     val displayName = FileHelper.queryDisplayName(app, uri)
-                    val cached = FileHelper.copyUriToEditorCache(app, uri, displayName)
-                    val isImg = isImageMedia(app, uri, displayName, cached)
+                    val fileSize = FileHelper.queryFileSize(app, uri)
+                    var workingFile = FileHelper.copyUriToEditorCache(app, uri, displayName)
+                    val isImg = isImageMedia(app, uri, displayName, workingFile)
                     val clip = if (isImg) {
-                        val bounds = readImageBounds(cached.absolutePath)
+                        val bounds = readImageBounds(workingFile.absolutePath)
                             ?: run {
-                                runCatching { cached.delete() }
+                                runCatching { workingFile.delete() }
                                 error("Unable to read image from $displayName.")
                             }
                         EditorClip(
                             trackId = resolvedTrackId,
                             timelineStartMs = cursorMs,
                             sourceUriString = uri.toString(),
-                            cachePath = cached.absolutePath,
+                            cachePath = workingFile.absolutePath,
                             displayName = displayName,
                             isImage = true,
                             sourceDurationMs = 4_000L,
@@ -223,19 +237,107 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     } else {
                         val lastError = StringBuilder()
-                        val meta = readVideoMetadata(cached.absolutePath, lastError)
+                        var meta = readVideoMetadata(workingFile.absolutePath, lastError)
                             ?: run {
-                                runCatching { cached.delete() }
+                                runCatching { workingFile.delete() }
                                 val detail = lastError.toString().trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
                                 error("Unable to read valid video stream from $displayName$detail.")
                             }
+
+                        if (MediaProcessor.isHighRes4kOrAbove(meta.width, meta.height)) {
+                            val chosenOption = batch4kChoice ?: run {
+                                val deferred = CompletableDeferred<Pair<FourKDownscaleOption, Boolean>>()
+                                pending4kDecision = deferred
+                                _uiState.update {
+                                    it.copy(
+                                        pending4kImportPrompt = Pending4kImportPrompt(
+                                            displayName = displayName,
+                                            width = meta.width,
+                                            height = meta.height,
+                                            durationMs = meta.durationMs,
+                                            fileSizeBytes = fileSize,
+                                            remaining4kCount = (uris.size - uriIndex - 1).coerceAtLeast(0)
+                                        )
+                                    )
+                                }
+                                val (opt, applyAll) = try {
+                                    deferred.await()
+                                } finally {
+                                    pending4kDecision = null
+                                    _uiState.update { it.copy(pending4kImportPrompt = null) }
+                                }
+                                if (applyAll) batch4kChoice = opt
+                                opt
+                            }
+
+                            val targetShortSide = chosenOption.maxShortSide
+                            if (targetShortSide != null) {
+                                val downscaledFile = File(
+                                    workingFile.parentFile,
+                                    "${workingFile.nameWithoutExtension}_${targetShortSide}p.mp4"
+                                )
+                                _uiState.update {
+                                    it.copy(
+                                        fourKTranscodeState = FourKTranscodeState.Running(
+                                            displayName = displayName,
+                                            targetLabel = chosenOption.label,
+                                            progress = 0.02f
+                                        )
+                                    )
+                                }
+                                val run = try {
+                                    MediaProcessor.downscaleVideo(
+                                        inputPath = workingFile.absolutePath,
+                                        outputPath = downscaledFile.absolutePath,
+                                        srcWidth = meta.width,
+                                        srcHeight = meta.height,
+                                        targetShortSide = targetShortSide,
+                                        hasAudio = meta.hasAudio,
+                                        expectedDurationMs = meta.durationMs,
+                                        onSessionCreated = { sid -> active4kSessionId = sid },
+                                        onProgress = { pct ->
+                                            _uiState.update { st ->
+                                                st.copy(
+                                                    fourKTranscodeState = FourKTranscodeState.Running(
+                                                        displayName = displayName,
+                                                        targetLabel = chosenOption.label,
+                                                        progress = pct.coerceIn(0.02f, 0.99f)
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    )
+                                } finally {
+                                    active4kSessionId = null
+                                    _uiState.update { it.copy(fourKTranscodeState = FourKTranscodeState.Idle) }
+                                }
+
+                                if (run.cancelled) {
+                                    runCatching { downscaledFile.delete() }
+                                    emit(EditorEvent.ShowMessage("Downscale cancelled; kept original 4K copy."))
+                                } else if (run.succeeded && downscaledFile.exists() && downscaledFile.length() > 0L) {
+                                    val downMeta = readVideoMetadata(downscaledFile.absolutePath, StringBuilder())
+                                    if (downMeta != null) {
+                                        runCatching { workingFile.delete() }
+                                        workingFile = downscaledFile
+                                        meta = downMeta
+                                    } else {
+                                        runCatching { downscaledFile.delete() }
+                                    }
+                                } else {
+                                    runCatching { downscaledFile.delete() }
+                                    emit(EditorEvent.ShowMessage(run.errorMessage ?: "Downscale failed; kept original 4K copy."))
+                                }
+                            }
+                        }
+
                         val dur = meta.durationMs.coerceAtLeast(300L)
                         val linkId = if (meta.hasAudio) UUID.randomUUID().toString() else null
                         val videoClip = EditorClip(
                             trackId = resolvedTrackId,
                             timelineStartMs = cursorMs,
                             sourceUriString = uri.toString(),
-                            cachePath = cached.absolutePath,
+                            cachePath = workingFile.absolutePath,
                             displayName = displayName,
                             isImage = false,
                             sourceDurationMs = dur,
@@ -261,7 +363,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             val linkedAudio = EditorAudioTrack(
                                 trackId = targetAudioId,
                                 sourceUriString = uri.toString(),
-                                cachePath = cached.absolutePath,
+                                cachePath = workingFile.absolutePath,
                                 displayName = displayName,
                                 durationMs = dur,
                                 trimStartMs = 0L,
@@ -1519,7 +1621,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (idx < 0) return
 
         val secondLinkId = if (clip.linkGroupId != null) UUID.randomUUID().toString() else null
-        val firstPart = clip.copy(trimEndMs = sourceSplitMs)
+        val totalEffSec = (clip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+        val firstEffSecTemp = if (clip.isImage) {
+            ((sourceSplitMs - clip.trimStartMs).coerceAtLeast(250L)) / 1000.0
+        } else {
+            (((sourceSplitMs - clip.trimStartMs).coerceAtLeast(250L)) / clip.speed.coerceIn(0.25f, 4f)) / 1000.0
+        }
+        val firstKeyframes = KeyframeInterpolator.sliceKeyframes(clip.keyframes, 0.0, firstEffSecTemp)
+        val secondKeyframes = KeyframeInterpolator.sliceKeyframes(clip.keyframes, firstEffSecTemp, totalEffSec)
+
+        val firstPart = clip.copy(trimEndMs = sourceSplitMs, keyframes = firstKeyframes)
         val secondTimelineStart = clip.timelineStartMs + firstPart.effectiveDurationMs
         val secondPart = if (clip.isImage) {
             val remainingDur = (clip.effectiveDurationMs - firstPart.effectiveDurationMs).coerceAtLeast(250L)
@@ -1528,7 +1639,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 timelineStartMs = secondTimelineStart,
                 trimStartMs = 0L,
                 trimEndMs = remainingDur,
-                linkGroupId = secondLinkId
+                linkGroupId = secondLinkId,
+                keyframes = secondKeyframes
             )
         } else {
             clip.copy(
@@ -1536,7 +1648,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 timelineStartMs = secondTimelineStart,
                 trimStartMs = sourceSplitMs,
                 trimEndMs = clip.trimEndMs,
-                linkGroupId = secondLinkId
+                linkGroupId = secondLinkId,
+                keyframes = secondKeyframes
             )
         }
 
@@ -1560,12 +1673,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     sourceSplitMs - aud.trimStartMs >= 260L &&
                     aud.trimEndMs - sourceSplitMs >= 260L
                 ) {
-                    val firstAud = aud.copy(trimEndMs = sourceSplitMs)
+                    val audTotalSec = (aud.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+                    val firstAud = aud.copy(
+                        trimEndMs = sourceSplitMs,
+                        keyframes = KeyframeInterpolator.sliceKeyframes(aud.keyframes, 0.0, firstEffSecTemp)
+                    )
                     val secondAud = aud.copy(
                         id = UUID.randomUUID().toString(),
                         trimStartMs = sourceSplitMs,
                         startOffsetMs = secondTimelineStart,
-                        linkGroupId = secondLinkId
+                        linkGroupId = secondLinkId,
+                        keyframes = KeyframeInterpolator.sliceKeyframes(aud.keyframes, firstEffSecTemp, audTotalSec)
                     )
                     _waveforms.value[aud.id]?.let { p -> _waveforms.update { it + (secondAud.id to p) } }
                     resultAud += firstAud
@@ -1614,13 +1732,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val firstEffDur = ((sourceSplitMs - audio.trimStartMs) / speed).toLong().coerceAtLeast(250L)
         val secondStartMs = audio.startOffsetMs + firstEffDur
         val secondEffDur = ((audio.trimEndMs - sourceSplitMs) / speed).toLong().coerceAtLeast(250L)
+        val firstEffSec = firstEffDur / 1000.0
+        val totalEffSec = (audio.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
 
         // Unlink split halves safely so editing one half doesn't distort the video clip
         val firstPart = audio.copy(
             trimEndMs = sourceSplitMs,
             fadeOutMs = audio.fadeOutMs.coerceAtMost(firstEffDur / 2L),
             fadeInMs = audio.fadeInMs.coerceAtMost(firstEffDur / 2L),
-            linkGroupId = null
+            linkGroupId = null,
+            keyframes = KeyframeInterpolator.sliceKeyframes(audio.keyframes, 0.0, firstEffSec)
         )
         val secondPart = audio.copy(
             id = UUID.randomUUID().toString(),
@@ -1629,7 +1750,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             startOffsetMs = secondStartMs,
             fadeInMs = 0L,
             fadeOutMs = audio.fadeOutMs.coerceAtMost(secondEffDur / 2L),
-            linkGroupId = null
+            linkGroupId = null,
+            keyframes = KeyframeInterpolator.sliceKeyframes(audio.keyframes, firstEffSec, totalEffSec)
         )
         _waveforms.value[audio.id]?.let { peaks ->
             _waveforms.update { it + (secondPart.id to peaks) }
@@ -2210,12 +2332,38 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val safeVol = volume.coerceIn(0f, 1.5f)
         val isMute = safeVol <= 0.001f
         val groupId = active.linkGroupId
+        val localSec = currentLocalSecFor(active)
+        val maxSec = (active.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
         if (!recordUndo && continuousEditBaseline == null) {
             continuousEditBaseline = project
         }
-        val updatedClips = project.clips.map { if (it.id == active.id) it.copy(volume = safeVol, muted = isMute) else it }
+        val updatedClips = project.clips.map { clip ->
+            if (clip.id != active.id) return@map clip
+            val existingKfs = clip.keyframes[AnimatableProperty.AUDIO_VOLUME]
+            val nextKeyframes = if (!existingKfs.isNullOrEmpty()) {
+                clip.keyframes + (AnimatableProperty.AUDIO_VOLUME to KeyframeInterpolator.upsertAt(
+                    keyframes = existingKfs,
+                    timeOffsetSec = localSec,
+                    value = safeVol,
+                    maxTimeSec = maxSec
+                ))
+            } else clip.keyframes
+            clip.copy(volume = safeVol, muted = isMute, keyframes = nextKeyframes)
+        }
         val updatedAudios = if (groupId != null) {
-            project.audioTracks.map { aud -> if (aud.linkGroupId == groupId) aud.copy(volume = safeVol, muted = isMute) else aud }
+            project.audioTracks.map { aud ->
+                if (aud.linkGroupId != groupId) return@map aud
+                val existingAudKfs = aud.keyframes[AnimatableProperty.AUDIO_VOLUME]
+                val nextAudKfs = if (!existingAudKfs.isNullOrEmpty()) {
+                    aud.keyframes + (AnimatableProperty.AUDIO_VOLUME to KeyframeInterpolator.upsertAt(
+                        keyframes = existingAudKfs,
+                        timeOffsetSec = localSec,
+                        value = safeVol,
+                        maxTimeSec = (aud.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+                    ))
+                } else aud.keyframes
+                aud.copy(volume = safeVol, muted = isMute, keyframes = nextAudKfs)
+            }
         } else project.audioTracks
         val nextProj = project.copy(clips = updatedClips, audioTracks = updatedAudios, updatedAtMs = System.currentTimeMillis()).ensureTracksAndClamp()
         if (recordUndo) {
@@ -2494,14 +2642,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val active = _uiState.value.activeClip ?: return
         val project = _uiState.value.project ?: return
         if (project.isTrackLocked(active.trackId)) return
-        updateClipById(active.id, true) { it.copy(colorGrade = EditorColorGrade()) }
+        updateClipById(active.id, true) {
+            val cleanedKfs = it.keyframes - setOf(
+                AnimatableProperty.COLOR_BRIGHTNESS,
+                AnimatableProperty.COLOR_CONTRAST,
+                AnimatableProperty.COLOR_SATURATION
+            )
+            it.copy(colorGrade = EditorColorGrade(), keyframes = cleanedKfs)
+        }
     }
 
     fun resetActiveClipAudio() {
         val active = _uiState.value.activeClip ?: return
         val project = _uiState.value.project ?: return
         if (project.isTrackLocked(active.trackId)) return
-        setClipVolume(1f, recordUndo = true)
+        val groupId = active.linkGroupId
+        val nextClips = project.clips.map {
+            if (it.id == active.id) it.copy(volume = 1f, muted = false, keyframes = it.keyframes - AnimatableProperty.AUDIO_VOLUME) else it
+        }
+        val nextAuds = if (groupId != null) {
+            project.audioTracks.map {
+                if (it.linkGroupId == groupId) it.copy(volume = 1f, muted = false, keyframes = it.keyframes - AnimatableProperty.AUDIO_VOLUME) else it
+            }
+        } else project.audioTracks
+        commitProject(project.copy(clips = nextClips, audioTracks = nextAuds).ensureTracksAndClamp(), activeClipId = active.id)
     }
 
     fun resetActiveClipFades() {
@@ -2516,7 +2680,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun resetActiveAudioVolume() {
         val active = _uiState.value.activeAudioClip ?: return
         updateAudioTrack(active.id, recordUndo = true) {
-            it.copy(volume = 0.85f, muted = false, duckUnderSpeech = false)
+            it.copy(volume = 0.85f, muted = false, duckUnderSpeech = false, keyframes = it.keyframes - AnimatableProperty.AUDIO_VOLUME)
         }
     }
 
@@ -2562,11 +2726,39 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateClipById(active.id, true) { it.copy(flipV = !it.flipV) }
     }
 
+    fun toggleActiveFillAspectFrame() {
+        val active = _uiState.value.activeClip ?: return
+        val project = _uiState.value.project ?: return
+        if (project.isTrackLocked(active.trackId)) return
+        updateClipById(active.id, true) { clip ->
+            val nextFill = !clip.fillAspectFrame
+            clip.copy(
+                fillAspectFrame = nextFill,
+                offsetXFraction = if (nextFill) clip.offsetXFraction else clip.offsetXFraction,
+                offsetYFraction = if (nextFill) clip.offsetYFraction else clip.offsetYFraction
+            )
+        }
+    }
+
     fun setActiveOpacity(opacity: Float, recordUndo: Boolean = false) {
         val active = _uiState.value.activeClip ?: return
         val project = _uiState.value.project ?: return
         if (project.isTrackLocked(active.trackId)) return
-        updateClipById(active.id, recordUndo) { it.copy(opacity = opacity.coerceIn(0.15f, 1f)) }
+        val clamped = opacity.coerceIn(0.0f, 1f)
+        val localSec = currentLocalSecFor(active)
+        val maxSec = (active.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+        updateClipById(active.id, recordUndo) { clip ->
+            val existingKfs = clip.keyframes[AnimatableProperty.OPACITY]
+            val nextKeyframes = if (!existingKfs.isNullOrEmpty()) {
+                clip.keyframes + (AnimatableProperty.OPACITY to KeyframeInterpolator.upsertAt(
+                    keyframes = existingKfs,
+                    timeOffsetSec = localSec,
+                    value = clamped,
+                    maxTimeSec = maxSec
+                ))
+            } else clip.keyframes
+            clip.copy(opacity = clamped, keyframes = nextKeyframes)
+        }
     }
 
     fun updateActiveClipTransform(
@@ -2576,20 +2768,57 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val active = _uiState.value.activeClip ?: return
         val project = _uiState.value.project ?: return
         if (project.isTrackLocked(active.trackId)) return
+        val localSec = currentLocalSecFor(active)
+        val maxSec = (active.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
         updateClipById(active.id, recordUndo) { clip ->
-            val next = transform(clip)
-            val resolvedEndScale = if (abs(next.scale - clip.scale) > 0.002f && next.endScale == clip.endScale) {
+            val evalBase = clip.copy(
+                scale = clip.effectiveScaleAt(localSec),
+                offsetXFraction = clip.effectivePositionXAt(localSec),
+                offsetYFraction = clip.effectivePositionYAt(localSec),
+                freeRotationDeg = clip.effectiveFreeRotationAt(localSec),
+                opacity = clip.effectiveOpacityAt(localSec)
+            )
+            val next = transform(evalBase)
+            var nextKfs = next.keyframes
+
+            fun syncProp(prop: AnimatableProperty, prevVal: Float, newVal: Float) {
+                val track = nextKfs[prop]
+                if (!track.isNullOrEmpty() && abs(newVal - prevVal) > 0.0005f) {
+                    val safeVal = if (prop == AnimatableProperty.SCALE) newVal.coerceIn(0.20f, 4.0f) else prop.clamp(newVal)
+                    nextKfs = nextKfs + (prop to KeyframeInterpolator.upsertAt(
+                        keyframes = track,
+                        timeOffsetSec = localSec,
+                        value = safeVal,
+                        maxTimeSec = maxSec
+                    ))
+                }
+            }
+
+            syncProp(AnimatableProperty.SCALE, evalBase.scale, next.scale)
+            syncProp(AnimatableProperty.POSITION_X, evalBase.offsetXFraction, next.offsetXFraction)
+            syncProp(AnimatableProperty.POSITION_Y, evalBase.offsetYFraction, next.offsetYFraction)
+            syncProp(AnimatableProperty.ROTATION, evalBase.freeRotationDeg, next.freeRotationDeg)
+            syncProp(AnimatableProperty.OPACITY, evalBase.opacity, next.opacity)
+
+            val hasScaleKfs = !nextKfs[AnimatableProperty.SCALE].isNullOrEmpty()
+            val hasX = !nextKfs[AnimatableProperty.POSITION_X].isNullOrEmpty()
+            val hasY = !nextKfs[AnimatableProperty.POSITION_Y].isNullOrEmpty()
+            val hasRot = !nextKfs[AnimatableProperty.ROTATION].isNullOrEmpty()
+            val hasOp = !nextKfs[AnimatableProperty.OPACITY].isNullOrEmpty()
+
+            val resolvedEndScale = if (abs(next.scale - evalBase.scale) > 0.002f && next.endScale == evalBase.endScale) {
                 null
             } else {
                 next.endScale?.coerceIn(0.20f, 4.0f)
             }
             next.copy(
-                offsetXFraction = next.offsetXFraction.coerceIn(-1f, 1f),
-                offsetYFraction = next.offsetYFraction.coerceIn(-1f, 1f),
-                scale = next.scale.coerceIn(0.20f, 4.0f),
+                offsetXFraction = (if (hasX) clip.offsetXFraction else next.offsetXFraction).coerceIn(-1f, 1f),
+                offsetYFraction = (if (hasY) clip.offsetYFraction else next.offsetYFraction).coerceIn(-1f, 1f),
+                scale = (if (hasScaleKfs) clip.scale else next.scale).coerceIn(0.20f, 4.0f),
                 endScale = resolvedEndScale,
-                freeRotationDeg = next.freeRotationDeg.coerceIn(-180f, 180f),
-                opacity = next.opacity.coerceIn(0.15f, 1f)
+                freeRotationDeg = (if (hasRot) clip.freeRotationDeg else next.freeRotationDeg).coerceIn(-180f, 180f),
+                opacity = (if (hasOp) clip.opacity else next.opacity).coerceIn(0.0f, 1f),
+                keyframes = nextKfs
             )
         }
     }
@@ -2608,7 +2837,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 rotationDeg = 0,
                 flipH = false,
                 flipV = false,
-                opacity = 1f
+                opacity = 1f,
+                fillAspectFrame = false,
+                keyframes = it.keyframes - setOf(
+                    AnimatableProperty.SCALE,
+                    AnimatableProperty.POSITION_X,
+                    AnimatableProperty.POSITION_Y,
+                    AnimatableProperty.ROTATION,
+                    AnimatableProperty.OPACITY
+                )
             )
         }
     }
@@ -2617,9 +2854,190 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val active = _uiState.value.activeClip ?: return
         val project = _uiState.value.project ?: return
         if (project.isTrackLocked(active.trackId)) return
-        updateClipById(active.id, recordUndo) {
-            it.copy(colorGrade = transform(it.colorGrade))
+        val localSec = currentLocalSecFor(active)
+        val maxSec = (active.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+        updateClipById(active.id, recordUndo) { clip ->
+            val evalGrade = clip.effectiveColorGradeAt(localSec)
+            val nextGrade = transform(evalGrade)
+            var nextKfs = clip.keyframes
+
+            fun syncColorProp(prop: AnimatableProperty, prevVal: Float, newVal: Float) {
+                val track = nextKfs[prop]
+                if (!track.isNullOrEmpty() && abs(newVal - prevVal) > 0.0005f) {
+                    nextKfs = nextKfs + (prop to KeyframeInterpolator.upsertAt(
+                        keyframes = track,
+                        timeOffsetSec = localSec,
+                        value = prop.clamp(newVal),
+                        maxTimeSec = maxSec
+                    ))
+                }
+            }
+
+            syncColorProp(AnimatableProperty.COLOR_BRIGHTNESS, evalGrade.brightness, nextGrade.brightness)
+            syncColorProp(AnimatableProperty.COLOR_CONTRAST, evalGrade.contrast, nextGrade.contrast)
+            syncColorProp(AnimatableProperty.COLOR_SATURATION, evalGrade.saturation, nextGrade.saturation)
+
+            val resolvedGrade = nextGrade.copy(
+                brightness = if (!nextKfs[AnimatableProperty.COLOR_BRIGHTNESS].isNullOrEmpty()) clip.colorGrade.brightness else nextGrade.brightness,
+                contrast = if (!nextKfs[AnimatableProperty.COLOR_CONTRAST].isNullOrEmpty()) clip.colorGrade.contrast else nextGrade.contrast,
+                saturation = if (!nextKfs[AnimatableProperty.COLOR_SATURATION].isNullOrEmpty()) clip.colorGrade.saturation else nextGrade.saturation
+            )
+            clip.copy(colorGrade = resolvedGrade, keyframes = nextKfs)
         }
+    }
+
+    private fun currentLocalSecFor(clip: EditorClip): Double =
+        ((_uiState.value.playheadMs - clip.timelineStartMs).coerceIn(0L, clip.effectiveDurationMs)) / 1000.0
+
+    private fun currentLocalSecFor(audio: EditorAudioTrack): Double =
+        ((_uiState.value.playheadMs - audio.startOffsetMs).coerceIn(0L, audio.trimmedDurationMs)) / 1000.0
+
+    fun resolvePending4kImport(option: FourKDownscaleOption, applyToAll: Boolean = false) {
+        pending4kDecision?.complete(option to applyToAll)
+    }
+
+    fun cancel4kTranscode() {
+        MediaProcessor.cancelSession(active4kSessionId)
+    }
+
+    fun toggleKeyframeAtPlayhead(property: AnimatableProperty) {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val clip = state.activeClip
+        if (clip != null && (property != AnimatableProperty.AUDIO_VOLUME || clip.hasAudio)) {
+            if (project.isTrackLocked(clip.trackId)) {
+                emit(EditorEvent.ShowMessage("Track is locked."))
+                return
+            }
+            val localSec = currentLocalSecFor(clip)
+            val maxSec = (clip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+            val currentVal = when (property) {
+                AnimatableProperty.SCALE -> clip.effectiveScaleAt(localSec)
+                AnimatableProperty.POSITION_X -> clip.effectivePositionXAt(localSec)
+                AnimatableProperty.POSITION_Y -> clip.effectivePositionYAt(localSec)
+                AnimatableProperty.ROTATION -> clip.effectiveFreeRotationAt(localSec)
+                AnimatableProperty.OPACITY -> clip.effectiveOpacityAt(localSec)
+                AnimatableProperty.COLOR_BRIGHTNESS -> clip.effectiveColorGradeAt(localSec).brightness
+                AnimatableProperty.COLOR_CONTRAST -> clip.effectiveColorGradeAt(localSec).contrast
+                AnimatableProperty.COLOR_SATURATION -> clip.effectiveColorGradeAt(localSec).saturation
+                AnimatableProperty.AUDIO_VOLUME -> clip.effectiveVolumeAt(localSec)
+            }
+            val updatedList = KeyframeInterpolator.toggleAt(
+                keyframes = clip.keyframes[property].orEmpty(),
+                timeOffsetSec = localSec,
+                value = if (property == AnimatableProperty.SCALE) currentVal.coerceIn(0.20f, 4.0f) else property.clamp(currentVal),
+                maxTimeSec = maxSec
+            )
+            val updatedClipKfs = if (updatedList.isEmpty()) clip.keyframes - property else clip.keyframes + (property to updatedList)
+            val nextClips = project.clips.map { if (it.id == clip.id) it.copy(keyframes = updatedClipKfs) else it }
+            val nextAudios = if (property == AnimatableProperty.AUDIO_VOLUME && clip.linkGroupId != null) {
+                project.audioTracks.map { aud ->
+                    if (aud.linkGroupId != clip.linkGroupId) aud else {
+                        val audKfs = if (updatedList.isEmpty()) aud.keyframes - property else aud.keyframes + (property to updatedList)
+                        aud.copy(keyframes = audKfs)
+                    }
+                }
+            } else project.audioTracks
+            commitProject(
+                project.copy(clips = nextClips, audioTracks = nextAudios).ensureTracksAndClamp(),
+                activeClipId = clip.id
+            )
+            return
+        }
+
+        val audio = state.activeAudioClip
+        if (audio != null && property == AnimatableProperty.AUDIO_VOLUME) {
+            if (project.isTrackLocked(audio.trackId)) {
+                emit(EditorEvent.ShowMessage("Track is locked."))
+                return
+            }
+            val localSec = currentLocalSecFor(audio)
+            val maxSec = (audio.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+            val updatedList = KeyframeInterpolator.toggleAt(
+                keyframes = audio.keyframes[property].orEmpty(),
+                timeOffsetSec = localSec,
+                value = property.clamp(audio.effectiveVolumeAt(localSec)),
+                maxTimeSec = maxSec
+            )
+            val nextAudKfs = if (updatedList.isEmpty()) audio.keyframes - property else audio.keyframes + (property to updatedList)
+            val nextAudios = project.audioTracks.map { if (it.id == audio.id) it.copy(keyframes = nextAudKfs) else it }
+            commitProject(
+                project.copy(audioTracks = nextAudios).ensureTracksAndClamp(),
+                activeClipId = null,
+                activeAudioClipId = audio.id
+            )
+        }
+    }
+
+    fun setKeyframeEasingAtPlayhead(property: AnimatableProperty, easing: EasingType) {
+        val state = _uiState.value
+        val project = state.project ?: return
+        val clip = state.activeClip
+        if (clip != null && !project.isTrackLocked(clip.trackId)) {
+            val localSec = currentLocalSecFor(clip)
+            val existing = clip.keyframes[property].orEmpty()
+            val updatedList = KeyframeInterpolator.updateEasingNear(existing, localSec, easing)
+            if (updatedList != existing) {
+                val nextClips = project.clips.map {
+                    if (it.id == clip.id) it.copy(keyframes = it.keyframes + (property to updatedList)) else it
+                }
+                commitProject(project.copy(clips = nextClips).ensureTracksAndClamp(), activeClipId = clip.id)
+            }
+            return
+        }
+        val audio = state.activeAudioClip
+        if (audio != null && property == AnimatableProperty.AUDIO_VOLUME && !project.isTrackLocked(audio.trackId)) {
+            val localSec = currentLocalSecFor(audio)
+            val existing = audio.keyframes[property].orEmpty()
+            val updatedList = KeyframeInterpolator.updateEasingNear(existing, localSec, easing)
+            if (updatedList != existing) {
+                val nextAuds = project.audioTracks.map {
+                    if (it.id == audio.id) it.copy(keyframes = it.keyframes + (property to updatedList)) else it
+                }
+                commitProject(
+                    project.copy(audioTracks = nextAuds).ensureTracksAndClamp(),
+                    activeClipId = null,
+                    activeAudioClipId = audio.id
+                )
+            }
+        }
+    }
+
+    fun jumpToAdjacentKeyframe(isNext: Boolean, property: AnimatableProperty? = null) {
+        val state = _uiState.value
+        val clip = state.activeClip
+        if (clip != null) {
+            val localSec = currentLocalSecFor(clip)
+            val times = if (property != null) {
+                clip.keyframes[property].orEmpty().map { it.timeOffsetSec }
+            } else {
+                KeyframeInterpolator.allUniqueTimestampsSec(clip.keyframes)
+            }
+            val targetSec = if (isNext) {
+                times.filter { it > localSec + KeyframeInterpolator.MATCH_TOLERANCE_SEC }.minOrNull()
+            } else {
+                times.filter { it < localSec - KeyframeInterpolator.MATCH_TOLERANCE_SEC }.maxOrNull()
+            } ?: return
+            setPlayheadMs(clip.timelineStartMs + (targetSec * 1000.0).roundToLong())
+            return
+        }
+        val audio = state.activeAudioClip ?: return
+        val localSec = currentLocalSecFor(audio)
+        val times = if (property != null) {
+            audio.keyframes[property].orEmpty().map { it.timeOffsetSec }
+        } else {
+            KeyframeInterpolator.allUniqueTimestampsSec(audio.keyframes)
+        }
+        val targetSec = if (isNext) {
+            times.filter { it > localSec + KeyframeInterpolator.MATCH_TOLERANCE_SEC }.minOrNull()
+        } else {
+            times.filter { it < localSec - KeyframeInterpolator.MATCH_TOLERANCE_SEC }.maxOrNull()
+        } ?: return
+        setPlayheadMs(audio.startOffsetMs + (targetSec * 1000.0).roundToLong())
+    }
+
+    fun seekToClipRelativeSec(timelineStartMs: Long, localSec: Double) {
+        setPlayheadMs(timelineStartMs + (localSec.coerceAtLeast(0.0) * 1000.0).roundToLong())
     }
 
     fun applyColorPreset(preset: EditorColorGrade) {
@@ -2899,7 +3317,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (!recordUndo && continuousEditBaseline == null) {
             continuousEditBaseline = project
         }
-        val updated = project.audioTracks.map { if (it.id == id) transform(it) else it }
+        val localSec = currentLocalSecFor(existing)
+        val maxSec = (existing.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+        val updated = project.audioTracks.map { tr ->
+            if (tr.id != id) return@map tr
+            val evalBase = tr.copy(volume = tr.effectiveVolumeAt(localSec))
+            val next = transform(evalBase)
+            val volKfs = next.keyframes[AnimatableProperty.AUDIO_VOLUME]
+            if (!volKfs.isNullOrEmpty() && abs(next.volume - evalBase.volume) > 0.0005f) {
+                next.copy(
+                    volume = tr.volume,
+                    keyframes = next.keyframes + (AnimatableProperty.AUDIO_VOLUME to KeyframeInterpolator.upsertAt(
+                        keyframes = volKfs,
+                        timeOffsetSec = localSec,
+                        value = AnimatableProperty.AUDIO_VOLUME.clamp(next.volume),
+                        maxTimeSec = maxSec
+                    ))
+                )
+            } else {
+                next
+            }
+        }
         val newProj = project.copy(audioTracks = updated, updatedAtMs = System.currentTimeMillis()).ensureTracksAndClamp()
         if (recordUndo) {
             commitProject(newProj, activeClipId = null, activeAudioClipId = id)
@@ -4201,6 +4639,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             sourceClip = sourceClip,
             plan = result.plan,
             beatTimestampsSec = result.analysis.beatTimestampsSec,
+            speechWindows = result.analysis.fineSpeechWindows.ifEmpty { result.analysis.speechRanges },
             musicCachePath = result.musicCachePath,
             musicUriString = result.musicUriString,
             musicDisplayName = result.musicDisplayName,

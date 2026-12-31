@@ -244,4 +244,78 @@ object MediaProcessor {
             runCatching { FFmpegKit.cancel() }
         }
     }
+
+    fun isHighRes4kOrAbove(width: Int, height: Int): Boolean =
+        minOf(width, height) > 1080 || maxOf(width, height) >= 3000
+
+    fun computeDownscaleDimensions(srcWidth: Int, srcHeight: Int, targetShortSide: Int): Pair<Int, Int> {
+        val safeW = srcWidth.coerceAtLeast(240)
+        val safeH = srcHeight.coerceAtLeast(240)
+        val shortSide = minOf(safeW, safeH)
+        if (shortSide <= targetShortSide) {
+            return makeEven(safeW) to makeEven(safeH)
+        }
+        val scale = targetShortSide.toDouble() / shortSide.toDouble()
+        val outW = makeEven((safeW * scale).roundToLong().toInt().coerceAtLeast(240))
+        val outH = makeEven((safeH * scale).roundToLong().toInt().coerceAtLeast(240))
+        return outW to outH
+    }
+
+    fun buildDownscaleArgs(
+        inputPath: String,
+        outputPath: String,
+        srcWidth: Int,
+        srcHeight: Int,
+        targetShortSide: Int,
+        hasAudio: Boolean
+    ): Array<String> {
+        val (outW, outH) = computeDownscaleDimensions(srcWidth, srcHeight, targetShortSide)
+        val bitrate = if (targetShortSide >= 1080) "10M" else "6M"
+        val args = mutableListOf(
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-i", inputPath,
+            "-vf", "scale=$outW:$outH:flags=lanczos,setsar=1",
+            "-c:v", "h264_mediacodec",
+            "-b:v", bitrate,
+            "-pix_fmt", "yuv420p"
+        )
+        if (hasAudio) {
+            args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000")
+        } else {
+            args += "-an"
+        }
+        args += listOf("-movflags", "+faststart", outputPath)
+        return args.toTypedArray()
+    }
+
+    suspend fun downscaleVideo(
+        inputPath: String,
+        outputPath: String,
+        srcWidth: Int,
+        srcHeight: Int,
+        targetShortSide: Int,
+        hasAudio: Boolean,
+        expectedDurationMs: Long,
+        onSessionCreated: (Long) -> Unit = {},
+        onProgress: (Float) -> Unit = {}
+    ): FfmpegRunResult {
+        val args = buildDownscaleArgs(
+            inputPath = inputPath,
+            outputPath = outputPath,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            targetShortSide = targetShortSide,
+            hasAudio = hasAudio
+        )
+        return executeCommand(
+            arguments = args,
+            expectedDurationMs = expectedDurationMs,
+            onSessionCreated = onSessionCreated,
+            onProgress = onProgress
+        )
+    }
+
+    private fun makeEven(v: Int): Int = if (v % 2 == 0) v else (v - 1).coerceAtLeast(2)
 }

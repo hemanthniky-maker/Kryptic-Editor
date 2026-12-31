@@ -91,9 +91,6 @@ fun KrypticAiApiKeyDialog(
     }
     var providerMenuExpanded by remember { mutableStateOf(false) }
     var keyInput by remember(selectedProvider) { mutableStateOf("") }
-    var modelInput by remember(selectedProvider, settings) {
-        mutableStateOf(settings.modelIdFor(selectedProvider))
-    }
     var customBaseUrlInput by remember(selectedProvider, settings) {
         mutableStateOf(settings.baseUrlFor(AiProvider.CUSTOM))
     }
@@ -168,7 +165,7 @@ fun KrypticAiApiKeyDialog(
                                             )
                                         )
                                         Text(
-                                            text = if (hasProviderKey) "Key saved · ${provider.defaultModelId}" else provider.defaultModelId,
+                                            text = if (hasProviderKey) "Key saved" else "Tap to configure",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (hasProviderKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -263,37 +260,6 @@ fun KrypticAiApiKeyDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("gemini_api_key_input")
-                )
-
-                OutlinedTextField(
-                    value = modelInput,
-                    onValueChange = {
-                        modelInput = it.trim()
-                        onResetVerification()
-                    },
-                    enabled = !isTesting,
-                    label = { Text("Model ID (optional)") },
-                    placeholder = { Text(selectedProvider.defaultModelId) },
-                    singleLine = true,
-                    trailingIcon = {
-                        if (modelInput.isNotEmpty() && modelInput != selectedProvider.defaultModelId && !isTesting) {
-                            IconButton(
-                                onClick = {
-                                    modelInput = selectedProvider.defaultModelId
-                                    onResetVerification()
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Reset model ID",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ai_model_id_input")
                 )
 
                 when (verificationState) {
@@ -429,11 +395,10 @@ fun KrypticAiApiKeyDialog(
                 enabled = canVerifyAndSave,
                 onClick = {
                     val effectiveKey = keyInput.trim().ifEmpty { null }
-                    val effectiveModel = modelInput.trim().ifEmpty { selectedProvider.defaultModelId }
                     val effectiveBaseUrl = if (selectedProvider == AiProvider.CUSTOM) {
                         customBaseUrlInput.trim().ifEmpty { AiProvider.CUSTOM.baseUrl }
                     } else null
-                    onVerifyAndSaveConfig(selectedProvider, effectiveKey, effectiveModel, effectiveBaseUrl)
+                    onVerifyAndSaveConfig(selectedProvider, effectiveKey, "", effectiveBaseUrl)
                 },
                 modifier = Modifier.testTag("gemini_api_key_save_button")
             ) {

@@ -16,7 +16,7 @@ enum class AiProvider(
         id = "gemini",
         displayName = "Google Gemini",
         baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        defaultModelId = "gemini-3.1-flash-lite",
+        defaultModelId = "auto",
         keyPortalUrl = "https://aistudio.google.com/apikey",
         keyPortalLabel = "Get free key at aistudio.google.com/apikey",
         keyPlaceholder = "AIza…",
@@ -152,6 +152,14 @@ sealed interface AiKeyVerificationState {
 }
 
 @Serializable
+data class AiKeyframePlan(
+    val property: String,
+    val timeOffsetSec: Double,
+    val value: Double,
+    val easing: String = "ease_in_out"
+)
+
+@Serializable
 data class AiClipPlan(
     val startSec: Double,
     val endSec: Double,
@@ -160,7 +168,8 @@ data class AiClipPlan(
     val startZoom: Double = 1.0,
     val endZoom: Double = 1.0,
     val fadeInSec: Double = 0.0,
-    val fadeOutSec: Double = 0.0
+    val fadeOutSec: Double = 0.0,
+    val keyframes: List<AiKeyframePlan> = emptyList()
 )
 
 @Serializable
@@ -205,7 +214,8 @@ data class AiMediaAnalysis(
     val faceSamples: List<FaceSample>,
     val audioMp3Base64: String? = null,
     val audioMp3Bytes: ByteArray? = null,
-    val spokenTranscript: String? = null
+    val spokenTranscript: String? = null,
+    val fineSpeechWindows: List<TimeRangeSec> = emptyList()
 )
 
 enum class AiMagicPreset(

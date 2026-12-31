@@ -556,7 +556,8 @@ class AiMagicEditUnitTest {
     @Test
     fun mp3ExtractionArgs_andOpenCodeTranscriptGuard_workCleanly() {
         val args = AiVideoAnalyzer.buildMp3ExtractionArgs("/tmp/clip.mp4", "/tmp/temp_audio.mp3", 90).joinToString(" ")
-        assertTrue(args.contains("-vn -ac 1 -ar 16000 -b:a 32k /tmp/temp_audio.mp3"))
+        assertTrue(args.contains("-fflags +genpts"))
+        assertTrue(args.contains("-vn -af aresample=async=1:first_pts=0 -ac 1 -ar 16000 -b:a 32k /tmp/temp_audio.mp3"))
 
         val baseAnalysis = AiMediaAnalysis(
             durationSec = 6.0,

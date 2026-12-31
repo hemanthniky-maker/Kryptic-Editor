@@ -24,19 +24,24 @@ Each entry creates a contiguous kept segment in **ORIGINAL SOURCE VIDEO SECONDS*
 - `endZoom`: number in `[1.0, 1.3]`. Animate subtle zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12`) on key spoken points, hooks, or punchlines! Keep alternate cuts varied (`1.0 -> 1.08`, `1.10 -> 1.0`).
 - `fadeInSec`: number in `[0.0, 1.0]` (smooth video/audio fade-in, typically `0.15`..`0.4` on the opening cut).
 - `fadeOutSec`: number in `[0.0, 1.0]` (smooth video/audio fade-out, typically `0.25`..`0.6` on the closing cut).
+- `keyframes[]` (optional): list of clip-local animated keyframes `{ "property", "timeOffsetSec", "value", "easing" }`:
+  - `property`: one of `"scale"`, `"position_x"`, `"position_y"`, `"rotation"`, `"opacity"`, `"audio_volume"`.
+  - `timeOffsetSec`: seconds relative to clip start (`0.0 .. (endSec - startSec)/speed`).
+  - `easing`: one of `"linear"`, `"ease_in"`, `"ease_out"`, `"ease_in_out"`.
+  - Use keyframes on emphasized moments (e.g. `scale` `1.0 -> 1.14` with `ease_in_out`, `position_x` tracking subject movement, or smooth `opacity` fade-ins).
 
 ### Subtitles Track (`captions[]`) — Controls `Sub`
-CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO SECONDS** (`0.0 .. durationSec`), matching the raw source timeline! Do NOT try to subtract cut gaps or calculate timeline cursor math yourself—Kryptic Editor's deterministic timeline remapper automatically shifts and speed-scales every caption onto the exact edited `V1` clips.
-- `startSec`: number in `[0.0, durationSec]` (exact moment in the ORIGINAL source audio when the phrase begins).
-- `endSec`: number in `(startSec, durationSec]` (exact moment in the ORIGINAL source audio when the phrase finishes).
-- `text`: short, punchy subtitle phrase of **3 to 5 words** per block (e.g., `"Welcome to Kryptic Editor"`). Split longer sentences continuously into back-to-back 3–5 word blocks with **ZERO gaps** during active speech so words read effortlessly.
+CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO SECONDS** (`0.0 .. durationSec`), matching the exact millisecond a spoken phrase STARTS and ENDS in the normalized source audio!
+- `startSec`: number in `[0.0, durationSec]` (exact moment in the ORIGINAL source audio when the first syllable begins — anchor to `SPEECH WINDOWS` when provided).
+- `endSec`: number in `(startSec, durationSec]` (exact moment in the ORIGINAL source audio when the last syllable finishes — never extend far into silences).
+- `text`: short, punchy subtitle phrase of **3 to 5 words** per block (e.g., `"Welcome to Kryptic Editor"`). Split longer sentences continuously into back-to-back 3–5 word blocks without artificial overlap or late drift.
 
 ## 2. STRICT EDITING, NATURAL CUTS & AUDIO TRANSCRIPTION RULES
 
 1. **NATURAL CUTS — NEVER CHOP MID-WORD OR MID-SENTENCE (CRITICAL)**:
    - NEVER cut inside an active spoken word or mid-sentence! Every cut `startSec` and `endSec` must fall on genuine pauses/silence gaps from `SILENCE RANGES` or natural breath boundaries between complete thoughts.
    - Avoid choppy rapid-fire micro-clips: make each kept clip cohesive and at least **`2.0` seconds long** whenever possible (unless the whole source video is shorter than 2.0 seconds).
-   - Keep speech continuity natural; Kryptic automatically applies 0.15s breathing room and 80ms cross-boundary audio fades, so never chop right onto a word boundary.
+   - Keep speech continuity natural; Kryptic automatically applies 0.15s breathing room, edge-to-edge full-bleed aspect framing (no black letterbox bars), and 80ms cross-boundary audio fades.
 
 2. **ZERO HALLUCINATED CAPTIONS (CRITICAL)**:
    - Listen carefully to the attached audio (or read `SPEECH TRANSCRIPT`).
@@ -48,5 +53,5 @@ CRITICAL TIMING RULE: Return EVERY caption timestamp in **ORIGINAL SOURCE AUDIO 
    - When `BEAT TIMESTAMPS` are present (especially for music montages), align clip `startSec` and `endSec` close to nearby beats while respecting natural spoken phrase boundaries.
 
 4. **DYNAMIC TRANSFORM & PRO POLISH**:
-   - Use subtle keyframe zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12`) on important spoken hooks or visual highlights, and keep faces centered via `cropCenterX`.
+   - Use subtle keyframe zoom punch-ins (`startZoom: 1.0` -> `endZoom: 1.12` or `keyframes[]`) on important spoken hooks or visual highlights, and keep faces centered via `cropCenterX`.
    - Output ONLY a single valid JSON object matching the schema — no markdown fences, no commentary.

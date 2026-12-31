@@ -424,7 +424,7 @@ class EditorLogicUnitTest {
         assertEquals(-1f, clamped.offsetYFraction, 0.0001f)
         assertEquals(4.0f, clamped.scale, 0.0001f)
         assertEquals(180f, clamped.freeRotationDeg, 0.0001f)
-        assertEquals(0.15f, clamped.opacity, 0.0001f)
+        assertEquals(0.01f, clamped.opacity, 0.0001f)
 
         val tiny = clean.copy(scale = 0.02f, freeRotationDeg = -250f)
         val clampedTiny = EditorProject(clips = listOf(tiny)).ensureTracksAndClamp().clips.single()

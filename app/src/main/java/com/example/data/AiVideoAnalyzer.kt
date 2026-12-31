@@ -56,9 +56,12 @@ object AiVideoAnalyzer {
         "-hide_banner",
         "-nostats",
         "-y",
+        "-fflags", "+genpts",
+        "-avoid_negative_ts", "make_zero",
         "-i", inputVideoPath,
         "-t", maxDurationSec.coerceIn(1, MAX_PCM_SECONDS).toString(),
         "-vn",
+        "-af", "aresample=async=1:first_pts=0",
         "-ac", "1",
         "-ar", PCM_SAMPLE_RATE.toString(),
         "-b:a", "32k",
@@ -92,8 +95,10 @@ object AiVideoAnalyzer {
                 val silenceArgs = arrayOf(
                     "-hide_banner",
                     "-nostats",
+                    "-fflags", "+genpts",
+                    "-avoid_negative_ts", "make_zero",
                     "-i", videoPath,
-                    "-af", "silencedetect=noise=-30dB:d=0.5",
+                    "-af", "aresample=async=1:first_pts=0,silencedetect=noise=-32dB:d=0.35",
                     "-f", "null",
                     "-"
                 )
@@ -123,9 +128,12 @@ object AiVideoAnalyzer {
                     "-hide_banner",
                     "-nostats",
                     "-y",
+                    "-fflags", "+genpts",
+                    "-avoid_negative_ts", "make_zero",
                     "-i", beatSourcePath,
                     "-t", maxSec.toString(),
                     "-vn",
+                    "-af", "aresample=async=1:first_pts=0",
                     "-ac", "1",
                     "-ar", PCM_SAMPLE_RATE.toString(),
                     "-f", "s16le",
@@ -208,6 +216,22 @@ object AiVideoAnalyzer {
                 }
             )
 
+            val fineSpeechWindows = if (hasAudio) {
+                val pcm = videoPcmBytes ?: extractMonoPcmBytes(
+                    videoPath = videoPath,
+                    tempDir = tempDir,
+                    maxSec = min(90, maxSec),
+                    onSessionCreated = onSessionCreated
+                )?.also { videoPcmBytes = it }
+                if (pcm != null && pcm.isNotEmpty()) {
+                    extractFineSpeechWindows(pcm, PCM_SAMPLE_RATE)
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+
             AiMediaAnalysis(
                 durationSec = durationSec,
                 width = width.coerceAtLeast(240),
@@ -219,7 +243,8 @@ object AiVideoAnalyzer {
                 faceSamples = faceSamples,
                 audioMp3Base64 = audioMp3Base64,
                 audioMp3Bytes = audioMp3Bytes,
-                spokenTranscript = spokenTranscript
+                spokenTranscript = spokenTranscript,
+                fineSpeechWindows = fineSpeechWindows
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
@@ -237,9 +262,12 @@ object AiVideoAnalyzer {
             "-hide_banner",
             "-nostats",
             "-y",
+            "-fflags", "+genpts",
+            "-avoid_negative_ts", "make_zero",
             "-i", videoPath,
             "-t", maxSec.coerceAtLeast(1).toString(),
             "-vn",
+            "-af", "aresample=async=1:first_pts=0",
             "-ac", "1",
             "-ar", PCM_SAMPLE_RATE.toString(),
             "-f", "s16le",
@@ -602,6 +630,77 @@ object AiVideoAnalyzer {
             .addOnFailureListener {
                 if (cont.isActive) cont.resume(0.5f)
             }
+    }
+
+    fun extractFineSpeechWindows(
+        pcmBytes: ByteArray,
+        sampleRateHz: Int = PCM_SAMPLE_RATE,
+        windowMs: Int = 50
+    ): List<TimeRangeSec> {
+        val sampleCount = pcmBytes.size / 2
+        val hopSamples = ((sampleRateHz * windowMs) / 1000).coerceAtLeast(160)
+        if (sampleCount < hopSamples * 2) return emptyList()
+
+        val shortBuffer = ByteBuffer.wrap(pcmBytes, 0, sampleCount * 2)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer()
+        val windowCount = sampleCount / hopSamples
+        val rmsValues = FloatArray(windowCount)
+        for (w in 0 until windowCount) {
+            val base = w * hopSamples
+            var sumSq = 0.0
+            for (j in 0 until hopSamples) {
+                val s = shortBuffer.get(base + j) / 32768.0
+                sumSq += s * s
+            }
+            rmsValues[w] = sqrt(sumSq / hopSamples).toFloat()
+        }
+
+        val sortedRms = rmsValues.sortedArray()
+        val noiseFloor = sortedRms[(sortedRms.size * 0.20f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val peakRms = sortedRms[(sortedRms.size * 0.95f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val enterThreshold = max(0.012f, noiseFloor * 2.2f + (peakRms - noiseFloor) * 0.14f)
+        val exitThreshold = max(0.008f, enterThreshold * 0.65f)
+
+        val rawRanges = mutableListOf<TimeRangeSec>()
+        var inSpeech = false
+        var startSec = 0.0
+        val winSec = hopSamples.toDouble() / sampleRateHz.toDouble()
+
+        for (w in 0 until windowCount) {
+            val rms = rmsValues[w]
+            if (!inSpeech && rms >= enterThreshold) {
+                inSpeech = true
+                startSec = max(0.0, w * winSec - 0.04)
+            } else if (inSpeech && rms < exitThreshold) {
+                val nextLoud = (w + 1 < windowCount && rmsValues[w + 1] >= exitThreshold) ||
+                    (w + 2 < windowCount && rmsValues[w + 2] >= exitThreshold)
+                if (!nextLoud) {
+                    val endSec = (w + 1) * winSec + 0.05
+                    if (endSec - startSec >= 0.15) {
+                        rawRanges += TimeRangeSec(round2(startSec), round2(endSec))
+                    }
+                    inSpeech = false
+                }
+            }
+        }
+        if (inSpeech) {
+            val endSec = windowCount * winSec
+            if (endSec - startSec >= 0.15) {
+                rawRanges += TimeRangeSec(round2(startSec), round2(endSec))
+            }
+        }
+
+        val merged = mutableListOf<TimeRangeSec>()
+        for (r in rawRanges) {
+            val prev = merged.lastOrNull()
+            if (prev != null && r.startSec - prev.endSec <= 0.18) {
+                merged[merged.lastIndex] = prev.copy(endSec = max(prev.endSec, r.endSec))
+            } else {
+                merged += r
+            }
+        }
+        return merged.take(120)
     }
 
     private fun round2(value: Double): Double =

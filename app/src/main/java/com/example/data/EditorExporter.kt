@@ -16,6 +16,8 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.ReturnCode
 import com.example.R
+import com.example.model.AnimatableProperty
+import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
 import com.example.model.EditorExportSettings
 import com.example.model.EditorFonts
@@ -305,9 +307,11 @@ object EditorExporter {
         }
 
         val activeAudioClips = project.audioTracks.filter {
+            val hasAnyVol = it.volume > 0.001f ||
+                (it.keyframes[AnimatableProperty.AUDIO_VOLUME]?.any { kf -> kf.value > 0.001f } == true)
             !project.isTrackMuted(it.trackId) &&
                 !it.muted &&
-                it.volume > 0.001f &&
+                hasAnyVol &&
                 File(it.effectivePlaybackPath).exists()
         }
         val audioInputStartIdx = visibleClips.size
@@ -368,20 +372,56 @@ object EditorExporter {
                 timelineStartSec = startSec,
                 tailHoldSec = if (tailHoldMs > 0L) fmtSec(tailHoldMs) else null
             )
-            val ox = fmtFloat(clip.offsetXFraction.coerceIn(-1f, 1f))
-            val oy = fmtFloat(clip.offsetYFraction.coerceIn(-1f, 1f))
+            val posXKfs = clip.keyframes[AnimatableProperty.POSITION_X].orEmpty()
+            val posYKfs = clip.keyframes[AnimatableProperty.POSITION_Y].orEmpty()
+            val oxExpr = if (posXKfs.isNotEmpty()) {
+                KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = posXKfs,
+                    defaultValue = clip.offsetXFraction,
+                    timeVar = "t",
+                    timeShiftSec = clip.timelineStartMs / 1000.0,
+                    clampMin = -1f,
+                    clampMax = 1f
+                )
+            } else {
+                fmtFloat(clip.offsetXFraction.coerceIn(-1f, 1f))
+            }
+            val oyExpr = if (posYKfs.isNotEmpty()) {
+                KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = posYKfs,
+                    defaultValue = clip.offsetYFraction,
+                    timeVar = "t",
+                    timeShiftSec = clip.timelineStartMs / 1000.0,
+                    clampMin = -1f,
+                    clampMax = 1f
+                )
+            } else {
+                fmtFloat(clip.offsetYFraction.coerceIn(-1f, 1f))
+            }
+
             val transType = clip.transitionInType
             val td = fmtFloat((clip.transitionInDurationMs / 1000f).coerceAtMost((clip.effectiveDurationMs / 1000f) / 2f).coerceAtLeast(0.1f))
             val hasTrans = transType != EditorTransitionType.NONE && clip.transitionInDurationMs >= 100L
 
+            val dxExpr = if (clip.fillAspectFrame) {
+                "clip(W*($oxExpr),-max(0,(w-W)/2),max(0,(w-W)/2))"
+            } else {
+                "(W*($oxExpr))"
+            }
+            val dyExpr = if (clip.fillAspectFrame) {
+                "clip(H*($oyExpr),-max(0,(h-H)/2),max(0,(h-H)/2))"
+            } else {
+                "(H*($oyExpr))"
+            }
+
             val xExpr = when {
                 hasTrans && transType == EditorTransitionType.SLIDE_LEFT ->
-                    "(W-w)/2+(W*$ox)+W*(1-min(1,max(0,(t-$startSec)/$td)))"
+                    "(W-w)/2+$dxExpr+W*(1-min(1,max(0,(t-$startSec)/$td)))"
                 hasTrans && transType == EditorTransitionType.SLIDE_RIGHT ->
-                    "(W-w)/2+(W*$ox)-W*(1-min(1,max(0,(t-$startSec)/$td)))"
-                else -> "(W-w)/2+(W*$ox)"
+                    "(W-w)/2+$dxExpr-W*(1-min(1,max(0,(t-$startSec)/$td)))"
+                else -> "(W-w)/2+$dxExpr"
             }
-            val yExpr = "(H-h)/2+(H*$oy)"
+            val yExpr = "(H-h)/2+$dyExpr"
 
             filterParts += "[$i:v]$vChain[$vLabel]"
 
@@ -405,7 +445,9 @@ object EditorExporter {
             }
             currentVLabel = vOutLabel
 
-            if (!clip.hasDetachedAudio && !project.isTrackMuted(clip.trackId) && !clip.isImage && clip.hasAudio && !clip.muted && clip.volume > 0.001f) {
+            val clipHasVol = clip.volume > 0.001f ||
+                (clip.keyframes[AnimatableProperty.AUDIO_VOLUME]?.any { kf -> kf.value > 0.001f } == true)
+            if (!clip.hasDetachedAudio && !project.isTrackMuted(clip.trackId) && !clip.isImage && clip.hasAudio && !clip.muted && clipHasVol) {
                 val aLabel = "aclip$i"
                 filterParts += buildTimelineClipAudioChain(i, clip) + "[$aLabel]"
                 foregroundAudioRefs += "[$aLabel]"
@@ -431,33 +473,7 @@ object EditorExporter {
         activeAudioClips.forEachIndexed { idx, track ->
             val inputIdx = audioInputStartIdx + idx
             val trLabel = "aext$idx"
-            val trimDurSec = fmtSec(track.trimmedSourceMs)
-            val steps = mutableListOf(
-                "atrim=0:$trimDurSec",
-                "asetpts=PTS-STARTPTS"
-            )
-            if (abs(track.speed - 1f) > 0.01f) {
-                steps += buildAtempoStages(track.speed.coerceIn(0.25f, 4f))
-            }
-            if (abs(track.volume - 1f) > 0.01f) {
-                steps += "volume=${fmtFloat(track.volume.coerceIn(0f, 2f))}"
-            }
-            val effSecFloat = track.trimmedDurationMs / 1000f
-            if (track.fadeInMs > 50L) {
-                val d = fmtFloat((track.fadeInMs / 1000f).coerceAtMost(effSecFloat / 2f))
-                steps += "afade=t=in:st=0:d=$d"
-            }
-            if (track.fadeOutMs > 50L) {
-                val dVal = (track.fadeOutMs / 1000f).coerceAtMost(effSecFloat / 2f)
-                val stVal = (effSecFloat - dVal).coerceAtLeast(0f)
-                steps += "afade=t=out:st=${fmtFloat(stVal)}:d=${fmtFloat(dVal)}"
-            }
-            steps += "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-            if (track.startOffsetMs > 0L) {
-                val delayMs = track.startOffsetMs.coerceAtLeast(0L)
-                steps += "adelay=$delayMs|$delayMs"
-            }
-            filterParts += "[$inputIdx:a]${steps.joinToString(",")}[$trLabel]"
+            filterParts += buildExtraAudioTrackChain(inputIdx, track) + "[$trLabel]"
             if (track.duckUnderSpeech) {
                 duckedAudioRefs += "[$trLabel]"
             } else {
@@ -551,7 +567,7 @@ object EditorExporter {
         }
     }
 
-    private fun buildTimelineVideoFilterChain(
+    internal fun buildTimelineVideoFilterChain(
         clip: EditorClip,
         outW: Int,
         outH: Int,
@@ -576,13 +592,29 @@ object EditorExporter {
             steps += "setpts=PTS-STARTPTS"
         }
 
-        steps += "scale=$outW:$outH:force_original_aspect_ratio=decrease"
+        if (clip.fillAspectFrame) {
+            steps += "scale=$outW:$outH:force_original_aspect_ratio=increase"
+            steps += "crop=trunc(iw/2)*2:trunc(ih/2)*2:(iw-trunc(iw/2)*2)/2:(ih-trunc(ih/2)*2)/2"
+        } else {
+            steps += "scale=$outW:$outH:force_original_aspect_ratio=decrease"
+        }
         steps += "setsar=1"
         steps += "fps=$renderFps"
 
+        val scaleKfs = clip.keyframes[AnimatableProperty.SCALE].orEmpty()
         val userScale = clip.scale.coerceIn(0.20f, 4.0f)
         val endScale = (clip.endScale ?: userScale).coerceIn(0.20f, 4.0f)
-        if (abs(endScale - userScale) > 0.005f) {
+        if (scaleKfs.isNotEmpty()) {
+            val scaleExpr = KeyframeFfmpegCompiler.compileExpression(
+                keyframes = scaleKfs,
+                defaultValue = userScale,
+                timeVar = "t",
+                timeShiftSec = 0.0,
+                clampMin = 0.20f,
+                clampMax = 4.0f
+            )
+            steps += "scale=w='max(16,trunc(iw*($scaleExpr)/2)*2)':h='max(16,trunc(ih*($scaleExpr)/2)*2)':eval=frame"
+        } else if (abs(endScale - userScale) > 0.005f) {
             val s0 = fmtFloat(userScale)
             val s1 = fmtFloat(endScale)
             val durSec = fmtFloat((clip.effectiveDurationMs / 1000f).coerceAtLeast(0.25f))
@@ -593,29 +625,76 @@ object EditorExporter {
         }
 
         val g = clip.colorGrade
-        if (!g.isNeutral) {
+        val brightKfs = clip.keyframes[AnimatableProperty.COLOR_BRIGHTNESS].orEmpty()
+        val contrastKfs = clip.keyframes[AnimatableProperty.COLOR_CONTRAST].orEmpty()
+        val satKfs = clip.keyframes[AnimatableProperty.COLOR_SATURATION].orEmpty()
+
+        if (!g.isNeutral || brightKfs.isNotEmpty() || contrastKfs.isNotEmpty() || satKfs.isNotEmpty()) {
             val bands = g.normalizedBands()
             val avgHueDeg = (bands.map { it.hue }.average().toFloat() * 35f).coerceIn(-90f, 90f)
             val avgHslSat = bands.map { it.saturation }.average().toFloat()
             val avgHslLum = bands.map { it.luminance }.average().toFloat()
 
-            val netBrightness = (g.brightness + (g.shadows + g.highlights) * 0.14f + avgHslLum * 0.16f)
-                .coerceIn(-0.5f, 0.5f)
-            val netContrast = g.contrast.coerceIn(0.5f, 1.8f)
-            val netSaturation = (g.saturation * (1f + avgHslSat * 0.45f)).coerceIn(0f, 2.5f)
+            val staticBrightness = if (brightKfs.isEmpty()) {
+                (g.brightness + (g.shadows + g.highlights) * 0.14f + avgHslLum * 0.16f).coerceIn(-0.5f, 0.5f)
+            } else 0f
+            val staticContrast = if (contrastKfs.isEmpty()) g.contrast.coerceIn(0.5f, 1.8f) else 1f
+            val staticSatMult = (1f + avgHslSat * 0.45f).coerceIn(0.2f, 2.0f)
+            val netSaturation = (g.saturation * staticSatMult).coerceIn(0f, 2.5f)
             val netGamma = (1f + g.highlights * 0.25f - g.shadows * 0.25f).coerceIn(0.45f, 2.2f)
 
-            if (abs(netBrightness) > 0.005f || abs(netContrast - 1f) > 0.005f || abs(netGamma - 1f) > 0.01f) {
+            if (abs(staticBrightness) > 0.005f || abs(staticContrast - 1f) > 0.005f || abs(netGamma - 1f) > 0.01f) {
                 val invGamma = 1.0 / netGamma.toDouble().coerceIn(0.45, 2.2)
                 val curvePoints = listOf(0.0, 0.25, 0.5, 0.75, 1.0).joinToString(" ") { x ->
-                    val lin = ((x - 0.5) * netContrast + 0.5 + netBrightness).coerceIn(0.0, 1.0)
+                    val lin = ((x - 0.5) * staticContrast + 0.5 + staticBrightness).coerceIn(0.0, 1.0)
                     val y = Math.pow(lin, invGamma).coerceIn(0.0, 1.0)
                     String.format(Locale.US, "%.2f/%.3f", x, y)
                 }
                 steps += "curves=m='$curvePoints'"
             }
-            if (abs(netSaturation - 1f) > 0.005f || abs(avgHueDeg) > 0.5f) {
-                steps += "hue=h=${fmtFloat(avgHueDeg)}:s=${fmtFloat(netSaturation)}"
+            if (contrastKfs.isNotEmpty()) {
+                val contrastExpr = KeyframeFfmpegCompiler.compileExpression(
+                    keyframes = contrastKfs,
+                    defaultValue = g.contrast,
+                    timeVar = "T",
+                    timeShiftSec = 0.0,
+                    clampMin = 0.5f,
+                    clampMax = 1.8f
+                )
+                steps += "geq=lum='clip((lum(X,Y)-128)*($contrastExpr)+128,16,235)':cb='cb(X,Y)':cr='cr(X,Y)'"
+            }
+            if (brightKfs.isNotEmpty() || satKfs.isNotEmpty() || abs(netSaturation - 1f) > 0.005f || abs(avgHueDeg) > 0.5f) {
+                val hueParts = mutableListOf<String>()
+                if (abs(avgHueDeg) > 0.5f) {
+                    hueParts += "h=${fmtFloat(avgHueDeg)}"
+                }
+                if (satKfs.isNotEmpty()) {
+                    val satExpr = KeyframeFfmpegCompiler.compileExpression(
+                        keyframes = satKfs,
+                        defaultValue = g.saturation,
+                        timeVar = "t",
+                        timeShiftSec = 0.0,
+                        clampMin = 0f,
+                        clampMax = 2f
+                    )
+                    hueParts += "s='clip(($satExpr)*${fmtFloat(staticSatMult)},0,2.5)'"
+                } else if (abs(netSaturation - 1f) > 0.005f) {
+                    hueParts += "s=${fmtFloat(netSaturation)}"
+                }
+                if (brightKfs.isNotEmpty()) {
+                    val bExpr = KeyframeFfmpegCompiler.compileExpression(
+                        keyframes = brightKfs,
+                        defaultValue = g.brightness,
+                        timeVar = "t",
+                        timeShiftSec = 0.0,
+                        clampMin = -0.5f,
+                        clampMax = 0.5f
+                    )
+                    hueParts += "b='($bExpr)*4.0'"
+                }
+                if (hueParts.isNotEmpty()) {
+                    steps += "hue=${hueParts.joinToString(":")}"
+                }
             }
             if (abs(g.warmth) > 0.01f || abs(g.tint) > 0.01f) {
                 val w = g.warmth.coerceIn(-1f, 1f)
@@ -638,15 +717,39 @@ object EditorExporter {
         // Convert to alpha-capable stream so fades, free rotation, and track opacity composite cleanly over canvas/lower tracks
         steps += "format=yuva420p"
 
+        val rotKfs = clip.keyframes[AnimatableProperty.ROTATION].orEmpty()
         val freeDeg = clip.freeRotationDeg.coerceIn(-180f, 180f)
-        if (abs(freeDeg) > 0.1f) {
+        if (rotKfs.isNotEmpty()) {
+            val rotExpr = KeyframeFfmpegCompiler.compileExpression(
+                keyframes = rotKfs,
+                defaultValue = clip.freeRotationDeg,
+                timeVar = "t",
+                timeShiftSec = 0.0,
+                clampMin = -180f,
+                clampMax = 180f
+            )
+            steps += "rotate=a='($rotExpr)*PI/180':ow=iw:oh=ih:fillcolor=black@0.0"
+        } else if (abs(freeDeg) > 0.1f) {
             val radStr = String.format(Locale.US, "%.5f", freeDeg * Math.PI / 180.0)
             steps += "rotate=$radStr:ow='rotw($radStr)':oh='roth($radStr)':fillcolor=black@0.0"
         }
 
-        val opacity = clip.opacity.coerceIn(0.05f, 1f)
-        if (opacity < 0.99f) {
-            steps += "colorchannelmixer=aa=${fmtFloat(opacity)}"
+        val opKfs = clip.keyframes[AnimatableProperty.OPACITY].orEmpty()
+        if (opKfs.isNotEmpty()) {
+            val opExpr = KeyframeFfmpegCompiler.compileExpression(
+                keyframes = opKfs,
+                defaultValue = clip.opacity,
+                timeVar = "T",
+                timeShiftSec = 0.0,
+                clampMin = 0f,
+                clampMax = 1f
+            )
+            steps += "geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*($opExpr)'"
+        } else {
+            val opacity = clip.opacity.coerceIn(0.05f, 1f)
+            if (opacity < 0.99f) {
+                steps += "colorchannelmixer=aa=${fmtFloat(opacity)}"
+            }
         }
 
         val effSec = clip.effectiveDurationMs / 1000f
@@ -689,13 +792,24 @@ object EditorExporter {
         return steps.joinToString(",")
     }
 
-    private fun buildTimelineClipAudioChain(inputIndex: Int, clip: EditorClip): String {
+    internal fun buildTimelineClipAudioChain(inputIndex: Int, clip: EditorClip): String {
         val trimDurSec = fmtSec(clip.trimmedSourceMs)
         val steps = mutableListOf<String>()
         steps += "atrim=0:$trimDurSec"
         steps += "asetpts=PTS-STARTPTS"
         steps += buildAtempoStages(clip.speed.coerceIn(0.25f, 4f))
-        if (abs(clip.volume - 1f) > 0.01f) {
+        val volKfs = clip.keyframes[AnimatableProperty.AUDIO_VOLUME].orEmpty()
+        if (volKfs.isNotEmpty()) {
+            val volExpr = KeyframeFfmpegCompiler.compileExpression(
+                keyframes = volKfs,
+                defaultValue = clip.volume,
+                timeVar = "t",
+                timeShiftSec = 0.0,
+                clampMin = 0f,
+                clampMax = 2f
+            )
+            steps += "volume='$volExpr':eval=frame"
+        } else if (abs(clip.volume - 1f) > 0.01f) {
             steps += "volume=${fmtFloat(clip.volume.coerceIn(0f, 2f))}"
         }
         val effSecFloat = clip.effectiveDurationMs / 1000f
@@ -711,6 +825,47 @@ object EditorExporter {
         steps += "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         if (clip.timelineStartMs > 0L) {
             val delayMs = clip.timelineStartMs
+            steps += "adelay=$delayMs|$delayMs"
+        }
+        return "[$inputIndex:a]${steps.joinToString(",")}"
+    }
+
+    internal fun buildExtraAudioTrackChain(inputIndex: Int, track: EditorAudioTrack): String {
+        val trimDurSec = fmtSec(track.trimmedSourceMs)
+        val steps = mutableListOf(
+            "atrim=0:$trimDurSec",
+            "asetpts=PTS-STARTPTS"
+        )
+        if (abs(track.speed - 1f) > 0.01f) {
+            steps += buildAtempoStages(track.speed.coerceIn(0.25f, 4f))
+        }
+        val volKfs = track.keyframes[AnimatableProperty.AUDIO_VOLUME].orEmpty()
+        if (volKfs.isNotEmpty()) {
+            val volExpr = KeyframeFfmpegCompiler.compileExpression(
+                keyframes = volKfs,
+                defaultValue = track.volume,
+                timeVar = "t",
+                timeShiftSec = 0.0,
+                clampMin = 0f,
+                clampMax = 2f
+            )
+            steps += "volume='$volExpr':eval=frame"
+        } else if (abs(track.volume - 1f) > 0.01f) {
+            steps += "volume=${fmtFloat(track.volume.coerceIn(0f, 2f))}"
+        }
+        val effSecFloat = track.trimmedDurationMs / 1000f
+        if (track.fadeInMs > 50L) {
+            val d = fmtFloat((track.fadeInMs / 1000f).coerceAtMost(effSecFloat / 2f))
+            steps += "afade=t=in:st=0:d=$d"
+        }
+        if (track.fadeOutMs > 50L) {
+            val dVal = (track.fadeOutMs / 1000f).coerceAtMost(effSecFloat / 2f)
+            val stVal = (effSecFloat - dVal).coerceAtLeast(0f)
+            steps += "afade=t=out:st=${fmtFloat(stVal)}:d=${fmtFloat(dVal)}"
+        }
+        steps += "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+        if (track.startOffsetMs > 0L) {
+            val delayMs = track.startOffsetMs.coerceAtLeast(0L)
             steps += "adelay=$delayMs|$delayMs"
         }
         return "[$inputIndex:a]${steps.joinToString(",")}"
