@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,21 +63,36 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.data.ApiKeyManager
 import com.example.model.AiMagicEditState
 import com.example.model.AiMagicPreset
+import com.example.model.AiProvider
+import com.example.model.AiProviderSettings
 
 @Composable
-fun KrypticGeminiApiKeyDialog(
-    hasSavedKey: Boolean,
-    savedKeyHint: String?,
-    onSaveKey: (String) -> Unit,
-    onClearKey: () -> Unit,
+fun KrypticAiApiKeyDialog(
+    settings: AiProviderSettings,
+    onSaveConfig: (provider: AiProvider, rawKey: String?, modelId: String) -> Unit,
+    onClearKey: (AiProvider) -> Unit,
     onDismiss: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
-    var keyInput by remember { mutableStateOf("") }
+    var selectedProvider by remember(settings.selectedProvider) {
+        mutableStateOf(settings.selectedProvider)
+    }
+    var keyInput by remember(selectedProvider) { mutableStateOf("") }
+    var modelInput by remember(selectedProvider, settings) {
+        mutableStateOf(settings.modelIdFor(selectedProvider))
+    }
     var showKeyText by remember { mutableStateOf(false) }
+
+    val hasKeyForSelected = settings.hasKeyFor(selectedProvider)
+    val hintForSelected = settings.hintFor(selectedProvider)
+    val canSave = keyInput.isNotBlank() || hasKeyForSelected
+
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.primary
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -87,7 +104,7 @@ fun KrypticGeminiApiKeyDialog(
                 tint = MaterialTheme.colorScheme.primary
             )
         },
-        title = { Text("AI Settings · Gemini API Key") },
+        title = { Text("AI API Key Settings") },
         text = {
             Column(
                 modifier = Modifier
@@ -96,12 +113,30 @@ fun KrypticGeminiApiKeyDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Bring your own free Gemini API key. It is encrypted with Android Keystore and stored only on this device.",
+                    text = "Choose your AI provider. API keys are encrypted with Android Keystore and stored only on this device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                if (hasSavedKey) {
+                // Provider Selector
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AiProvider.entries.forEach { provider ->
+                        FilterChip(
+                            selected = selectedProvider == provider,
+                            onClick = { selectedProvider = provider },
+                            label = { Text(provider.displayName) },
+                            colors = chipColors,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("ai_provider_chip_${provider.id}")
+                        )
+                    }
+                }
+
+                if (hasKeyForSelected) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                         shape = RoundedCornerShape(12.dp),
@@ -119,7 +154,7 @@ fun KrypticGeminiApiKeyDialog(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Saved key: ${savedKeyHint ?: "••••"}",
+                                text = "${selectedProvider.displayName} key saved: ${hintForSelected ?: "••••"}",
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.weight(1f)
@@ -131,8 +166,13 @@ fun KrypticGeminiApiKeyDialog(
                 OutlinedTextField(
                     value = keyInput,
                     onValueChange = { keyInput = it.trim() },
-                    label = { Text(if (hasSavedKey) "Replace Gemini API key" else "Paste Gemini API key") },
-                    placeholder = { Text("AIza…") },
+                    label = {
+                        Text(
+                            if (hasKeyForSelected) "Replace ${selectedProvider.displayName} API key"
+                            else "Paste ${selectedProvider.displayName} API key"
+                        )
+                    },
+                    placeholder = { Text(selectedProvider.keyPlaceholder) },
                     singleLine = true,
                     visualTransformation = if (showKeyText) {
                         VisualTransformation.None
@@ -155,8 +195,30 @@ fun KrypticGeminiApiKeyDialog(
                         .testTag("gemini_api_key_input")
                 )
 
+                OutlinedTextField(
+                    value = modelInput,
+                    onValueChange = { modelInput = it.trim() },
+                    label = { Text("Model ID (optional)") },
+                    placeholder = { Text(selectedProvider.defaultModelId) },
+                    singleLine = true,
+                    trailingIcon = {
+                        if (modelInput.isNotEmpty() && modelInput != selectedProvider.defaultModelId) {
+                            IconButton(onClick = { modelInput = selectedProvider.defaultModelId }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Reset model ID",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_model_id_input")
+                )
+
                 Text(
-                    text = "Get a free key at aistudio.google.com/apikey",
+                    text = selectedProvider.keyPortalLabel,
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.primary,
                         textDecoration = TextDecoration.Underline,
@@ -165,16 +227,16 @@ fun KrypticGeminiApiKeyDialog(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .clickable {
-                            runCatching { uriHandler.openUri(ApiKeyManager.AI_STUDIO_API_KEY_URL) }
+                            runCatching { uriHandler.openUri(selectedProvider.keyPortalUrl) }
                         }
-                        .padding(vertical = 8.dp)
+                        .padding(vertical = 6.dp)
                         .testTag("gemini_api_key_get_link")
                 )
 
-                if (hasSavedKey) {
+                if (hasKeyForSelected) {
                     TextButton(
                         onClick = {
-                            onClearKey()
+                            onClearKey(selectedProvider)
                             keyInput = ""
                         },
                         modifier = Modifier.testTag("gemini_api_key_clear_button")
@@ -186,21 +248,23 @@ fun KrypticGeminiApiKeyDialog(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Clear saved key", color = MaterialTheme.colorScheme.error)
+                        Text("Clear ${selectedProvider.displayName} key", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
         },
         confirmButton = {
             Button(
-                enabled = keyInput.isNotBlank(),
+                enabled = canSave,
                 onClick = {
-                    onSaveKey(keyInput)
+                    val effectiveKey = keyInput.trim().ifEmpty { null }
+                    val effectiveModel = modelInput.trim().ifEmpty { selectedProvider.defaultModelId }
+                    onSaveConfig(selectedProvider, effectiveKey, effectiveModel)
                     keyInput = ""
                 },
                 modifier = Modifier.testTag("gemini_api_key_save_button")
             ) {
-                Text("Save Key")
+                Text("Save")
             }
         },
         dismissButton = {
@@ -215,7 +279,7 @@ fun KrypticGeminiApiKeyDialog(
 @Composable
 fun KrypticAiMagicBottomSheet(
     targetClipName: String?,
-    hasSavedKey: Boolean,
+    providerSettings: AiProviderSettings,
     aiMusicName: String?,
     stripMetadata: Boolean,
     editState: AiMagicEditState,
@@ -231,6 +295,7 @@ fun KrypticAiMagicBottomSheet(
     var promptText by remember { mutableStateOf(AiMagicPreset.VIRAL_REEL.prompt) }
     var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(AiMagicPreset.VIRAL_REEL) }
     val isRunning = editState is AiMagicEditState.Running
+    val hasActiveKey = providerSettings.hasActiveKey
 
     ModalBottomSheet(
         onDismissRequest = { if (!isRunning) onDismiss() },
@@ -264,22 +329,38 @@ fun KrypticAiMagicBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = targetClipName?.let { "Source: $it" } ?: "Select a video clip first",
+                        text = "${providerSettings.selectedProvider.displayName} · ${targetClipName ?: "No video"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
                     onClick = onOpenApiKeySettings,
                     enabled = !isRunning,
-                    modifier = Modifier.testTag("ai_magic_api_key_button")
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasActiveKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ai_magic_api_key_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Key,
-                        contentDescription = "Gemini API Key settings",
-                        tint = if (hasSavedKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        contentDescription = null,
+                        tint = if (hasActiveKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "API Key",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasActiveKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -321,6 +402,24 @@ fun KrypticAiMagicBottomSheet(
                 placeholder = { Text("e.g. Vertical 9:16 reel with tight cuts, face-centered framing, and captions") },
                 minLines = 2,
                 maxLines = 4,
+                trailingIcon = {
+                    if (promptText.isNotEmpty() && !isRunning) {
+                        IconButton(
+                            onClick = {
+                                promptText = ""
+                                selectedPreset = null
+                            },
+                            modifier = Modifier.testTag("ai_magic_clear_prompt_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear prompt",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("ai_magic_prompt_input")
@@ -400,7 +499,7 @@ fun KrypticAiMagicBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Hardware H.264 (h264_mediacodec) + AAC · LGPL-safe",
+                        text = "Populates editable timeline cuts & captions · Hardware H.264 export",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

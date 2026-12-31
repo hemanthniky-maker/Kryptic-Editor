@@ -373,7 +373,7 @@ fun KrypticEditorTopBar(
                     ) {
                         Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("AI Settings / Gemini API Key")
+                        Text("AI API Key Settings")
                     }
 
                     OutlinedButton(

@@ -32,7 +32,9 @@ object AiFfmpegMapper {
         val tempDir = File(context.cacheDir, "ai_render_${UUID.randomUUID().toString().take(8)}")
         tempDir.mkdirs()
         try {
-            val srtFile = if (plan.captions.isNotEmpty()) {
+            val supportsSubtitles = MediaProcessor.isFilterAvailable("subtitles") ||
+                MediaProcessor.isFilterAvailable("ass")
+            val srtFile = if (supportsSubtitles && plan.captions.isNotEmpty()) {
                 val target = File(tempDir, "captions.srt")
                 if (writeSrtFile(plan.captions, target)) target else null
             } else {
@@ -58,7 +60,8 @@ object AiFfmpegMapper {
                 srtFilePath = srtFile?.absolutePath,
                 backgroundMusicPath = backgroundMusicPath?.takeIf { File(it).exists() },
                 stripMetadata = stripMetadata,
-                outputPath = outputPath
+                outputPath = outputPath,
+                includeSubtitlesFilter = supportsSubtitles && srtFile != null
             )
 
             onProgress(0.66f, "Rendering with hardware H.264…")
@@ -88,7 +91,8 @@ object AiFfmpegMapper {
         srtFilePath: String? = null,
         backgroundMusicPath: String? = null,
         stripMetadata: Boolean = true,
-        outputPath: String
+        outputPath: String,
+        includeSubtitlesFilter: Boolean = true
     ): Array<String> {
         val clips = plan.clips.ifEmpty {
             listOf(AiClipPlan(startSec = 0.0, endSec = 5.0, cropCenterX = 0.5, speed = 1.0))
@@ -148,7 +152,7 @@ object AiFfmpegMapper {
 
         val postVideoFilters = mutableListOf<String>()
         buildColorPresetFilter(plan.colorPreset)?.let { postVideoFilters += it }
-        if (!srtFilePath.isNullOrBlank()) {
+        if (includeSubtitlesFilter && !srtFilePath.isNullOrBlank()) {
             val escaped = escapeFilterPath(srtFilePath)
             postVideoFilters += "subtitles='$escaped'"
         }
@@ -251,15 +255,16 @@ object AiFfmpegMapper {
     }
 
     /**
-     * LGPL-safe FFmpeg color grading filters (colorbalance, eq, hue).
+     * LGPL-safe built-in FFmpeg color grading filters (colorbalance, hue, curves)
+     * — intentionally avoids the GPL/missing 'eq' filter in ffmpeg-kit-full.
      */
     fun buildColorPresetFilter(colorPreset: String): String? = when (colorPreset.lowercase(Locale.US)) {
         "warm_vintage" ->
-            "colorbalance=rs=0.08:gs=0.03:bs=-0.09:rm=0.06:bm=-0.06,eq=contrast=1.06:saturation=0.92:brightness=0.02"
+            "colorbalance=rs=0.08:gs=0.03:bs=-0.09:rm=0.06:bm=-0.06,hue=s=0.92,curves=m='0/0.02 0.25/0.24 0.75/0.78 1/0.98'"
         "teal_orange" ->
-            "colorbalance=rs=-0.08:gs=0.02:bs=0.10:rh=0.10:gh=0.02:bh=-0.08,eq=contrast=1.12:saturation=1.15"
+            "colorbalance=rs=-0.08:gs=0.02:bs=0.10:rh=0.10:gh=0.02:bh=-0.08,hue=s=1.15,curves=m='0/0 0.25/0.22 0.75/0.79 1/1'"
         "bw_contrast" ->
-            "hue=s=0,eq=contrast=1.22:brightness=-0.02"
+            "hue=s=0,curves=m='0/0 0.25/0.18 0.75/0.84 1/1'"
         else -> null
     }
 

@@ -95,6 +95,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import android.util.Log
 import com.example.R
+import com.example.model.AiProvider
 import com.example.model.AspectRatioPreset
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
@@ -119,7 +120,7 @@ import com.example.ui.components.KrypticEditorTimeline
 import com.example.ui.components.KrypticEditorToolBottomRail
 import com.example.ui.components.KrypticEditorTopBar
 import com.example.ui.components.KrypticEditorViewport
-import com.example.ui.components.KrypticGeminiApiKeyDialog
+import com.example.ui.components.KrypticAiApiKeyDialog
 import com.example.ui.components.KrypticOpenSourceLicensesDialog
 import com.example.ui.components.KrypticTabHeader
 import com.example.ui.components.KrypticTimelineResizeHandle
@@ -252,8 +253,8 @@ fun EditorScreen(
     onDismissAiMagicSheet: () -> Unit = {},
     onOpenApiKeyDialog: () -> Unit = {},
     onDismissApiKeyDialog: () -> Unit = {},
-    onSaveGeminiApiKey: (String) -> Unit = {},
-    onClearGeminiApiKey: () -> Unit = {},
+    onSaveAiProviderConfig: (AiProvider, String?, String) -> Unit = { _, _, _ -> },
+    onClearAiProviderKey: (AiProvider) -> Unit = {},
     onPickAiBackgroundMusic: () -> Unit = {},
     onClearAiBackgroundMusic: () -> Unit = {},
     onStartAiMagicEdit: (String) -> Unit = {},
@@ -266,7 +267,7 @@ fun EditorScreen(
             savedDrafts = uiState.savedDrafts,
             draftThumbnails = draftThumbnails,
             isLoading = uiState.isLoadingMedia,
-            hasGeminiApiKey = uiState.hasGeminiApiKey,
+            hasActiveAiKey = uiState.aiProviderSettings.hasActiveKey,
             onOpenApiKeySettings = onOpenApiKeyDialog,
             onNewProject = { cfg ->
                 onSetPendingNewProjectConfig(cfg)
@@ -277,11 +278,10 @@ fun EditorScreen(
             modifier = modifier
         )
         if (uiState.showApiKeyDialog) {
-            KrypticGeminiApiKeyDialog(
-                hasSavedKey = uiState.hasGeminiApiKey,
-                savedKeyHint = uiState.geminiApiKeyHint,
-                onSaveKey = onSaveGeminiApiKey,
-                onClearKey = onClearGeminiApiKey,
+            KrypticAiApiKeyDialog(
+                settings = uiState.aiProviderSettings,
+                onSaveConfig = onSaveAiProviderConfig,
+                onClearKey = onClearAiProviderKey,
                 onDismiss = onDismissApiKeyDialog
             )
         }
@@ -1073,7 +1073,7 @@ fun EditorScreen(
             ?: project.clips.firstOrNull { !it.isImage }
         KrypticAiMagicBottomSheet(
             targetClipName = targetClip?.displayName,
-            hasSavedKey = uiState.hasGeminiApiKey,
+            providerSettings = uiState.aiProviderSettings,
             aiMusicName = uiState.aiMusicDisplayName,
             stripMetadata = uiState.exportSettings.stripMetadata,
             editState = uiState.aiMagicState,
@@ -1090,11 +1090,10 @@ fun EditorScreen(
     }
 
     if (uiState.showApiKeyDialog) {
-        KrypticGeminiApiKeyDialog(
-            hasSavedKey = uiState.hasGeminiApiKey,
-            savedKeyHint = uiState.geminiApiKeyHint,
-            onSaveKey = onSaveGeminiApiKey,
-            onClearKey = onClearGeminiApiKey,
+        KrypticAiApiKeyDialog(
+            settings = uiState.aiProviderSettings,
+            onSaveConfig = onSaveAiProviderConfig,
+            onClearKey = onClearAiProviderKey,
             onDismiss = onDismissApiKeyDialog
         )
     }
@@ -1294,7 +1293,7 @@ private fun EditorStudioHome(
     savedDrafts: List<EditorDraftSummary>,
     draftThumbnails: Map<String, Bitmap>,
     isLoading: Boolean,
-    hasGeminiApiKey: Boolean,
+    hasActiveAiKey: Boolean,
     onOpenApiKeySettings: () -> Unit,
     onNewProject: (NewProjectConfig) -> Unit,
     onOpenDraft: (String) -> Unit,
@@ -1325,8 +1324,8 @@ private fun EditorStudioHome(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Key,
-                            contentDescription = "AI Settings / Gemini API Key",
-                            tint = if (hasGeminiApiKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            contentDescription = "AI API Key Settings",
+                            tint = if (hasActiveAiKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     IconButton(

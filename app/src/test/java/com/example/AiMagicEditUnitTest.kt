@@ -2,12 +2,19 @@ package com.example
 
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
+import com.example.data.AiTimelineBuilder
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
+import com.example.data.MediaProcessor
 import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
+import com.example.model.AspectRatioPreset
+import com.example.model.EditorClip
+import com.example.model.EditorProject
+import com.example.model.EditorTextOverlay
+import com.example.model.EditorTrackType
 import com.example.model.FaceSample
 import com.example.model.TimeRangeSec
 import org.junit.Assert.assertEquals
@@ -252,5 +259,191 @@ class AiMagicEditUnitTest {
             "Model not found for key [REDACTED]",
             AiDirectorService.extractErrorMessage(errBody, redactKey = "SECRET123")
         )
+    }
+
+    @Test
+    fun buildCommand_avoidsMissingEqFilter_andRespectsSubtitleAvailabilityFlag() {
+        val plan = AiEditPlan(
+            clips = listOf(AiClipPlan(startSec = 0.0, endSec = 3.0, cropCenterX = 0.5, speed = 1.0)),
+            captions = listOf(AiCaptionPlan(0.0, 2.0, "Hello")),
+            aspectRatio = "9:16",
+            colorPreset = "warm_vintage",
+            musicVolume = 0.0
+        )
+
+        val argsNoSub = AiFfmpegMapper.buildCommand(
+            inputVideoPath = "/tmp/in.mp4",
+            inputWidth = 1920,
+            inputHeight = 1080,
+            inputHasAudio = true,
+            plan = plan,
+            srtFilePath = "/tmp/captions.srt",
+            includeSubtitlesFilter = false,
+            outputPath = "/tmp/out.mp4"
+        )
+        val joined = argsNoSub.joinToString(" ")
+
+        assertFalse("Must never emit missing 'eq=' filter", joined.contains("eq="))
+        assertFalse("Must omit subtitles filter when unavailable", joined.contains("subtitles="))
+        assertTrue(joined.contains("colorbalance="))
+        assertTrue(joined.contains("hue="))
+        assertTrue(joined.contains("curves="))
+
+        listOf("warm_vintage", "teal_orange", "bw_contrast").forEach { preset ->
+            val filter = AiFfmpegMapper.buildColorPresetFilter(preset)!!
+            assertFalse("Preset $preset must not use eq=", filter.contains("eq="))
+        }
+    }
+
+    @Test
+    fun mediaProcessor_extractsConciseError_andParsesAvailableFilters() {
+        val noisyLog = """
+            ffmpeg version 8.1.9 Copyright (c) FFmpeg developers
+            built with clang
+            Input #0, mov,mp4, from '/storage/clip.mp4':
+              Metadata:
+                major_brand     : isom
+                creation_time   : 2026-12-30T10:00:00.000000Z
+              Duration: 00:00:10.00, bitrate: 12000 kb/s
+              Stream #0:0(eng): Video: h264, yuv420p, 1920x1080
+            [AVFilterGraph @ 0x7a] No such filter: 'eq'
+            Error initializing complex filters.
+        """.trimIndent()
+
+        val concise = MediaProcessor.extractConciseError(noisyLog, exitCode = 1)
+        assertFalse("Should not include Input metadata header", concise.contains("Input #0"))
+        assertFalse("Should not include Stream metadata header", concise.contains("Stream #0"))
+        assertTrue(
+            "Expected concise filter error, got: $concise",
+            concise.contains("No such filter") || concise.contains("Error initializing")
+        )
+
+        val filtersText = """
+            Filters:
+              T.. = Timeline support
+              TSC colorbalance      V->V       Adjust color balance.
+              ... curves            V->V       Adjust components curves.
+              ..C hue               V->V       Adjust the hue and saturation.
+        """.trimIndent()
+        val parsed = MediaProcessor.parseAvailableFilters(filtersText)
+        assertTrue("colorbalance" in parsed)
+        assertTrue("curves" in parsed)
+        assertTrue("hue" in parsed)
+        assertFalse("eq" in parsed)
+    }
+
+    @Test
+    fun openCodeHelpers_buildRequestExtractContentAndSelectModel() {
+        val analysis = AiMediaAnalysis(
+            durationSec = 8.0,
+            width = 1080,
+            height = 1920,
+            hasAudio = true,
+            silenceRanges = emptyList(),
+            speechRanges = listOf(TimeRangeSec(0.0, 8.0)),
+            beatTimestampsSec = listOf(1.0, 2.0),
+            faceSamples = listOf(FaceSample(0.0, 0.5f))
+        )
+
+        val req = AiDirectorService.buildOpenCodeRequestJson(
+            modelId = "big-pickle",
+            userPrompt = "Make a punchy cut",
+            analysis = analysis,
+            hasBackgroundMusic = false
+        ).toString()
+
+        assertTrue(req.contains("\"model\":\"big-pickle\""))
+        assertTrue(req.contains("\"type\":\"json_object\""))
+        assertTrue(req.contains("\"messages\""))
+
+        val response = """
+            {
+              "choices": [{
+                "message": {
+                  "content": "{\"clips\":[{\"startSec\":0.0,\"endSec\":3.0,\"cropCenterX\":0.5,\"speed\":1.0}],\"captions\":[],\"aspectRatio\":\"1:1\",\"colorPreset\":\"bw_contrast\",\"musicVolume\":0.0}"
+                }
+              }]
+            }
+        """.trimIndent()
+        val content = AiDirectorService.extractOpenAiContentText(response)
+        assertTrue(content != null && content.contains("\"bw_contrast\""))
+
+        val modelsJson = """
+            {
+              "data": [
+                { "id": "other-model" },
+                { "id": "opencode/big-pickle" }
+              ]
+            }
+        """.trimIndent()
+        assertEquals("opencode/big-pickle", AiDirectorService.selectBestOpenCodeModel(modelsJson))
+    }
+
+    @Test
+    fun aiTimelineBuilder_populatesEditableCutsSubtitlesAndMusic() {
+        val sourceClip = EditorClip(
+            sourceUriString = "content://media/video/1",
+            cachePath = "/cache/video1.mp4",
+            displayName = "sample.mp4",
+            sourceDurationMs = 10_000L,
+            trimStartMs = 0L,
+            trimEndMs = 10_000L,
+            width = 1920,
+            height = 1080,
+            hasAudio = true
+        )
+        val baseProject = EditorProject(
+            title = "My Edit",
+            clips = listOf(sourceClip)
+        ).ensureTracksAndClamp()
+
+        val plan = AiEditPlan(
+            clips = listOf(
+                AiClipPlan(startSec = 0.0, endSec = 2.0, cropCenterX = 0.25, speed = 1.0),
+                AiClipPlan(startSec = 4.0, endSec = 8.0, cropCenterX = 0.75, speed = 2.0)
+            ),
+            captions = listOf(
+                AiCaptionPlan(startSec = 0.0, endSec = 1.5, text = "Hook line"),
+                AiCaptionPlan(startSec = 1.8, endSec = 3.5, text = "Payoff line")
+            ),
+            aspectRatio = "9:16",
+            colorPreset = "teal_orange",
+            musicVolume = 0.4
+        )
+
+        val updated = AiTimelineBuilder.applyPlanToProject(
+            baseProject = baseProject,
+            sourceClip = sourceClip,
+            plan = plan,
+            musicCachePath = "/cache/beat.mp3",
+            musicUriString = "content://media/audio/9",
+            musicDisplayName = "beat.mp3",
+            musicDurationMs = 15_000L
+        )
+
+        assertEquals(AspectRatioPreset.R_9_16, updated.aspectRatio)
+        assertEquals(2, updated.clips.size)
+        assertEquals(0L, updated.clips[0].trimStartMs)
+        assertEquals(2_000L, updated.clips[0].trimEndMs)
+        assertEquals(4_000L, updated.clips[1].trimStartMs)
+        assertEquals(8_000L, updated.clips[1].trimEndMs)
+        assertEquals(2.0f, updated.clips[1].speed, 0.001f)
+        assertEquals("Teal & Orange", updated.clips[0].colorGrade.presetName)
+        assertTrue(updated.clips[0].offsetXFraction > 0f)
+        assertTrue(updated.clips[1].offsetXFraction < 0f)
+        assertEquals(2_000L, updated.clips[1].timelineStartMs)
+
+        // Editable subtitle overlays on dedicated Sub track
+        assertEquals(2, updated.textOverlays.size)
+        assertTrue(updated.textOverlays.all { it.isSubtitle && it.trackId == EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID })
+        assertEquals("Hook line", updated.textOverlays[0].text)
+        assertEquals("Payoff line", updated.textOverlays[1].text)
+
+        // 2 linked video-audio cuts + 1 background music track
+        assertEquals(3, updated.audioTracks.size)
+        val musicTrack = updated.audioTracks.first { it.displayName == "beat.mp3" }
+        assertEquals(0.4f, musicTrack.volume, 0.01f)
+        assertTrue(updated.tracks.any { it.type == EditorTrackType.AUDIO && it.name == "Music" })
+        assertTrue(updated.tracks.any { it.type == EditorTrackType.TEXT && it.name == "Sub" })
     }
 }

@@ -12,8 +12,16 @@ import androidx.lifecycle.viewModelScope
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Build
+import android.os.IBinder
+import androidx.core.content.ContextCompat
 import com.example.data.AiDirectorService
 import com.example.data.AiFfmpegMapper
+import com.example.data.AiTimelineBuilder
 import com.example.data.AiVideoAnalyzer
 import com.example.data.ApiKeyManager
 import com.example.data.EditorExporter
@@ -21,9 +29,13 @@ import com.example.data.EditorStorage
 import com.example.data.MediaProcessor
 import com.example.data.SrtParser
 import com.example.model.AiMagicEditState
+import com.example.model.AiProvider
 import com.example.model.AspectRatioPreset
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
+import com.example.service.AiProcessingService
+import com.example.service.AiServiceJobState
+import com.example.service.AiServiceRequest
 import com.example.model.EditorColorGrade
 import com.example.model.EditorExportSettings
 import com.example.model.EditorExportState
@@ -83,13 +95,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var exportJob: Job? = null
     private var activeExportSessionId: Long? = null
 
-    private var aiMagicJob: Job? = null
-    private var activeAiSessionId: Long? = null
+    private var aiService: AiProcessingService? = null
+    private var aiServiceBound: Boolean = false
+    private var aiServiceObserverJob: Job? = null
+    private var pendingServiceRequest: AiServiceRequest? = null
     private var openAiSheetAfterKeySaved: Boolean = false
+
+    private val aiServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val svc = (binder as? AiProcessingService.LocalBinder)?.getService() ?: return
+            aiService = svc
+            aiServiceBound = true
+            observeAiServiceState(svc)
+            val queued = pendingServiceRequest
+            if (queued != null) {
+                pendingServiceRequest = null
+                svc.startAiJob(queued)
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            aiService = null
+            aiServiceBound = false
+            aiServiceObserverJob?.cancel()
+            aiServiceObserverJob = null
+        }
+    }
 
     init {
         refreshDrafts()
-        observeGeminiApiKey()
+        observeAiProviderSettings()
+        bindAiServiceIfNeeded(startForeground = false)
     }
 
     fun consumeEvent() {
@@ -3600,20 +3636,76 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             target
         }
 
-    // --- AI Magic Edit (BYOK Gemini + local sensors + LGPL FFmpeg) ---
+    // --- AI Magic Edit (BYOK Gemini / OpenCode + ForegroundService + Editable Timeline) ---
 
-    private fun observeGeminiApiKey() {
+    private fun observeAiProviderSettings() {
         val app = getApplication<Application>()
         viewModelScope.launch {
-            ApiKeyManager.observeHasApiKey(app).collect { hasKey ->
-                _uiState.update { it.copy(hasGeminiApiKey = hasKey) }
+            ApiKeyManager.observeSettings(app).collect { settings ->
+                _uiState.update { it.copy(aiProviderSettings = settings) }
             }
         }
-        viewModelScope.launch {
-            ApiKeyManager.observeApiKeyHint(app).collect { hint ->
-                _uiState.update { it.copy(geminiApiKeyHint = hint) }
+    }
+
+    private fun bindAiServiceIfNeeded(startForeground: Boolean) {
+        val app = getApplication<Application>()
+        val intent = Intent(app, AiProcessingService::class.java)
+        if (startForeground) {
+            runCatching {
+                ContextCompat.startForegroundService(app, intent)
+            }.onFailure {
+                runCatching { app.startService(intent) }
             }
         }
+        if (!aiServiceBound) {
+            runCatching {
+                aiServiceBound = app.bindService(intent, aiServiceConnection, Context.BIND_AUTO_CREATE)
+            }
+        }
+    }
+
+    private fun observeAiServiceState(svc: AiProcessingService) {
+        aiServiceObserverJob?.cancel()
+        aiServiceObserverJob = viewModelScope.launch {
+            svc.jobState.collect { svcState ->
+                when (svcState) {
+                    is AiServiceJobState.Idle -> {
+                        if (_uiState.value.aiMagicState is AiMagicEditState.Running) {
+                            _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
+                        }
+                    }
+                    is AiServiceJobState.Running -> {
+                        _uiState.update {
+                            it.copy(
+                                aiMagicState = AiMagicEditState.Running(
+                                    progress = svcState.progress,
+                                    stage = svcState.stage
+                                )
+                            )
+                        }
+                    }
+                    is AiServiceJobState.Failed -> {
+                        _uiState.update {
+                            it.copy(aiMagicState = AiMagicEditState.Failed(svcState.message))
+                        }
+                        svc.acknowledgeTerminalState()
+                    }
+                    is AiServiceJobState.Completed -> {
+                        applyCompletedAiPlan(svcState)
+                        svc.acknowledgeTerminalState()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        aiServiceObserverJob?.cancel()
+        if (aiServiceBound) {
+            runCatching { getApplication<Application>().unbindService(aiServiceConnection) }
+            aiServiceBound = false
+        }
+        super.onCleared()
     }
 
     fun openApiKeyDialog() {
@@ -3625,46 +3717,42 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showApiKeyDialog = false) }
     }
 
-    fun saveGeminiApiKey(rawKey: String) {
-        val cleaned = rawKey.trim()
-        if (cleaned.isEmpty()) {
-            emit(EditorEvent.ShowMessage("Please paste a valid Gemini API key."))
-            return
-        }
+    fun saveAiProviderConfig(provider: AiProvider, rawKey: String?, modelId: String) {
         viewModelScope.launch {
             val app = getApplication<Application>()
             runCatching {
-                ApiKeyManager.saveApiKey(app, cleaned)
+                val hasExisting = ApiKeyManager.hasApiKey(app, provider)
+                if (rawKey.isNullOrBlank() && !hasExisting) {
+                    error("Please paste your ${provider.displayName} API key.")
+                }
+                ApiKeyManager.saveProviderConfig(
+                    context = app,
+                    provider = provider,
+                    rawKey = rawKey,
+                    modelId = modelId
+                )
             }.onSuccess {
                 val shouldOpenSheet = openAiSheetAfterKeySaved
                 openAiSheetAfterKeySaved = false
                 _uiState.update {
                     it.copy(
-                        hasGeminiApiKey = true,
-                        geminiApiKeyHint = ApiKeyManager.buildMaskedHint(cleaned),
                         showApiKeyDialog = false,
                         showAiMagicSheet = if (shouldOpenSheet) true else it.showAiMagicSheet
                     )
                 }
-                emit(EditorEvent.ShowMessage("Gemini API key saved securely on-device."))
+                emit(EditorEvent.ShowMessage("${provider.displayName} settings saved securely on-device."))
             }.onFailure { err ->
-                emit(EditorEvent.ShowMessage(err.message ?: "Failed to save API key."))
+                emit(EditorEvent.ShowMessage(err.message ?: "Failed to save API settings."))
             }
         }
     }
 
-    fun clearGeminiApiKey() {
+    fun clearAiProviderKey(provider: AiProvider) {
         viewModelScope.launch {
             val app = getApplication<Application>()
-            runCatching { ApiKeyManager.clearApiKey(app) }
+            runCatching { ApiKeyManager.clearApiKey(app, provider) }
                 .onSuccess {
-                    _uiState.update {
-                        it.copy(
-                            hasGeminiApiKey = false,
-                            geminiApiKeyHint = null
-                        )
-                    }
-                    emit(EditorEvent.ShowMessage("Saved Gemini API key cleared."))
+                    emit(EditorEvent.ShowMessage("Saved ${provider.displayName} API key cleared."))
                 }
         }
     }
@@ -3677,20 +3765,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             val app = getApplication<Application>()
-            val hasKey = ApiKeyManager.hasApiKey(app)
+            val settings = ApiKeyManager.getSettings(app)
+            val hasKey = ApiKeyManager.hasApiKey(app, settings.selectedProvider)
             if (!hasKey) {
                 openAiSheetAfterKeySaved = true
                 _uiState.update {
                     it.copy(
-                        hasGeminiApiKey = false,
+                        aiProviderSettings = settings,
                         showApiKeyDialog = true
                     )
                 }
-                emit(EditorEvent.ShowMessage("Enter your free Gemini API key to enable AI Magic Edit."))
+                emit(EditorEvent.ShowMessage("Enter your ${settings.selectedProvider.displayName} API key to enable AI Magic Edit."))
             } else {
                 _uiState.update {
                     it.copy(
-                        hasGeminiApiKey = true,
+                        aiProviderSettings = settings,
                         showAiMagicSheet = true,
                         aiMagicState = if (it.aiMagicState is AiMagicEditState.Running) {
                             it.aiMagicState
@@ -3734,10 +3823,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelAiMagicEdit() {
-        aiMagicJob?.cancel()
-        aiMagicJob = null
-        MediaProcessor.cancelSession(activeAiSessionId)
-        activeAiSessionId = null
+        pendingServiceRequest = null
+        aiService?.cancelCurrentJob()
         _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
     }
 
@@ -3753,225 +3840,123 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        aiMagicJob?.cancel()
-        aiMagicJob = viewModelScope.launch {
+        viewModelScope.launch {
             val app = getApplication<Application>()
-            var tempMusicFile: File? = null
-            try {
-                val apiKey = ApiKeyManager.getApiKey(app)
-                if (apiKey.isNullOrBlank()) {
-                    openAiSheetAfterKeySaved = true
-                    _uiState.update {
-                        it.copy(
-                            showAiMagicSheet = false,
-                            showApiKeyDialog = true,
-                            aiMagicState = AiMagicEditState.Idle
-                        )
-                    }
-                    emit(EditorEvent.ShowMessage("Please enter your Gemini API key first."))
-                    return@launch
-                }
-
+            val settings = ApiKeyManager.getSettings(app)
+            val provider = settings.selectedProvider
+            val apiKey = ApiKeyManager.getApiKey(app, provider)
+            if (apiKey.isNullOrBlank()) {
+                openAiSheetAfterKeySaved = true
                 _uiState.update {
                     it.copy(
-                        isPlaying = false,
-                        aiMagicState = AiMagicEditState.Running(0.04f, "Preparing media…")
-                    )
-                }
-
-                val musicUriStr = _uiState.value.aiMusicUriString
-                if (!musicUriStr.isNullOrBlank()) {
-                    val musicName = _uiState.value.aiMusicDisplayName ?: "music.m4a"
-                    tempMusicFile = runCatching {
-                        copyAudioToCache(app, Uri.parse(musicUriStr), musicName)
-                    }.getOrNull()
-                }
-
-                val analysis = AiVideoAnalyzer.analyze(
-                    context = app,
-                    videoPath = targetClip.effectivePlaybackPath,
-                    durationMs = targetClip.sourceDurationMs,
-                    width = targetClip.width,
-                    height = targetClip.height,
-                    hasAudio = targetClip.hasAudio,
-                    musicPath = tempMusicFile?.absolutePath,
-                    onSessionCreated = { activeAiSessionId = it },
-                    onProgress = { pct, stage ->
-                        _uiState.update {
-                            it.copy(aiMagicState = AiMagicEditState.Running(pct, stage))
-                        }
-                    }
-                )
-
-                _uiState.update {
-                    it.copy(aiMagicState = AiMagicEditState.Running(0.60f, "Directing edit with Gemini…"))
-                }
-
-                val planResult = AiDirectorService.generateEditPlan(
-                    apiKey = apiKey,
-                    userPrompt = userPrompt,
-                    analysis = analysis,
-                    hasBackgroundMusic = tempMusicFile != null
-                )
-                val plan = planResult.getOrElse { err ->
-                    _uiState.update {
-                        it.copy(
-                            aiMagicState = AiMagicEditState.Failed(
-                                err.message ?: "Unable to generate AI edit plan."
-                            )
-                        )
-                    }
-                    return@launch
-                }
-
-                val outDir = File(app.cacheDir, "editor_clips").apply { mkdirs() }
-                val outFile = File(outDir, "ai_magic_${UUID.randomUUID().toString().take(8)}.mp4")
-
-                val renderRun = AiFfmpegMapper.render(
-                    context = app,
-                    inputVideoPath = targetClip.effectivePlaybackPath,
-                    inputWidth = targetClip.width,
-                    inputHeight = targetClip.height,
-                    inputHasAudio = targetClip.hasAudio,
-                    plan = plan,
-                    backgroundMusicPath = tempMusicFile?.absolutePath,
-                    beatTimestampsSec = analysis.beatTimestampsSec,
-                    videoDurationSec = analysis.durationSec,
-                    stripMetadata = _uiState.value.exportSettings.stripMetadata,
-                    outputPath = outFile.absolutePath,
-                    onSessionCreated = { activeAiSessionId = it },
-                    onProgress = { pct, stage ->
-                        _uiState.update {
-                            it.copy(aiMagicState = AiMagicEditState.Running(pct, stage))
-                        }
-                    }
-                )
-
-                if (renderRun.cancelled) {
-                    runCatching { outFile.delete() }
-                    _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
-                    return@launch
-                }
-
-                if (!renderRun.succeeded || !outFile.exists() || outFile.length() == 0L) {
-                    runCatching { outFile.delete() }
-                    _uiState.update {
-                        it.copy(
-                            aiMagicState = AiMagicEditState.Failed(
-                                renderRun.errorMessage ?: "AI render failed to produce a valid video."
-                            )
-                        )
-                    }
-                    return@launch
-                }
-
-                // Load AI-rendered video directly into the editor preview player (undoable!)
-                val metaError = StringBuilder()
-                val meta = readVideoMetadata(outFile.absolutePath, metaError)
-                val finalDurMs = (meta?.durationMs ?: 5_000L).coerceAtLeast(300L)
-                val finalW = (meta?.width ?: if (plan.aspectRatio == "16:9") 1920 else 1080).coerceAtLeast(240)
-                val finalH = (meta?.height ?: if (plan.aspectRatio == "9:16") 1920 else 1080).coerceAtLeast(240)
-                val finalHasAudio = meta?.hasAudio ?: (targetClip.hasAudio || tempMusicFile != null)
-                val finalFps = meta?.fps ?: 30f
-
-                val currentProject = _uiState.value.project ?: project
-                flushContinuousEditIfNeeded()
-                pushUndoSnapshot(currentProject)
-
-                val vTrackId = currentProject.videoTracks.firstOrNull()?.id ?: EditorClip.DEFAULT_VIDEO_TRACK_ID
-                val aTrackId = currentProject.audioTimelineTracks.firstOrNull()?.id ?: EditorAudioTrack.DEFAULT_AUDIO_TRACK_ID
-                val linkId = if (finalHasAudio) UUID.randomUUID().toString() else null
-                val outUriString = Uri.fromFile(outFile).toString()
-                val displayName = "AI_${targetClip.displayName.substringBeforeLast('.')}.mp4"
-
-                val newClip = EditorClip(
-                    trackId = vTrackId,
-                    timelineStartMs = 0L,
-                    sourceUriString = outUriString,
-                    cachePath = outFile.absolutePath,
-                    displayName = displayName,
-                    isImage = false,
-                    sourceDurationMs = finalDurMs,
-                    trimStartMs = 0L,
-                    trimEndMs = finalDurMs,
-                    width = finalW,
-                    height = finalH,
-                    fps = finalFps,
-                    hasAudio = finalHasAudio,
-                    linkGroupId = linkId,
-                    hasDetachedAudio = finalHasAudio
-                )
-                val newAudios = if (finalHasAudio && linkId != null) {
-                    listOf(
-                        EditorAudioTrack(
-                            trackId = aTrackId,
-                            sourceUriString = outUriString,
-                            cachePath = outFile.absolutePath,
-                            displayName = displayName,
-                            durationMs = finalDurMs,
-                            trimStartMs = 0L,
-                            trimEndMs = finalDurMs,
-                            startOffsetMs = 0L,
-                            volume = 1f,
-                            muted = false,
-                            linkGroupId = linkId
-                        )
-                    )
-                } else {
-                    emptyList()
-                }
-                val aspectPreset = when (plan.aspectRatio) {
-                    "9:16" -> AspectRatioPreset.R_9_16
-                    "16:9" -> AspectRatioPreset.R_16_9
-                    "1:1" -> AspectRatioPreset.R_1_1
-                    else -> currentProject.aspectRatio
-                }
-
-                val updatedProject = currentProject.copy(
-                    updatedAtMs = System.currentTimeMillis(),
-                    aspectRatio = aspectPreset,
-                    clips = listOf(newClip),
-                    audioTracks = newAudios,
-                    textOverlays = emptyList()
-                ).ensureTracksAndClamp()
-
-                _uiState.update {
-                    it.copy(
-                        project = updatedProject,
-                        activeClipId = newClip.id,
-                        activeAudioClipId = null,
-                        activeTextId = null,
-                        selectedTimelineKeys = setOf(timelineItemKey(EditorTrackType.VIDEO, newClip.id)),
-                        playheadMs = 0L,
-                        isPlaying = false,
-                        hasUnsavedChanges = true,
-                        canUndo = undoStack.isNotEmpty(),
-                        canRedo = redoStack.isNotEmpty(),
                         showAiMagicSheet = false,
+                        showApiKeyDialog = true,
                         aiMagicState = AiMagicEditState.Idle
                     )
                 }
+                emit(EditorEvent.ShowMessage("Please enter your ${provider.displayName} API key first."))
+                return@launch
+            }
 
-                loadClipVisuals(newClip)
-                newAudios.forEach { aud ->
-                    loadAudioWaveform(aud.id, aud.effectivePlaybackPath, aud.durationMs)
+            _uiState.update {
+                it.copy(
+                    isPlaying = false,
+                    aiMagicState = AiMagicEditState.Running(0.03f, "Starting AI background service…")
+                )
+            }
+
+            var musicCachePath: String? = null
+            var musicDurMs = 0L
+            val musicUriStr = _uiState.value.aiMusicUriString
+            val musicName = _uiState.value.aiMusicDisplayName
+            if (!musicUriStr.isNullOrBlank()) {
+                runCatching {
+                    val copied = copyAudioToCache(app, Uri.parse(musicUriStr), musicName ?: "music.m4a")
+                    musicCachePath = copied.absolutePath
+                    musicDurMs = readAudioDurationMs(copied.absolutePath).coerceAtLeast(400L)
                 }
-                emit(EditorEvent.ShowMessage("AI Magic Edit loaded (${plan.clips.size} cuts · ${plan.aspectRatio})."))
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                _uiState.update { it.copy(aiMagicState = AiMagicEditState.Idle) }
-            } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        aiMagicState = AiMagicEditState.Failed(
-                            t.message ?: "AI Magic Edit encountered an unexpected error."
-                        )
-                    )
-                }
-            } finally {
-                activeAiSessionId = null
-                tempMusicFile?.let { runCatching { it.delete() } }
+            }
+
+            val req = AiServiceRequest(
+                provider = provider,
+                apiKey = apiKey,
+                modelId = settings.modelIdFor(provider),
+                userPrompt = userPrompt,
+                targetClipId = targetClip.id,
+                videoPath = targetClip.effectivePlaybackPath,
+                durationMs = targetClip.sourceDurationMs,
+                width = targetClip.width,
+                height = targetClip.height,
+                hasAudio = targetClip.hasAudio,
+                musicCachePath = musicCachePath,
+                musicUriString = musicUriStr,
+                musicDisplayName = musicName,
+                musicDurationMs = musicDurMs
+            )
+
+            val svc = aiService
+            if (svc != null && aiServiceBound) {
+                bindAiServiceIfNeeded(startForeground = true)
+                svc.startAiJob(req)
+            } else {
+                pendingServiceRequest = req
+                bindAiServiceIfNeeded(startForeground = true)
             }
         }
+    }
+
+    private fun applyCompletedAiPlan(result: AiServiceJobState.Completed) {
+        val currentProject = _uiState.value.project ?: return
+        val sourceClip = currentProject.clips.firstOrNull { it.id == result.targetClipId }
+            ?: currentProject.clips.firstOrNull { !it.isImage }
+            ?: return
+
+        flushContinuousEditIfNeeded()
+        pushUndoSnapshot(currentProject)
+
+        val updatedProject = AiTimelineBuilder.applyPlanToProject(
+            baseProject = currentProject,
+            sourceClip = sourceClip,
+            plan = result.plan,
+            beatTimestampsSec = result.analysis.beatTimestampsSec,
+            musicCachePath = result.musicCachePath,
+            musicUriString = result.musicUriString,
+            musicDisplayName = result.musicDisplayName,
+            musicDurationMs = result.musicDurationMs
+        )
+
+        val firstCutId = updatedProject.clips.firstOrNull()?.id
+        _uiState.update {
+            it.copy(
+                project = updatedProject,
+                activeClipId = firstCutId,
+                activeAudioClipId = null,
+                activeTextId = null,
+                selectedTimelineKeys = firstCutId?.let { id ->
+                    setOf(timelineItemKey(EditorTrackType.VIDEO, id))
+                } ?: emptySet(),
+                playheadMs = 0L,
+                isPlaying = false,
+                hasUnsavedChanges = true,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
+                showAiMagicSheet = false,
+                aiMagicState = AiMagicEditState.Idle
+            )
+        }
+
+        updatedProject.clips.forEach { clip -> loadClipVisuals(clip) }
+        updatedProject.audioTracks.forEach { aud ->
+            loadAudioWaveform(aud.id, aud.effectivePlaybackPath, aud.durationMs)
+        }
+
+        val cutCount = updatedProject.clips.size
+        val subCount = updatedProject.textOverlays.size
+        emit(
+            EditorEvent.ShowMessage(
+                "Applied $cutCount editable cuts & $subCount captions (${result.plan.aspectRatio})."
+            )
+        )
     }
 
     companion object {

@@ -2,6 +2,66 @@ package com.example.model
 
 import kotlinx.serialization.Serializable
 
+enum class AiProvider(
+    val id: String,
+    val displayName: String,
+    val defaultModelId: String,
+    val keyPortalUrl: String,
+    val keyPortalLabel: String,
+    val keyPlaceholder: String
+) {
+    GEMINI(
+        id = "gemini",
+        displayName = "Google Gemini",
+        defaultModelId = "gemini-3.1-flash-lite",
+        keyPortalUrl = "https://aistudio.google.com/apikey",
+        keyPortalLabel = "Get free key at aistudio.google.com/apikey",
+        keyPlaceholder = "AIza…"
+    ),
+    OPENCODE(
+        id = "opencode",
+        displayName = "OpenCode",
+        defaultModelId = "opencode/big-pickle",
+        keyPortalUrl = "https://opencode.ai/auth",
+        keyPortalLabel = "Get key at opencode.ai/auth",
+        keyPlaceholder = "oc_… or sk-…"
+    );
+
+    companion object {
+        fun fromId(id: String?): AiProvider =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: GEMINI
+    }
+}
+
+data class AiProviderSettings(
+    val selectedProvider: AiProvider = AiProvider.GEMINI,
+    val hasGeminiKey: Boolean = false,
+    val geminiKeyHint: String? = null,
+    val geminiModelId: String = AiProvider.GEMINI.defaultModelId,
+    val hasOpenCodeKey: Boolean = false,
+    val openCodeKeyHint: String? = null,
+    val openCodeModelId: String = AiProvider.OPENCODE.defaultModelId
+) {
+    fun hasKeyFor(provider: AiProvider): Boolean = when (provider) {
+        AiProvider.GEMINI -> hasGeminiKey
+        AiProvider.OPENCODE -> hasOpenCodeKey
+    }
+
+    fun hintFor(provider: AiProvider): String? = when (provider) {
+        AiProvider.GEMINI -> geminiKeyHint
+        AiProvider.OPENCODE -> openCodeKeyHint
+    }
+
+    fun modelIdFor(provider: AiProvider): String = when (provider) {
+        AiProvider.GEMINI -> geminiModelId.ifBlank { AiProvider.GEMINI.defaultModelId }
+        AiProvider.OPENCODE -> openCodeModelId.ifBlank { AiProvider.OPENCODE.defaultModelId }
+    }
+
+    val hasActiveKey: Boolean get() = hasKeyFor(selectedProvider)
+    val activeKeyHint: String? get() = hintFor(selectedProvider)
+    val activeModelId: String get() = modelIdFor(selectedProvider)
+}
+
 @Serializable
 data class AiClipPlan(
     val startSec: Double,
@@ -68,6 +128,6 @@ enum class AiMagicPreset(
 sealed interface AiMagicEditState {
     data object Idle : AiMagicEditState
     data class Running(val progress: Float, val stage: String) : AiMagicEditState
-    data class Completed(val outputPath: String, val plan: AiEditPlan) : AiMagicEditState
+    data class Completed(val plan: AiEditPlan) : AiMagicEditState
     data class Failed(val message: String) : AiMagicEditState
 }

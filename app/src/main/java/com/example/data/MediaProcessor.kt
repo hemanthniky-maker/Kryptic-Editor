@@ -17,12 +17,104 @@ object MediaProcessor {
 
     private var engineInitFailure: Throwable? = null
 
+    @Volatile
+    private var cachedFilters: Set<String>? = null
+
     data class FfmpegRunResult(
         val succeeded: Boolean,
         val cancelled: Boolean,
         val logs: String,
         val errorMessage: String? = null
     )
+
+    /**
+     * Checks at runtime whether a given FFmpeg filter (e.g., "subtitles", "ass", "curves")
+     * is compiled into the bundled FFmpegKit native binary.
+     */
+    fun isFilterAvailable(filterName: String): Boolean {
+        val normalized = filterName.trim().lowercase()
+        if (normalized.isEmpty()) return false
+        val known = cachedFilters ?: synchronized(initLock) {
+            cachedFilters ?: runCatching {
+                ensureEngineInitialized()
+                val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-filters"))
+                val parsed = parseAvailableFilters(session.allLogsAsString.orEmpty())
+                cachedFilters = parsed
+                parsed
+            }.getOrDefault(emptySet())
+        }
+        return normalized in known
+    }
+
+    internal fun parseAvailableFilters(filtersOutput: String): Set<String> {
+        val regex = Regex("""^\s*[T.][S.][C.]\s+([a-zA-Z0-9_]+)\s+""")
+        return filtersOutput.lineSequence()
+            .mapNotNull { line -> regex.find(line)?.groupValues?.get(1)?.lowercase() }
+            .toSet()
+    }
+
+    /**
+     * Extracts a single concise, user-friendly error line from FFmpeg logs,
+     * stripping verbose version banners and stream metadata dumps.
+     */
+    fun extractConciseError(logs: String, exitCode: Int? = null): String {
+        val lines = logs.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+
+        val skipPrefixes = listOf(
+            "Input #",
+            "Output #",
+            "Stream #",
+            "Metadata:",
+            "Duration:",
+            "libav",
+            "built with",
+            "configuration:",
+            "ffmpeg version",
+            "Press [q]",
+            "Stream mapping:",
+            "encoder",
+            "handler_name",
+            "vendor_id",
+            "major_brand",
+            "minor_version",
+            "compatible_brands",
+            "creation_time",
+            "com.android",
+            "frame=",
+            "size="
+        )
+        val priorityKeywords = listOf(
+            "no such filter",
+            "avfiltergraph",
+            "error initializing",
+            "error opening",
+            "error setting",
+            "invalid argument",
+            "invalid data",
+            "cannot ",
+            "could not ",
+            "failed",
+            "conversion failed",
+            "permission denied",
+            "no such file"
+        )
+
+        val prioritized = lines.lastOrNull { line ->
+            val lower = line.lowercase()
+            priorityKeywords.any { lower.contains(it) } &&
+                skipPrefixes.none { lower.startsWith(it.lowercase()) }
+        }
+        val fallbackLine = lines.lastOrNull { line ->
+            val lower = line.lowercase()
+            skipPrefixes.none { lower.startsWith(it.lowercase()) }
+        }
+
+        val chosen = (prioritized ?: fallbackLine)?.take(180)
+        return chosen ?: "FFmpeg failed (code ${exitCode ?: -1})."
+    }
 
     /**
      * Loads native FFmpeg/FFmpegKit libraries in dependency order on a single
@@ -96,21 +188,12 @@ object MediaProcessor {
                             cancelled = true,
                             logs = fullLogs
                         )
-                        else -> {
-                            val tail = fullLogs
-                                .lines()
-                                .takeLast(10)
-                                .joinToString("\n")
-                                .trim()
-                            FfmpegRunResult(
-                                succeeded = false,
-                                cancelled = false,
-                                logs = fullLogs,
-                                errorMessage = tail.ifBlank {
-                                    "FFmpeg command failed (code ${rc?.value ?: -1})."
-                                }
-                            )
-                        }
+                        else -> FfmpegRunResult(
+                            succeeded = false,
+                            cancelled = false,
+                            logs = fullLogs,
+                            errorMessage = extractConciseError(fullLogs, rc?.value)
+                        )
                     }
                     if (continuation.isActive) {
                         continuation.resume(result)

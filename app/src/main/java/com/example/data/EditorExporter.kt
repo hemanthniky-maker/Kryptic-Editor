@@ -507,16 +507,14 @@ object EditorExporter {
                     ReturnCode.isSuccess(rc) -> AttemptResult(succeeded = true, cancelled = false)
                     ReturnCode.isCancel(rc) -> AttemptResult(succeeded = false, cancelled = true)
                     else -> {
-                        val tail = finished.allLogsAsString
-                            ?.lines()
-                            ?.takeLast(8)
-                            ?.joinToString("\n")
-                            ?.trim()
-                            .orEmpty()
+                        val concise = MediaProcessor.extractConciseError(
+                            finished.allLogsAsString.orEmpty(),
+                            rc?.value
+                        )
                         AttemptResult(
                             succeeded = false,
                             cancelled = false,
-                            errorMessage = tail.ifBlank { "Export failed (code ${rc?.value ?: -1})." }
+                            errorMessage = concise
                         )
                     }
                 }
@@ -597,11 +595,17 @@ object EditorExporter {
             val netSaturation = (g.saturation * (1f + avgHslSat * 0.45f)).coerceIn(0f, 2.5f)
             val netGamma = (1f + g.highlights * 0.25f - g.shadows * 0.25f).coerceIn(0.45f, 2.2f)
 
-            if (abs(netBrightness) > 0.005f || abs(netContrast - 1f) > 0.005f || abs(netSaturation - 1f) > 0.005f || abs(netGamma - 1f) > 0.01f) {
-                steps += "eq=brightness=${fmtFloat(netBrightness)}" +
-                    ":contrast=${fmtFloat(netContrast)}" +
-                    ":saturation=${fmtFloat(netSaturation)}" +
-                    ":gamma=${fmtFloat(netGamma)}"
+            if (abs(netBrightness) > 0.005f || abs(netContrast - 1f) > 0.005f || abs(netGamma - 1f) > 0.01f) {
+                val invGamma = 1.0 / netGamma.toDouble().coerceIn(0.45, 2.2)
+                val curvePoints = listOf(0.0, 0.25, 0.5, 0.75, 1.0).joinToString(" ") { x ->
+                    val lin = ((x - 0.5) * netContrast + 0.5 + netBrightness).coerceIn(0.0, 1.0)
+                    val y = Math.pow(lin, invGamma).coerceIn(0.0, 1.0)
+                    String.format(Locale.US, "%.2f/%.3f", x, y)
+                }
+                steps += "curves=m='$curvePoints'"
+            }
+            if (abs(netSaturation - 1f) > 0.005f || abs(avgHueDeg) > 0.5f) {
+                steps += "hue=h=${fmtFloat(avgHueDeg)}:s=${fmtFloat(netSaturation)}"
             }
             if (abs(g.warmth) > 0.01f || abs(g.tint) > 0.01f) {
                 val w = g.warmth.coerceIn(-1f, 1f)
@@ -610,9 +614,6 @@ object EditorExporter {
                 val gs = fmtFloat((-t * 0.18f).coerceIn(-0.45f, 0.45f))
                 val bs = fmtFloat((-w * 0.22f + t * 0.08f).coerceIn(-0.45f, 0.45f))
                 steps += "colorbalance=rs=$rs:gs=$gs:bs=$bs"
-            }
-            if (abs(avgHueDeg) > 0.5f) {
-                steps += "hue=h=${fmtFloat(avgHueDeg)}"
             }
             if (g.sharpen > 0.01f) {
                 val amt = fmtFloat((g.sharpen * 1.4f).coerceIn(0.1f, 1.5f))

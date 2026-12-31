@@ -4,6 +4,7 @@ import com.example.model.AiCaptionPlan
 import com.example.model.AiClipPlan
 import com.example.model.AiEditPlan
 import com.example.model.AiMediaAnalysis
+import com.example.model.AiProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,8 +29,11 @@ import java.util.concurrent.TimeUnit
 
 object AiDirectorService {
 
-    private const val BASE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-    private val PREFERRED_MODEL_IDS = listOf(
+    private const val GEMINI_BASE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    private const val OPENCODE_CHAT_URL = "https://opencode.ai/zen/v1/chat/completions"
+    private const val OPENCODE_MODELS_URL = "https://opencode.ai/zen/v1/models"
+
+    private val PREFERRED_GEMINI_MODELS = listOf(
         "gemini-3.1-flash-lite",
         "gemini-2.5-flash-lite",
         "gemini-2.5-flash"
@@ -54,60 +58,131 @@ object AiDirectorService {
     }
 
     suspend fun generateEditPlan(
+        provider: AiProvider = AiProvider.GEMINI,
         apiKey: String,
+        modelId: String? = null,
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
     ): Result<AiEditPlan> = withContext(Dispatchers.IO) {
         val cleanedKey = apiKey.trim()
         if (cleanedKey.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("Please enter your Gemini API key in AI Settings first."))
+            return@withContext Result.failure(
+                IllegalArgumentException("Please enter your ${provider.displayName} API key in AI API Key Settings first.")
+            )
         }
 
+        when (provider) {
+            AiProvider.GEMINI -> generateWithGemini(cleanedKey, modelId, userPrompt, analysis, hasBackgroundMusic)
+            AiProvider.OPENCODE -> generateWithOpenCode(cleanedKey, modelId, userPrompt, analysis, hasBackgroundMusic)
+        }
+    }
+
+    private fun generateWithGemini(
+        apiKey: String,
+        customModelId: String?,
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean
+    ): Result<AiEditPlan> = runCatching {
         val requestPayload = buildRequestJson(
             userPrompt = userPrompt,
             analysis = analysis,
             hasBackgroundMusic = hasBackgroundMusic
         ).toString()
 
-        runCatching {
-            val triedModels = mutableSetOf<String>()
-            var lastNotFoundMessage: String? = null
+        val candidates = buildList {
+            customModelId?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            PREFERRED_GEMINI_MODELS.forEach { if (it !in this) add(it) }
+        }
 
-            for (modelId in PREFERRED_MODEL_IDS) {
-                triedModels += modelId
-                val attempt = callGenerateContent(modelId, cleanedKey, requestPayload)
-                if (attempt.succeeded) {
-                    return@runCatching parseAndSanitizePlan(
-                        rawPlanJson = attempt.candidateText!!,
-                        videoDurationSec = analysis.durationSec,
-                        hasBackgroundMusic = hasBackgroundMusic
-                    )
-                }
-                if (attempt.httpCode != 404) {
-                    throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
-                }
-                lastNotFoundMessage = attempt.errorMessage
+        val triedModels = mutableSetOf<String>()
+        var lastNotFoundMessage: String? = null
+
+        for (modelId in candidates) {
+            triedModels += modelId
+            val attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
+            if (attempt.succeeded) {
+                return@runCatching parseAndSanitizePlan(
+                    rawPlanJson = attempt.candidateText!!,
+                    videoDurationSec = analysis.durationSec,
+                    hasBackgroundMusic = hasBackgroundMusic
+                )
             }
-
-            // If all preferred model IDs returned 404, query ListModels for this key's authorized model
-            val discovered = discoverAvailableModel(cleanedKey, exclude = triedModels)
-            if (discovered != null) {
-                val attempt = callGenerateContent(discovered, cleanedKey, requestPayload)
-                if (attempt.succeeded) {
-                    return@runCatching parseAndSanitizePlan(
-                        rawPlanJson = attempt.candidateText!!,
-                        videoDurationSec = analysis.durationSec,
-                        hasBackgroundMusic = hasBackgroundMusic
-                    )
-                }
+            if (attempt.httpCode != 404) {
                 throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
             }
-
-            throw IOException(
-                lastNotFoundMessage ?: "No compatible Gemini Flash model was found for this API key (HTTP 404)."
-            )
+            lastNotFoundMessage = attempt.errorMessage
         }
+
+        val discovered = discoverAvailableGeminiModel(apiKey, exclude = triedModels)
+        if (discovered != null) {
+            val attempt = callGeminiGenerateContent(discovered, apiKey, requestPayload)
+            if (attempt.succeeded) {
+                return@runCatching parseAndSanitizePlan(
+                    rawPlanJson = attempt.candidateText!!,
+                    videoDurationSec = analysis.durationSec,
+                    hasBackgroundMusic = hasBackgroundMusic
+                )
+            }
+            throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
+        }
+
+        throw IOException(
+            lastNotFoundMessage ?: "No compatible Gemini Flash model was found for this API key (HTTP 404)."
+        )
+    }
+
+    private fun generateWithOpenCode(
+        apiKey: String,
+        customModelId: String?,
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean
+    ): Result<AiEditPlan> = runCatching {
+        val requested = customModelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AiProvider.OPENCODE.defaultModelId
+        val normalizedCandidates = buildList {
+            val stripped = requested.removePrefix("opencode/")
+            if (stripped.isNotBlank()) add(stripped)
+            if (requested !in this) add(requested)
+        }
+
+        val triedModels = mutableSetOf<String>()
+        var lastError: String? = null
+
+        for (modelId in normalizedCandidates) {
+            triedModels += modelId
+            val attempt = callOpenCodeChat(modelId, apiKey, userPrompt, analysis, hasBackgroundMusic)
+            if (attempt.succeeded) {
+                return@runCatching parseAndSanitizePlan(
+                    rawPlanJson = attempt.candidateText!!,
+                    videoDurationSec = analysis.durationSec,
+                    hasBackgroundMusic = hasBackgroundMusic
+                )
+            }
+            if (attempt.httpCode != 404 && attempt.httpCode != 400) {
+                throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
+            }
+            lastError = attempt.errorMessage
+        }
+
+        val discovered = discoverAvailableOpenCodeModel(apiKey, exclude = triedModels)
+        if (discovered != null) {
+            val attempt = callOpenCodeChat(discovered, apiKey, userPrompt, analysis, hasBackgroundMusic)
+            if (attempt.succeeded) {
+                return@runCatching parseAndSanitizePlan(
+                    rawPlanJson = attempt.candidateText!!,
+                    videoDurationSec = analysis.durationSec,
+                    hasBackgroundMusic = hasBackgroundMusic
+                )
+            }
+            throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
+        }
+
+        throw IOException(
+            lastError ?: "OpenCode model '$requested' not found. Update Model ID in AI API Key Settings."
+        )
     }
 
     private data class GenerateAttempt(
@@ -117,13 +192,13 @@ object AiDirectorService {
         val errorMessage: String? = null
     )
 
-    private fun callGenerateContent(
+    private fun callGeminiGenerateContent(
         modelId: String,
         apiKey: String,
         requestPayload: String
     ): GenerateAttempt {
         val request = Request.Builder()
-            .url("$BASE_MODELS_URL/$modelId:generateContent")
+            .url("$GEMINI_BASE_MODELS_URL/$modelId:generateContent")
             .header("Content-Type", "application/json")
             .header("x-goog-api-key", apiKey)
             .post(requestPayload.toRequestBody(jsonMediaType))
@@ -134,38 +209,69 @@ object AiDirectorService {
             if (!response.isSuccessful) {
                 val detail = extractErrorMessage(bodyString, apiKey)
                 val friendly = when (response.code) {
-                    400 -> detail?.let { "Gemini rejected the request: $it" }
-                        ?: "Gemini rejected the request. Check your prompt or API key format."
-                    401, 403 -> "Invalid or unauthorized Gemini API key. Update it in AI Settings."
+                    400 -> detail?.let { "Gemini rejected request: $it" }
+                        ?: "Gemini rejected the request. Check your prompt or API key."
+                    401, 403 -> "Invalid or unauthorized Gemini API key. Check AI API Key Settings."
                     404 -> detail?.let { "Model '$modelId' unavailable (HTTP 404): $it" }
                         ?: "Model '$modelId' not found (HTTP 404)."
                     429 -> "Gemini rate limit reached. Wait a moment and try again."
                     else -> detail?.let { "Gemini API error (HTTP ${response.code}): $it" }
                         ?: "Gemini API error (HTTP ${response.code})."
                 }
-                return GenerateAttempt(
-                    succeeded = false,
-                    httpCode = response.code,
-                    errorMessage = friendly
-                )
+                return GenerateAttempt(false, response.code, errorMessage = friendly)
             }
             val candidateText = extractCandidateText(bodyString)
-                ?: return GenerateAttempt(
-                    succeeded = false,
-                    httpCode = 200,
-                    errorMessage = "Gemini returned an empty edit plan."
-                )
-            GenerateAttempt(
-                succeeded = true,
-                httpCode = 200,
-                candidateText = candidateText
-            )
+                ?: return GenerateAttempt(false, 200, errorMessage = "Gemini returned an empty edit plan.")
+            GenerateAttempt(true, 200, candidateText = candidateText)
         }
     }
 
-    private fun discoverAvailableModel(apiKey: String, exclude: Set<String>): String? = runCatching {
+    private fun callOpenCodeChat(
+        modelId: String,
+        apiKey: String,
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean
+    ): GenerateAttempt {
+        val payload = buildOpenCodeRequestJson(
+            modelId = modelId,
+            userPrompt = userPrompt,
+            analysis = analysis,
+            hasBackgroundMusic = hasBackgroundMusic
+        ).toString()
+
         val request = Request.Builder()
-            .url(BASE_MODELS_URL)
+            .url(OPENCODE_CHAT_URL)
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer $apiKey")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        return httpClient.newCall(request).execute().use { response ->
+            val bodyString = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = extractErrorMessage(bodyString, apiKey)
+                val friendly = when (response.code) {
+                    400 -> detail?.let { "OpenCode rejected request: $it" }
+                        ?: "OpenCode rejected the request. Check your Model ID."
+                    401, 403 -> "Invalid or unauthorized OpenCode API key. Check AI API Key Settings."
+                    404 -> detail?.let { "OpenCode model '$modelId' unavailable (HTTP 404): $it" }
+                        ?: "OpenCode model '$modelId' not found (HTTP 404)."
+                    429 -> "OpenCode rate limit reached. Wait a moment and try again."
+                    else -> detail?.let { "OpenCode API error (HTTP ${response.code}): $it" }
+                        ?: "OpenCode API error (HTTP ${response.code})."
+                }
+                return GenerateAttempt(false, response.code, errorMessage = friendly)
+            }
+            val contentText = extractOpenAiContentText(bodyString)
+                ?: return GenerateAttempt(false, 200, errorMessage = "OpenCode returned an empty edit plan.")
+            GenerateAttempt(true, 200, candidateText = contentText)
+        }
+    }
+
+    private fun discoverAvailableGeminiModel(apiKey: String, exclude: Set<String>): String? = runCatching {
+        val request = Request.Builder()
+            .url(GEMINI_BASE_MODELS_URL)
             .header("x-goog-api-key", apiKey)
             .get()
             .build()
@@ -175,6 +281,30 @@ object AiDirectorService {
             selectBestAvailableModel(body, exclude)
         }
     }.getOrNull()
+
+    private fun discoverAvailableOpenCodeModel(apiKey: String, exclude: Set<String>): String? = runCatching {
+        val request = Request.Builder()
+            .url(OPENCODE_MODELS_URL)
+            .header("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val body = response.body?.string().orEmpty()
+            selectBestOpenCodeModel(body, exclude)
+        }
+    }.getOrNull()
+
+    internal fun selectBestOpenCodeModel(modelsBody: String, exclude: Set<String> = emptySet()): String? =
+        runCatching {
+            val data = jsonCodec.parseToJsonElement(modelsBody)
+                .jsonObject["data"]?.jsonArray ?: return@runCatching null
+            val ids = data.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }
+                .filter { it !in exclude && it.isNotBlank() }
+            ids.firstOrNull { it.contains("big-pickle", ignoreCase = true) }
+                ?: ids.firstOrNull { it.contains("free", ignoreCase = true) }
+                ?: ids.firstOrNull()
+        }.getOrNull()
 
     internal fun selectBestAvailableModel(listModelsBody: String, exclude: Set<String> = emptySet()): String? =
         runCatching {
@@ -204,55 +334,56 @@ object AiDirectorService {
         }.getOrNull()
 
     internal fun extractErrorMessage(responseBody: String, redactKey: String = ""): String? = runCatching {
-        val raw = jsonCodec.parseToJsonElement(responseBody)
-            .jsonObject["error"]?.jsonObject
-            ?.get("message")?.jsonPrimitive?.contentOrNull
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: return@runCatching null
-        val sanitized = if (redactKey.isNotBlank()) raw.replace(redactKey, "[REDACTED]") else raw
+        val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
+        val raw = root["error"]?.let { errElem ->
+            if (errElem is JsonObject) {
+                errElem["message"]?.jsonPrimitive?.contentOrNull
+            } else {
+                errElem.jsonPrimitive.contentOrNull
+            }
+        } ?: root["message"]?.jsonPrimitive?.contentOrNull
+        val cleaned = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return@runCatching null
+        val sanitized = if (redactKey.isNotBlank()) cleaned.replace(redactKey, "[REDACTED]") else cleaned
         sanitized.take(200)
     }.getOrNull()
+
+    fun buildOpenCodeRequestJson(
+        modelId: String,
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean
+    ): JsonObject {
+        val systemText = buildSystemPrompt(analysis.durationSec) + "\n" +
+            "Output ONLY raw JSON (no markdown fences) matching this exact structure:\n" +
+            """{"clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0}],"captions":[{"startSec":0.0,"endSec":2.0,"text":"Caption"}],"aspectRatio":"9:16","colorPreset":"teal_orange","musicVolume":0.25}"""
+        val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic)
+
+        return buildJsonObject {
+            put("model", modelId)
+            put("temperature", 0.35)
+            putJsonObject("response_format") {
+                put("type", "json_object")
+            }
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "system")
+                    put("content", systemText)
+                })
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", userText)
+                })
+            })
+        }
+    }
 
     fun buildRequestJson(
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean
     ): JsonObject {
-        val systemText = buildString {
-            appendLine("You are an expert mobile video editor AI director for Kryptic Editor.")
-            appendLine("Return ONLY a valid JSON object matching the required response schema.")
-            appendLine("Rules:")
-            appendLine("1. All clip startSec/endSec must stay strictly within [0.0, ${fmt2(analysis.durationSec)}], with endSec - startSec >= 0.35.")
-            appendLine("2. Set cropCenterX between 0.0 (left) and 1.0 (right) using the provided face X coordinates so the subject stays framed.")
-            appendLine("3. Keep speed between 0.5 and 2.5 (default 1.0).")
-            appendLine("4. Align cuts tightly to speech ranges (removing silence dead air) or music beats when requested.")
-            appendLine("5. Caption startSec/endSec refer to the FINAL concatenated output timeline starting at 0.0.")
-            appendLine("6. Choose aspectRatio strictly from: 9:16, 16:9, 1:1.")
-            appendLine("7. Choose colorPreset strictly from: warm_vintage, teal_orange, bw_contrast, none.")
-            appendLine("8. Set musicVolume between 0.0 and 1.0 (0.0 if no background music is attached).")
-        }
-
-        val silenceJson = analysis.silenceRanges.take(60).joinToString(", ") {
-            "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
-        }
-        val speechJson = analysis.speechRanges.take(60).joinToString(", ") {
-            "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
-        }
-        val beatsJson = analysis.beatTimestampsSec.take(80).joinToString(", ") { fmt2(it) }
-        val facesJson = analysis.faceSamples.take(60).joinToString(", ") {
-            "${fmt2(it.timeSec)}s:${fmt2(it.centerX.toDouble())}"
-        }
-
-        val userDataText = buildString {
-            appendLine("USER EDIT REQUEST: ${userPrompt.trim().ifBlank { "Create a clean, engaging edit removing dead air." }}")
-            appendLine("SOURCE VIDEO: duration=${fmt2(analysis.durationSec)}s, resolution=${analysis.width}x${analysis.height}, hasAudio=${analysis.hasAudio}")
-            appendLine("BACKGROUND MUSIC ATTACHED: $hasBackgroundMusic")
-            appendLine("SILENCE RANGES (sec): [$silenceJson]")
-            appendLine("SPEECH RANGES (sec): [$speechJson]")
-            appendLine("BEAT TIMESTAMPS (sec): [$beatsJson]")
-            appendLine("FACE CENTER X TIMELINE (time:0.0-1.0): [$facesJson]")
-        }
+        val systemText = buildSystemPrompt(analysis.durationSec)
+        val userDataText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic)
 
         return buildJsonObject {
             putJsonObject("systemInstruction") {
@@ -273,6 +404,47 @@ object AiDirectorService {
                 put("responseMimeType", "application/json")
                 put("responseSchema", buildResponseSchema())
             }
+        }
+    }
+
+    private fun buildSystemPrompt(durationSec: Double): String = buildString {
+        appendLine("You are an expert mobile video editor AI director for Kryptic Editor.")
+        appendLine("Return ONLY a valid JSON object matching the required response schema.")
+        appendLine("Rules:")
+        appendLine("1. All clip startSec/endSec must stay strictly within [0.0, ${fmt2(durationSec)}], with endSec - startSec >= 0.35.")
+        appendLine("2. Set cropCenterX between 0.0 (left) and 1.0 (right) using the provided face X coordinates so the subject stays framed.")
+        appendLine("3. Keep speed between 0.5 and 2.5 (default 1.0).")
+        appendLine("4. Align cuts tightly to speech ranges (removing silence dead air) or music beats when requested.")
+        appendLine("5. Caption startSec/endSec refer to the FINAL concatenated output timeline starting at 0.0.")
+        appendLine("6. Choose aspectRatio strictly from: 9:16, 16:9, 1:1.")
+        appendLine("7. Choose colorPreset strictly from: warm_vintage, teal_orange, bw_contrast, none.")
+        appendLine("8. Set musicVolume between 0.0 and 1.0 (0.0 if no background music is attached).")
+    }
+
+    private fun buildUserPrompt(
+        userPrompt: String,
+        analysis: AiMediaAnalysis,
+        hasBackgroundMusic: Boolean
+    ): String {
+        val silenceJson = analysis.silenceRanges.take(60).joinToString(", ") {
+            "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
+        }
+        val speechJson = analysis.speechRanges.take(60).joinToString(", ") {
+            "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
+        }
+        val beatsJson = analysis.beatTimestampsSec.take(80).joinToString(", ") { fmt2(it) }
+        val facesJson = analysis.faceSamples.take(60).joinToString(", ") {
+            "${fmt2(it.timeSec)}s:${fmt2(it.centerX.toDouble())}"
+        }
+
+        return buildString {
+            appendLine("USER EDIT REQUEST: ${userPrompt.trim().ifBlank { "Create a clean, engaging edit removing dead air." }}")
+            appendLine("SOURCE VIDEO: duration=${fmt2(analysis.durationSec)}s, resolution=${analysis.width}x${analysis.height}, hasAudio=${analysis.hasAudio}")
+            appendLine("BACKGROUND MUSIC ATTACHED: $hasBackgroundMusic")
+            appendLine("SILENCE RANGES (sec): [$silenceJson]")
+            appendLine("SPEECH RANGES (sec): [$speechJson]")
+            appendLine("BEAT TIMESTAMPS (sec): [$beatsJson]")
+            appendLine("FACE CENTER X TIMELINE (time:0.0-1.0): [$facesJson]")
         }
     }
 
@@ -327,18 +499,34 @@ object AiDirectorService {
         parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
     }.getOrNull()
 
+    internal fun extractOpenAiContentText(responseBody: String): String? = runCatching {
+        val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
+        val choices = root["choices"]?.jsonArray ?: return@runCatching null
+        val first = choices.firstOrNull()?.jsonObject ?: return@runCatching null
+        val message = first["message"]?.jsonObject ?: return@runCatching null
+        message["content"]?.jsonPrimitive?.contentOrNull
+    }.getOrNull()
+
     fun parseAndSanitizePlan(
         rawPlanJson: String,
         videoDurationSec: Double,
         hasBackgroundMusic: Boolean
     ): AiEditPlan {
         val safeDur = videoDurationSec.coerceAtLeast(0.5)
-        val cleaned = rawPlanJson
-            .trim()
+        val trimmed = rawPlanJson.trim()
+        // Strip markdown fences or extract outermost JSON object if LLM included prose
+        val unfenced = trimmed
             .removePrefix("```json")
             .removePrefix("```")
             .removeSuffix("```")
             .trim()
+        val startBrace = unfenced.indexOf('{')
+        val endBrace = unfenced.lastIndexOf('}')
+        val cleaned = if (startBrace >= 0 && endBrace > startBrace) {
+            unfenced.substring(startBrace, endBrace + 1)
+        } else {
+            unfenced
+        }
 
         val decoded = jsonCodec.decodeFromString(AiEditPlan.serializer(), cleaned)
 

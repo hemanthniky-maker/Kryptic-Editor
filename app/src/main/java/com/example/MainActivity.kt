@@ -1,5 +1,8 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -9,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -108,6 +112,11 @@ private fun KrypticEditorApp(
             editorViewModel.setAiBackgroundMusic(uri)
         }
     }
+
+    // Optional notification permission (Android 13+) for live foreground service progress
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Job proceeds either way; notification displays when granted */ }
 
     LaunchedEffect(editorEvent) {
         val event = editorEvent ?: return@LaunchedEffect
@@ -280,13 +289,21 @@ private fun KrypticEditorApp(
                 onDismissAiMagicSheet = editorViewModel::dismissAiMagicSheet,
                 onOpenApiKeyDialog = editorViewModel::openApiKeyDialog,
                 onDismissApiKeyDialog = editorViewModel::dismissApiKeyDialog,
-                onSaveGeminiApiKey = editorViewModel::saveGeminiApiKey,
-                onClearGeminiApiKey = editorViewModel::clearGeminiApiKey,
+                onSaveAiProviderConfig = editorViewModel::saveAiProviderConfig,
+                onClearAiProviderKey = editorViewModel::clearAiProviderKey,
                 onPickAiBackgroundMusic = {
                     editorAiMusicPickerLauncher.launch(arrayOf("audio/*"))
                 },
                 onClearAiBackgroundMusic = editorViewModel::clearAiBackgroundMusic,
-                onStartAiMagicEdit = editorViewModel::runAiMagicEdit,
+                onStartAiMagicEdit = { prompt ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    editorViewModel.runAiMagicEdit(prompt)
+                },
                 onCancelAiMagicEdit = editorViewModel::cancelAiMagicEdit
             )
         }
