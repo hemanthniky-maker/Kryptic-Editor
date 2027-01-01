@@ -5,6 +5,7 @@ import com.example.model.AiPlanValidationIssue
 import com.example.model.EditorClip
 import com.example.model.EditorProject
 import com.example.model.EditorTrackType
+import com.example.model.SafeZoneGeometry
 import com.example.model.SafeZonePreset
 import java.util.Locale
 import kotlin.math.abs
@@ -319,15 +320,24 @@ object AiPlanValidator {
                         return@forEachIndexed
                     }
                     if (safeZonePreset != SafeZonePreset.OFF) {
-                        val rx = op.normalizedX
-                        val ry = op.normalizedY
-                        if ((rx != null && (rx < 0.08 || rx > 0.80)) || (ry != null && (ry < 0.14 || ry > 0.75))) {
-                            issues += AiPlanValidationIssue(
-                                idx,
-                                kind,
-                                "Text coordinates clamped into ${safeZonePreset.label} safe zone",
-                                wasSkipped = false
-                            )
+                        val firstClip = project.clips.firstOrNull()
+                        val quarterTurn = (firstClip?.rotationDeg ?: 0) % 180 != 0
+                        val refW = if (quarterTurn) (firstClip?.height ?: 1920) else (firstClip?.width ?: 1080)
+                        val refH = if (quarterTurn) (firstClip?.width ?: 1080) else (firstClip?.height ?: 1920)
+                        val insets = SafeZoneGeometry.computeInsets(safeZonePreset, project.aspectRatio, refW, refH)
+                        if (insets != null) {
+                            val rx = op.normalizedX
+                            val ry = op.normalizedY
+                            val outX = rx != null && (rx < insets.leftFrac || rx > 1f - insets.rightFrac)
+                            val outY = ry != null && (ry < insets.topFrac || ry > 1f - insets.bottomFrac)
+                            if (outX || outY) {
+                                issues += AiPlanValidationIssue(
+                                    idx,
+                                    kind,
+                                    "Text coordinates clamped into ${insets.label} safe zone",
+                                    wasSkipped = false
+                                )
+                            }
                         }
                     }
                 }

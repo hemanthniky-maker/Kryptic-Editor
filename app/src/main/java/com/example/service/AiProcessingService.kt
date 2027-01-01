@@ -28,7 +28,10 @@ import com.example.model.AiProvider
 import com.example.model.AiServiceMode
 import com.example.model.EditorClip
 import com.example.model.EditorProject
+import com.example.model.OfflineWhisperModel
 import com.example.model.SafeZonePreset
+import com.example.model.TimeRangeSec
+import com.example.util.KrypticDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +59,9 @@ data class AiClipSubtitleResult(
     val mediaSignature: String,
     val captions: List<AiCaptionPlan>,
     val speakerCount: Int,
-    val usedCachedSrt: Boolean
+    val usedCachedSrt: Boolean,
+    val speechWindows: List<TimeRangeSec> = emptyList(),
+    val audioStartOffsetSec: Double = 0.0
 )
 
 sealed interface AiServiceJobState {
@@ -75,7 +80,9 @@ sealed interface AiServiceJobState {
         val captions: List<AiCaptionPlan>,
         val speakerCount: Int,
         val usedCachedSrt: Boolean,
-        val targetClipId: String
+        val targetClipId: String,
+        val speechWindows: List<TimeRangeSec> = emptyList(),
+        val audioStartOffsetSec: Double = 0.0
     ) : AiServiceJobState
     data class MultiSubtitlesCompleted(
         val clipResults: List<AiClipSubtitleResult>,
@@ -107,12 +114,13 @@ data class AiServiceRequest(
     val forceRetranscribe: Boolean = false,
     val existingProjectSubtitles: List<AiCaptionPlan> = emptyList(),
     val mode: AiServiceMode = AiServiceMode.MAGIC_EDIT,
-    val detectMultiSpeaker: Boolean = true,
+    val detectMultiSpeaker: Boolean = false,
     val safeZonePresetLabel: String? = null,
     val timelineSnapshotSummary: String? = null,
     val isTimelineEdited: Boolean = false,
     val subtitleTargets: List<AiSubtitleClipTarget> = emptyList(),
     val preferOfflineWhisper: Boolean = false,
+    val selectedWhisperModel: OfflineWhisperModel = OfflineWhisperModel.SMALL,
     val projectClipsSnapshot: List<EditorClip> = emptyList(),
     val customEditingRules: String = "",
     val copilotHistory: List<String> = emptyList(),
@@ -281,12 +289,13 @@ class AiProcessingService : Service() {
                         provider = request.provider,
                         musicPath = if (request.mode == AiServiceMode.MAGIC_EDIT) request.musicCachePath else null,
                         skipAudioExtraction = (cachedSrt != null),
+                        fastSubtitleMode = (request.mode == AiServiceMode.SUBTITLES_ONLY),
                         onSessionCreated = { activeFfmpegSessionId = it },
                         onProgress = { pct, stage ->
                             updateProgress(pct, stage)
                         }
                     ).also { analyzed ->
-                        if (!hasMusic) {
+                        if (!hasMusic && request.mode != AiServiceMode.SUBTITLES_ONLY) {
                             AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
                         }
                     }.copy(
@@ -298,18 +307,25 @@ class AiProcessingService : Service() {
                 }
 
                 if (request.mode == AiServiceMode.SUBTITLES_ONLY) {
-                    val subResult = AiDirectorService.transcribeSubtitlesOnly(
-                        context = applicationContext,
-                        provider = request.provider,
-                        apiKey = request.apiKey,
-                        modelId = request.modelId,
-                        customBaseUrl = request.customBaseUrl,
-                        analysis = rawAnalysis,
-                        detectMultiSpeaker = request.detectMultiSpeaker,
-                        onStageProgress = { pct, stage -> updateProgress(pct, stage) }
-                    )
-                    val (captions, spkCount) = subResult.getOrElse { err ->
+                    val subResult = KrypticDiagnostics.measureSuspendSpan(
+                        category = "ai_subtitles",
+                        action = "cloud_transcribe_single",
+                        details = "provider=${request.provider.id}, durationMs=${request.durationMs}"
+                    ) {
+                        AiDirectorService.transcribeSubtitlesOnly(
+                            context = applicationContext,
+                            provider = request.provider,
+                            apiKey = request.apiKey,
+                            modelId = request.modelId,
+                            customBaseUrl = request.customBaseUrl,
+                            analysis = rawAnalysis,
+                            detectMultiSpeaker = request.detectMultiSpeaker,
+                            onStageProgress = { pct, stage -> updateProgress(pct, stage) }
+                        )
+                    }
+                    val (rawCaptions, spkCount) = subResult.getOrElse { err ->
                         val errMsg = err.message ?: "Unable to generate subtitles."
+                        KrypticDiagnostics.logError("ai_subtitles", "single_failed", err, "provider=${request.provider.id}")
                         _jobState.value = AiServiceJobState.Failed(
                             message = errMsg,
                             mode = AiServiceMode.SUBTITLES_ONLY
@@ -322,6 +338,12 @@ class AiProcessingService : Service() {
                         finishForeground()
                         return@launch
                     }
+                    val offsetSec = rawAnalysis.audioStartOffsetSec
+                    val captions = shiftCaptionsByOffset(
+                        WhisperAudioFrontend.deduplicateOverlappingCues(rawCaptions),
+                        offsetSec,
+                        rawAnalysis.durationSec
+                    )
                     AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
                     updateProgress(0.96f, "Adding ${captions.size} subtitles…")
                     val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
@@ -329,7 +351,9 @@ class AiProcessingService : Service() {
                         captions = captions,
                         speakerCount = spkCount,
                         usedCachedSrt = false,
-                        targetClipId = request.targetClipId
+                        targetClipId = request.targetClipId,
+                        speechWindows = rawAnalysis.fineSpeechWindows,
+                        audioStartOffsetSec = offsetSec
                     )
                     postResultNotification(
                         title = "AI Subtitles ready",
@@ -480,13 +504,18 @@ class AiProcessingService : Service() {
                 )
             )
         }
-        val whisperReady = OfflineWhisperManager.isModelReady(applicationContext)
+        val activeWhisperModel = OfflineWhisperManager.resolveBestInstalledModel(
+            applicationContext,
+            request.selectedWhisperModel
+        )
+        val whisperReady = activeWhisperModel != null
         val canUseCloudAudio = request.provider.supportsAudioUpload && request.apiKey.isNotBlank()
         val useWhisper = whisperReady && (request.preferOfflineWhisper || !canUseCloudAudio)
+        val whisperLabel = activeWhisperModel?.displayName ?: request.selectedWhisperModel.displayName
 
         if (!useWhisper && !canUseCloudAudio) {
             _jobState.value = AiServiceJobState.Failed(
-                message = "Download Whisper Large v2 (offline) or connect an audio-capable AI key first.",
+                message = "Download an offline Whisper model or connect an audio-capable AI key first.",
                 mode = AiServiceMode.SUBTITLES_ONLY
             )
             return
@@ -556,12 +585,15 @@ class AiProcessingService : Service() {
                 }
             }
 
-            // Stage 3: transcribe via offline Whisper Large v2 (full-clip pause-aligned chunks) or cloud audio AI
+            // Stage 3: transcribe via offline Whisper or fast cloud audio AI
             updateProgress(
                 basePct + spanPct * 0.15f,
-                if (useWhisper) "Whisper Large v2 checking $label (${idx + 1}/${targets.size})…"
+                if (useWhisper) "$whisperLabel checking $label (${idx + 1}/${targets.size})…"
                 else "Checking dialogue: $label (${idx + 1}/${targets.size})…"
             )
+
+            val clipOffsetSec = AiVideoAnalyzer.probeAudioStartOffsetSec(target.videoPath)
+            var clipSpeechWindows: List<TimeRangeSec> = emptyList()
 
             val rawCaptions: List<AiCaptionPlan>? = if (useWhisper) {
                 val pcm = AiVideoAnalyzer.extractMonoPcmForClip(
@@ -584,15 +616,19 @@ class AiProcessingService : Service() {
                         seenSignatures[sig] = null
                         null
                     } else {
+                        clipSpeechWindows = AiVideoAnalyzer.extractFineSpeechWindows(pcm, 16_000)
                         val whisperRes = OfflineWhisperManager.transcribePcm(
                             context = applicationContext,
                             pcmBytes = pcm,
+                            model = activeWhisperModel ?: request.selectedWhisperModel,
+                            speechWindows = clipSpeechWindows,
                             onProgress = { subPct, stage ->
                                 updateProgress(basePct + spanPct * (0.2f + subPct * 0.7f), "$label: $stage")
                             }
                         )
                         whisperRes.getOrElse { err ->
                             lastError = err.message
+                            KrypticDiagnostics.logError("ai_subtitles", "whisper_clip_failed", err, "clip=$label")
                             null
                         }
                     }
@@ -607,39 +643,40 @@ class AiProcessingService : Service() {
                     hasAudio = target.hasAudio,
                     provider = request.provider,
                     skipAudioExtraction = false,
+                    fastSubtitleMode = true,
                     onSessionCreated = { activeFfmpegSessionId = it },
                     onProgress = { subPct, stage ->
                         updateProgress(basePct + spanPct * (0.15f + subPct * 0.4f), "$label: $stage")
                     }
                 )
-                AiTranscriptCache.saveCachedMediaFeatures(applicationContext, sig, analysis)
+                clipSpeechWindows = analysis.fineSpeechWindows
                 if (analysis.speechRanges.isEmpty() && analysis.fineSpeechWindows.isEmpty()) {
                     AiTranscriptCache.markNonDialogueClip(applicationContext, sig, true)
                     skippedCount++
                     seenSignatures[sig] = null
                     null
                 } else {
-                    val subRes = AiDirectorService.transcribeSubtitlesOnly(
-                        context = applicationContext,
-                        provider = request.provider,
-                        apiKey = request.apiKey,
-                        modelId = request.modelId,
-                        customBaseUrl = request.customBaseUrl,
-                        analysis = analysis,
-                        detectMultiSpeaker = request.detectMultiSpeaker,
-                        onStageProgress = { subPct, stage ->
-                            updateProgress(basePct + spanPct * (0.55f + subPct * 0.38f), "$label: $stage")
-                        }
-                    )
+                    val subRes = KrypticDiagnostics.measureSuspendSpan(
+                        category = "ai_subtitles",
+                        action = "cloud_transcribe_clip",
+                        details = "provider=${request.provider.id}, durationMs=${target.durationMs}"
+                    ) {
+                        AiDirectorService.transcribeSubtitlesOnly(
+                            context = applicationContext,
+                            provider = request.provider,
+                            apiKey = request.apiKey,
+                            modelId = request.modelId,
+                            customBaseUrl = request.customBaseUrl,
+                            analysis = analysis,
+                            detectMultiSpeaker = request.detectMultiSpeaker,
+                            onStageProgress = { subPct, stage ->
+                                updateProgress(basePct + spanPct * (0.55f + subPct * 0.38f), "$label: $stage")
+                            }
+                        )
+                    }
                     subRes.fold(
-                        onSuccess = { (caps, _) ->
-                            val clustered = if (request.detectMultiSpeaker && caps.size >= 2 && analysis.rawPcmBytes != null) {
-                                AiVideoAnalyzer.clusterSpeakersByVoice(caps, analysis.rawPcmBytes, analysis.pcmSampleRateHz, analysis.faceSamples)
-                            } else caps
-                            clustered
-                        },
+                        onSuccess = { (caps, _) -> caps },
                         onFailure = { err ->
-                            // Treat clean "no speech detected" as non-dialogue skip rather than failing entire batch
                             val msg = err.message.orEmpty()
                             if (msg.contains("no spoken", ignoreCase = true) ||
                                 msg.contains("no speech", ignoreCase = true) ||
@@ -648,6 +685,7 @@ class AiProcessingService : Service() {
                                 emptyList()
                             } else {
                                 lastError = msg
+                                KrypticDiagnostics.logError("ai_subtitles", "cloud_clip_failed", err, "clip=$label")
                                 null
                             }
                         }
@@ -657,7 +695,8 @@ class AiProcessingService : Service() {
 
             if (rawCaptions == null) return@forEachIndexed
 
-            val cleaned = WhisperAudioFrontend.filterHallucinatedCues(rawCaptions)
+            val cleanedRaw = WhisperAudioFrontend.filterHallucinatedCues(rawCaptions)
+            val cleaned = shiftCaptionsByOffset(cleanedRaw, clipOffsetSec, target.durationMs / 1000.0)
             if (cleaned.isEmpty()) {
                 AiTranscriptCache.markNonDialogueClip(applicationContext, sig, true)
                 seenSignatures[sig] = null
@@ -665,7 +704,15 @@ class AiProcessingService : Service() {
             } else {
                 AiTranscriptCache.saveCachedSrt(applicationContext, sig, cleaned)
                 val spk = cleaned.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
-                val res = AiClipSubtitleResult(target.clipId, sig, cleaned, spk, usedCachedSrt = false)
+                val res = AiClipSubtitleResult(
+                    clipId = target.clipId,
+                    mediaSignature = sig,
+                    captions = cleaned,
+                    speakerCount = spk,
+                    usedCachedSrt = false,
+                    speechWindows = clipSpeechWindows,
+                    audioStartOffsetSec = clipOffsetSec
+                )
                 seenSignatures[sig] = res
                 results += res
                 totalCues += cleaned.size
@@ -682,7 +729,7 @@ class AiProcessingService : Service() {
             return
         }
 
-        val engineNote = if (useWhisper) " · Whisper Large v2 (offline)" else ""
+        val engineNote = if (useWhisper) " · $whisperLabel (offline)" else ""
         val skipNote = if (skippedCount > 0) " · skipped $skippedCount non-dialogue" else ""
         _jobState.value = AiServiceJobState.MultiSubtitlesCompleted(
             clipResults = results,
@@ -697,6 +744,20 @@ class AiProcessingService : Service() {
             message = "Subtitled ${results.size} clips ($totalCues cues)$skipNote$engineNote.",
             isError = false
         )
+    }
+
+    private fun shiftCaptionsByOffset(
+        cues: List<AiCaptionPlan>,
+        offsetSec: Double,
+        clipDurationSec: Double
+    ): List<AiCaptionPlan> {
+        if (kotlin.math.abs(offsetSec) < 0.02 || cues.isEmpty()) return cues
+        val safeMax = clipDurationSec.coerceAtLeast(0.5)
+        return cues.mapNotNull { cue ->
+            val s = (cue.startSec + offsetSec).coerceIn(0.0, safeMax)
+            val e = (cue.endSec + offsetSec).coerceIn(s, safeMax)
+            if (e - s >= 0.08) cue.copy(startSec = s, endSec = e) else null
+        }
     }
 
     fun cancelCurrentJob() {

@@ -53,6 +53,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -390,6 +392,8 @@ fun KrypticAiApiKeyDialog(
     onClearKey: (AiProvider) -> Unit,
     onResetVerification: () -> Unit = {},
     offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    installedWhisperModels: Set<com.example.model.OfflineWhisperModel> = emptySet(),
+    onSelectWhisperModel: (com.example.model.OfflineWhisperModel) -> Unit = {},
     onDownloadWhisper: () -> Unit = {},
     onCancelWhisperDownload: () -> Unit = {},
     onDeleteWhisper: () -> Unit = {},
@@ -910,11 +914,14 @@ fun KrypticAiApiKeyDialog(
                 onResetUsage = { onResetUsage(selectedProvider) }
             )
 
-            // On-demand downloadable Offline Speech Model (Whisper Large v2)
+            // On-demand downloadable Offline Speech Models (Base / Small / Large v3 Turbo)
             OfflineWhisperModelCard(
+                selectedModel = settings.selectedWhisperModel,
+                installedModels = installedWhisperModels,
                 whisperState = offlineWhisperState,
                 autoUseEnabled = settings.autoUseOfflineWhisper,
                 enabled = !isTesting,
+                onSelectModel = onSelectWhisperModel,
                 onDownload = onDownloadWhisper,
                 onCancel = onCancelWhisperDownload,
                 onDelete = onDeleteWhisper,
@@ -1752,6 +1759,8 @@ fun KrypticAiSubtitlesBottomSheet(
     subtitleScope: AiSubtitleScope = AiSubtitleScope.ALL_SPEAKING_CLIPS,
     onSelectSubtitleScope: (AiSubtitleScope) -> Unit = {},
     offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    installedWhisperModels: Set<com.example.model.OfflineWhisperModel> = emptySet(),
+    onSelectWhisperModel: (com.example.model.OfflineWhisperModel) -> Unit = {},
     onDownloadWhisper: () -> Unit = {},
     onCancelWhisperDownload: () -> Unit = {},
     onDeleteWhisper: () -> Unit = {},
@@ -1840,45 +1849,7 @@ fun KrypticAiSubtitlesBottomSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.RecordVoiceOver,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Detect multiple speakers",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (activeProvider == AiProvider.GEMINI) {
-                                    "Uses audio voice tone + pauses for speaker colors"
-                                } else {
-                                    "Uses text + camera cuts — tap S1 in Studio to adjust"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = detectMultiSpeaker,
-                            enabled = !isRunning,
-                            onCheckedChange = onToggleMultiSpeaker,
-                            modifier = Modifier.testTag("ai_subtitles_multispeaker_switch")
-                        )
-                    }
-
                     if (cachedSrtInfo != null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
                         val usingCachedSrt = !forceRetranscribe
                         val speakerSuffix = if (cachedSrtInfo.speakerCount > 1) " · ${cachedSrtInfo.speakerCount} speakers" else ""
                         Row(
@@ -1904,7 +1875,7 @@ fun KrypticAiSubtitlesBottomSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (usingCachedSrt) "Instant load · uses 0 API tokens" else "Runs fresh transcription & speaker pass",
+                                    text = if (usingCachedSrt) "Instant load · uses 0 API tokens" else "Runs fresh transcription pass",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1918,6 +1889,26 @@ fun KrypticAiSubtitlesBottomSheet(
                             ) {
                                 Text(if (usingCachedSrt) "Re-run" else "Use SRT")
                             }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ClosedCaption,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Fast single-speaker verbatim captions · edit speaker labels anytime in Subtitle Studio.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -1967,19 +1958,22 @@ fun KrypticAiSubtitlesBottomSheet(
                 }
             }
 
-            // On-demand downloadable Offline Speech Model (Whisper Large v2)
+            // On-demand downloadable Offline Speech Models (Base / Small / Large v3 Turbo)
             OfflineWhisperModelCard(
+                selectedModel = providerSettings.selectedWhisperModel,
+                installedModels = installedWhisperModels,
                 whisperState = offlineWhisperState,
                 autoUseEnabled = providerSettings.autoUseOfflineWhisper,
                 enabled = !isRunning,
+                onSelectModel = onSelectWhisperModel,
                 onDownload = onDownloadWhisper,
                 onCancel = onCancelWhisperDownload,
                 onDelete = onDeleteWhisper,
                 onToggleAutoUse = onToggleAutoUseWhisper
             )
 
-            if (!whisperReady && !activeProvider.supportsAudioUpload) {
-                AiErrorBanner("Download Whisper Large v2 above for offline subtitles, or tap the provider bar to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
+            if (!whisperReady && installedWhisperModels.isEmpty() && !activeProvider.supportsAudioUpload) {
+                AiErrorBanner("Download an offline Whisper model above, or tap the provider bar to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
             }
 
             when (subtitlesState) {
@@ -2047,14 +2041,20 @@ fun OfflineWhisperModelCard(
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
-    onToggleAutoUse: (Boolean) -> Unit
+    onToggleAutoUse: (Boolean) -> Unit,
+    selectedModel: com.example.model.OfflineWhisperModel = com.example.model.OfflineWhisperModel.SMALL,
+    installedModels: Set<com.example.model.OfflineWhisperModel> = emptySet(),
+    onSelectModel: (com.example.model.OfflineWhisperModel) -> Unit = {}
 ) {
+    val isDownloading = whisperState is OfflineWhisperState.Downloading
+    val isSelectedReady = selectedModel in installedModels ||
+        (whisperState is OfflineWhisperState.Ready && whisperState.model == selectedModel)
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
             1.dp,
-            if (whisperState is OfflineWhisperState.Ready) StatusGreen.copy(alpha = 0.4f)
+            if (isSelectedReady) StatusGreen.copy(alpha = 0.4f)
             else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
         ),
         modifier = Modifier
@@ -2063,7 +2063,7 @@ fun OfflineWhisperModelCard(
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2086,22 +2086,56 @@ fun OfflineWhisperModelCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Offline Speech Model (Whisper Large v2)",
+                        text = "Offline Speech Model (${selectedModel.displayName})",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    val subtitle = when (whisperState) {
-                        OfflineWhisperState.NotInstalled -> "Not downloaded · ~1.17 GB · Works offline (Multilingual)"
-                        is OfflineWhisperState.Downloading -> "${whisperState.currentFileLabel} · ${whisperState.bytesRead / (1024 * 1024)} / ${whisperState.totalBytes / (1024 * 1024)} MB"
-                        is OfflineWhisperState.Ready -> "Ready · ${whisperState.sizeBytes / (1024 * 1024)} MB on device · ${whisperState.variantLabel}"
-                        is OfflineWhisperState.Error -> whisperState.message
+                    val subtitle = when {
+                        whisperState is OfflineWhisperState.Downloading && whisperState.model == selectedModel ->
+                            "${whisperState.currentFileLabel} · ${whisperState.bytesRead / (1024 * 1024)} / ${whisperState.totalBytes / (1024 * 1024)} MB"
+                        whisperState is OfflineWhisperState.Ready && whisperState.model == selectedModel ->
+                            "Ready · ${whisperState.sizeBytes / (1024 * 1024)} MB on device · ${whisperState.variantLabel}"
+                        whisperState is OfflineWhisperState.Error && whisperState.model == selectedModel ->
+                            whisperState.message
+                        else -> selectedModel.description
                     }
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (whisperState is OfflineWhisperState.Error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (whisperState is OfflineWhisperState.Error && whisperState.model == selectedModel) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // 3-model selector: Base (~144 MB), Small (~300 MB), Large v3 Turbo (~760 MB)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                com.example.model.OfflineWhisperModel.entries.forEach { model ->
+                    val isSelected = model == selectedModel
+                    val isReady = model in installedModels
+                    FilterChip(
+                        selected = isSelected,
+                        enabled = enabled && !isDownloading,
+                        onClick = { onSelectModel(model) },
+                        label = {
+                            Text(
+                                text = "${model.shortLabel} · ${model.approxTotalMb} MB" + if (isReady) " ✓" else "",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("whisper_model_chip_${model.id}")
                     )
                 }
             }
@@ -2119,7 +2153,7 @@ fun OfflineWhisperModelCard(
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Download (~1.17 GB)", fontWeight = FontWeight.SemiBold)
+                        Text("Download ${selectedModel.shortLabel} (~${selectedModel.approxTotalMb} MB)", fontWeight = FontWeight.SemiBold)
                     }
                 }
                 is OfflineWhisperState.Downloading -> {

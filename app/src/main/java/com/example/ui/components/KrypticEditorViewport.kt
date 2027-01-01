@@ -95,6 +95,7 @@ import com.example.model.EditorProject
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
 import com.example.model.PreviewQuality
+import com.example.model.SafeZoneGeometry
 import com.example.model.SafeZonePreset
 import com.example.model.TextAnimationStyle
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -686,14 +687,7 @@ fun KrypticEditorViewport(
                 val stageH = stageSize.height.toFloat()
                 val previewScale = minOf(stageW, stageH) / 360f
                 val defaultMaxTextWidthDp = with(density) { (stageW * 0.84f).toDp() }
-                val subtitleMaxTextWidthDp = with(density) { (stageW * 0.68f).toDp() }
-                val safeInsetFractions = when (safeZonePreset) {
-                    SafeZonePreset.REELS -> floatArrayOf(0.11f, 0.24f, 0.16f, 0.05f)
-                    SafeZonePreset.TIKTOK -> floatArrayOf(0.10f, 0.26f, 0.17f, 0.05f)
-                    SafeZonePreset.SHORTS -> floatArrayOf(0.10f, 0.22f, 0.16f, 0.05f)
-                    SafeZonePreset.UNIVERSAL -> floatArrayOf(0.12f, 0.26f, 0.18f, 0.05f)
-                    SafeZonePreset.OFF -> null
-                }
+                val subtitleMaxTextWidthDp = with(density) { (stageW * 0.80f).toDp() }
 
                 visibleTexts.forEach { ov ->
                     key(ov.id) {
@@ -711,18 +705,9 @@ fun KrypticEditorViewport(
                         } else Color.Transparent
 
                         val textLocalSec = ((playheadMs - ov.startMs).coerceIn(0L, ov.durationMs)) / 1000.0
-                        val rawEvalX = ov.effectivePositionXAt(textLocalSec)
-                        val rawEvalY = ov.effectivePositionYAt(textLocalSec)
-                        val evalX = if (ov.isSubtitle && safeInsetFractions != null) {
-                            val minX = safeInsetFractions[3] + 0.14f
-                            val maxX = 1f - safeInsetFractions[2] - 0.18f
-                            rawEvalX.coerceIn(minX.coerceAtMost(maxX), maxX.coerceAtLeast(minX))
-                        } else rawEvalX
-                        val evalY = if (ov.isSubtitle && safeInsetFractions != null) {
-                            val minY = safeInsetFractions[0] + 0.05f
-                            val maxY = 1f - safeInsetFractions[1] - 0.06f
-                            rawEvalY.coerceIn(minY.coerceAtMost(maxY), maxY.coerceAtLeast(minY))
-                        } else rawEvalY
+                        // Safe Zone is strictly a visual guide overlay — never silently shift or clamp subtitle coordinates.
+                        val evalX = ov.effectivePositionXAt(textLocalSec)
+                        val evalY = ov.effectivePositionYAt(textLocalSec)
 
                         val animScale = when (ov.animationStyle) {
                             TextAnimationStyle.POP -> {
@@ -1114,8 +1099,15 @@ fun KrypticEditorViewport(
             }
 
             if (safeZonePreset != SafeZonePreset.OFF) {
+                val refClip = activeClip ?: project.clips.firstOrNull()
+                val refQuarterTurn = (refClip?.rotationDeg ?: 0) % 180 != 0
+                val refW = if (refQuarterTurn) (refClip?.height ?: 1920) else (refClip?.width ?: 1080)
+                val refH = if (refQuarterTurn) (refClip?.width ?: 1080) else (refClip?.height ?: 1920)
                 SafeZoneOverlay(
                     preset = safeZonePreset,
+                    aspectRatio = project.aspectRatio,
+                    sourceWidth = refW,
+                    sourceHeight = refH,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -1225,37 +1217,50 @@ fun KrypticEditorViewport(
 @Composable
 private fun SafeZoneOverlay(
     preset: SafeZonePreset,
+    aspectRatio: com.example.model.AspectRatioPreset,
+    sourceWidth: Int,
+    sourceHeight: Int,
     modifier: Modifier = Modifier
 ) {
-    // Fractional UI danger margins based on real Reels, TikTok, and Shorts layouts
-    val (topFrac, bottomFrac, rightFrac, leftFrac) = remember(preset) {
-        when (preset) {
-            SafeZonePreset.REELS -> floatArrayOf(0.11f, 0.24f, 0.16f, 0.05f)
-            SafeZonePreset.TIKTOK -> floatArrayOf(0.10f, 0.26f, 0.17f, 0.05f)
-            SafeZonePreset.SHORTS -> floatArrayOf(0.10f, 0.22f, 0.16f, 0.05f)
-            SafeZonePreset.UNIVERSAL -> floatArrayOf(0.12f, 0.26f, 0.18f, 0.05f)
-            SafeZonePreset.OFF -> floatArrayOf(0f, 0f, 0f, 0f)
-        }
-    }
+    val insets = remember(preset, aspectRatio, sourceWidth, sourceHeight) {
+        SafeZoneGeometry.computeInsets(preset, aspectRatio, sourceWidth, sourceHeight)
+    } ?: return
     Box(modifier = modifier.testTag("viewport_safe_zone_overlay")) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val safeLeft = w * leftFrac
-            val safeTop = h * topFrac
-            val safeRight = w * (1f - rightFrac)
-            val safeBottom = h * (1f - bottomFrac)
-            val dangerColor = Color(0x55FF3B30)
+            val safeLeft = w * insets.leftFrac
+            val safeTop = h * insets.topFrac
+            val safeRight = w * (1f - insets.rightFrac)
+            val safeBottom = h * (1f - insets.bottomFrac)
+            val dangerColor = Color(0x4DFF3B30)
             // Top / bottom / side UI danger bands
-            drawRect(dangerColor, topLeft = Offset.Zero, size = androidx.compose.ui.geometry.Size(w, safeTop))
-            drawRect(dangerColor, topLeft = Offset(0f, safeBottom), size = androidx.compose.ui.geometry.Size(w, h - safeBottom))
-            drawRect(dangerColor, topLeft = Offset(safeRight, safeTop), size = androidx.compose.ui.geometry.Size(w - safeRight, safeBottom - safeTop))
-            drawRect(dangerColor, topLeft = Offset(0f, safeTop), size = androidx.compose.ui.geometry.Size(safeLeft, safeBottom - safeTop))
-            // Dashed inner safe frame
+            drawRect(dangerColor, topLeft = Offset.Zero, size = Size(w, safeTop))
+            drawRect(dangerColor, topLeft = Offset(0f, safeBottom), size = Size(w, h - safeBottom))
+            drawRect(dangerColor, topLeft = Offset(safeRight, safeTop), size = Size(w - safeRight, safeBottom - safeTop))
+            drawRect(dangerColor, topLeft = Offset(0f, safeTop), size = Size(safeLeft, safeBottom - safeTop))
+            // Optional broadcast Action Safe outer dashed guide (e.g. 16:9 / 4:3)
+            val actionFrac = insets.actionSafeFrac
+            if (actionFrac != null && actionFrac > 0f) {
+                val aLeft = w * actionFrac
+                val aTop = h * actionFrac
+                val aRight = w * (1f - actionFrac)
+                val aBottom = h * (1f - actionFrac)
+                drawRect(
+                    color = Color(0x9980CBC4),
+                    topLeft = Offset(aLeft, aTop),
+                    size = Size(aRight - aLeft, aBottom - aTop),
+                    style = Stroke(
+                        width = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                    )
+                )
+            }
+            // Dashed inner title / UI safe frame
             drawRect(
                 color = Color(0xCCFFD54F),
                 topLeft = Offset(safeLeft, safeTop),
-                size = androidx.compose.ui.geometry.Size(safeRight - safeLeft, safeBottom - safeTop),
+                size = Size(safeRight - safeLeft, safeBottom - safeTop),
                 style = Stroke(
                     width = 1.5.dp.toPx(),
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
@@ -1270,7 +1275,7 @@ private fun SafeZoneOverlay(
                 .padding(8.dp)
         ) {
             Text(
-                text = "${preset.label} safe zone",
+                text = "${insets.label} safe",
                 style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
                 color = Color(0xFFFFD54F),
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

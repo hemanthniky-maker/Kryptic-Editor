@@ -187,6 +187,7 @@ data class AiProviderSettings(
     val selectedProvider: AiProvider = AiProvider.GEMINI,
     val configs: Map<AiProvider, AiProviderConfigEntry> = defaultConfigs(),
     val autoUseOfflineWhisper: Boolean = false,
+    val selectedWhisperModel: OfflineWhisperModel = OfflineWhisperModel.SMALL,
     val customEditingRules: String = "",
     val previewPlanBeforeApply: Boolean = false
 ) {
@@ -387,19 +388,111 @@ data class AiMediaClipDigest(
     val isDialogueClip: Boolean = false
 )
 
+enum class OfflineWhisperModel(
+    val id: String,
+    val displayName: String,
+    val shortLabel: String,
+    val description: String,
+    val dirName: String,
+    val hfBaseUrl: String,
+    val numMelBins: Int,
+    val numDecoderLayers: Int,
+    val numHeads: Int,
+    val headDim: Int,
+    val encoderApproxBytes: Long,
+    val encoderMinBytes: Long,
+    val decoderApproxBytes: Long,
+    val decoderMinBytes: Long,
+    val vocabApproxBytes: Long,
+    val vocabMinBytes: Long,
+    val minRequiredFreeBytes: Long
+) {
+    BASE(
+        id = "whisper_base",
+        displayName = "Whisper Base",
+        shortLabel = "Base",
+        description = "Fastest · ~144 MB · Best for older phones",
+        dirName = "ai_models/whisper_base",
+        hfBaseUrl = "https://huggingface.co/onnx-community/whisper-base/resolve/main",
+        numMelBins = 80,
+        numDecoderLayers = 6,
+        numHeads = 8,
+        headDim = 64,
+        encoderApproxBytes = 19_700_000L,
+        encoderMinBytes = 14_000_000L,
+        decoderApproxBytes = 130_000_000L,
+        decoderMinBytes = 90_000_000L,
+        vocabApproxBytes = 1_036_584L,
+        vocabMinBytes = 800_000L,
+        minRequiredFreeBytes = 240_000_000L
+    ),
+    SMALL(
+        id = "whisper_small",
+        displayName = "Whisper Small",
+        shortLabel = "Small",
+        description = "Balanced · ~300 MB · Great accuracy & speed",
+        dirName = "ai_models/whisper_small",
+        hfBaseUrl = "https://huggingface.co/onnx-community/whisper-small/resolve/main",
+        numMelBins = 80,
+        numDecoderLayers = 12,
+        numHeads = 12,
+        headDim = 64,
+        encoderApproxBytes = 69_300_000L,
+        encoderMinBytes = 50_000_000L,
+        decoderApproxBytes = 244_300_000L,
+        decoderMinBytes = 180_000_000L,
+        vocabApproxBytes = 1_036_584L,
+        vocabMinBytes = 800_000L,
+        minRequiredFreeBytes = 420_000_000L
+    ),
+    LARGE_V3_TURBO(
+        id = "whisper_large_v3_turbo",
+        displayName = "Whisper Large v3 Turbo",
+        shortLabel = "Turbo",
+        description = "Best · ~760 MB · 4-layer fast decoder (128-mel)",
+        dirName = "ai_models/whisper_large_v3_turbo",
+        hfBaseUrl = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main",
+        numMelBins = 128,
+        numDecoderLayers = 4,
+        numHeads = 20,
+        headDim = 64,
+        encoderApproxBytes = 445_600_000L,
+        encoderMinBytes = 350_000_000L,
+        decoderApproxBytes = 350_200_000L,
+        decoderMinBytes = 260_000_000L,
+        vocabApproxBytes = 1_036_584L,
+        vocabMinBytes = 800_000L,
+        minRequiredFreeBytes = 920_000_000L
+    );
+
+    val approxTotalBytes: Long get() = encoderApproxBytes + decoderApproxBytes + vocabApproxBytes
+    val approxTotalMb: Int get() = (approxTotalBytes / (1024L * 1024L)).toInt()
+    val variantLabel: String get() = "$displayName (Q4 · Multilingual)"
+
+    companion object {
+        fun fromId(id: String?): OfflineWhisperModel =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: SMALL
+    }
+}
+
 sealed interface OfflineWhisperState {
     data object NotInstalled : OfflineWhisperState
     data class Downloading(
         val progress: Float,
         val bytesRead: Long,
         val totalBytes: Long,
-        val currentFileLabel: String = "Whisper Large v2"
+        val currentFileLabel: String = "Whisper",
+        val model: OfflineWhisperModel = OfflineWhisperModel.SMALL
     ) : OfflineWhisperState
     data class Ready(
         val sizeBytes: Long,
-        val variantLabel: String = "Whisper Large v2 (Q4 · Multilingual)"
+        val variantLabel: String = OfflineWhisperModel.SMALL.variantLabel,
+        val model: OfflineWhisperModel = OfflineWhisperModel.SMALL
     ) : OfflineWhisperState
-    data class Error(val message: String) : OfflineWhisperState
+    data class Error(
+        val message: String,
+        val model: OfflineWhisperModel = OfflineWhisperModel.SMALL
+    ) : OfflineWhisperState
 }
 
 enum class AiSubtitleScope(val label: String, val description: String) {
@@ -467,7 +560,8 @@ data class AiMediaAnalysis(
     val isTimelineEdited: Boolean = false,
     val clipDigests: List<AiMediaClipDigest> = emptyList(),
     val customEditingRules: String = "",
-    val copilotHistory: List<String> = emptyList()
+    val copilotHistory: List<String> = emptyList(),
+    val audioStartOffsetSec: Double = 0.0
 )
 
 enum class AiMagicPreset(

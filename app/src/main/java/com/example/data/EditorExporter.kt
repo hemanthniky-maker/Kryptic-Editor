@@ -25,6 +25,7 @@ import com.example.model.EditorClip
 import com.example.model.EditorExportSettings
 import com.example.model.EditorFonts
 import com.example.model.EditorProject
+import com.example.util.KrypticDiagnostics
 import com.example.model.EditorTextOverlay
 import com.example.model.EditorTransitionType
 import com.example.model.TextAnimationStyle
@@ -71,6 +72,11 @@ object EditorExporter {
             )
         }
 
+        return@withContext KrypticDiagnostics.measureSuspendSpan(
+            category = "export",
+            action = "mp4_render",
+            details = "clips=${project.clips.size}, audio=${project.audioTracks.size}, text=${project.textOverlays.size}, aspect=${project.aspectRatio.label}, fps=${settings.fps.value}"
+        ) {
         val tempDir = File(context.cacheDir, "editor_export_${UUID.randomUUID().toString().take(8)}")
         tempDir.mkdirs()
         val tempOutputFile = File(tempDir, "render.mp4")
@@ -137,10 +143,10 @@ object EditorExporter {
             }
 
             if (run.cancelled) {
-                return@withContext ExportResult(succeeded = false, cancelled = true)
+                return@measureSuspendSpan ExportResult(succeeded = false, cancelled = true)
             }
             if (!run.succeeded || !tempOutputFile.exists() || tempOutputFile.length() == 0L) {
-                return@withContext ExportResult(
+                return@measureSuspendSpan ExportResult(
                     succeeded = false,
                     cancelled = false,
                     errorMessage = run.errorMessage ?: "Export failed to produce a valid MP4."
@@ -175,6 +181,7 @@ object EditorExporter {
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }
+        }
         }
     }
 

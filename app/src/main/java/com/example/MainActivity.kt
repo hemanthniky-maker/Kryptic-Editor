@@ -48,6 +48,7 @@ import com.example.ui.EditorViewModel
 import com.example.ui.screens.EditorScreen
 import com.example.ui.theme.KrypticDysmantleTheme
 import com.example.util.FileHelper
+import com.example.util.KrypticDiagnostics
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -57,6 +58,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        KrypticDiagnostics.init(applicationContext)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
@@ -84,6 +86,7 @@ private fun KrypticEditorApp(
     val editorWaveforms by editorViewModel.waveforms.collectAsStateWithLifecycle()
     val editorDraftThumbnails by editorViewModel.draftThumbnails.collectAsStateWithLifecycle()
     val editorEvent by editorViewModel.event.collectAsStateWithLifecycle()
+    val diagnosticsEventCount by KrypticDiagnostics.eventCountFlow.collectAsStateWithLifecycle()
     val latestHasUnsaved by rememberUpdatedState(editorState.hasUnsavedChanges)
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -130,6 +133,23 @@ private fun KrypticEditorApp(
     ) { uri ->
         if (uri != null) {
             editorViewModel.setAiBackgroundMusic(uri)
+        }
+    }
+
+    // Zero-permission Save-As launcher for Diagnostics session report
+    val diagnosticsSaveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = KrypticDiagnostics.writeReportToUri(context, uri)
+                val msg = if (res.isSuccess) {
+                    "Diagnostics report saved."
+                } else {
+                    "Could not save report: ${res.exceptionOrNull()?.message ?: "unknown error"}"
+                }
+                snackbarHostState.showSnackbar(msg)
+            }
         }
     }
 
@@ -223,6 +243,26 @@ private fun KrypticEditorApp(
                             snackbarHostState.showSnackbar("Unable to share this video.")
                         }
                     }
+                },
+                diagnosticsEventCount = diagnosticsEventCount,
+                onDownloadDiagnosticsReport = {
+                    diagnosticsSaveLauncher.launch(KrypticDiagnostics.suggestedReportFilename())
+                },
+                onShareDiagnosticsReport = {
+                    scope.launch {
+                        runCatching {
+                            val shareIntent = KrypticDiagnostics.buildShareReportIntent(context).getOrThrow()
+                            context.startActivity(android.content.Intent.createChooser(shareIntent, "Share diagnostics report"))
+                        }.onFailure { err ->
+                            snackbarHostState.showSnackbar("Unable to share report: ${err.message ?: "error"}")
+                        }
+                    }
+                },
+                onClearDiagnosticsLogs = {
+                    scope.launch {
+                        KrypticDiagnostics.clearLogs(context)
+                        snackbarHostState.showSnackbar("Diagnostics logs cleared.")
+                    }
                 }
             )
         }
@@ -243,7 +283,11 @@ private fun EditorScreenHost(
     onPickAiBackgroundMusic: () -> Unit,
     onStartWithNotifications: (() -> Unit) -> Unit,
     onOpenUri: (android.net.Uri) -> Unit,
-    onShareUri: (android.net.Uri) -> Unit
+    onShareUri: (android.net.Uri) -> Unit,
+    diagnosticsEventCount: Int,
+    onDownloadDiagnosticsReport: () -> Unit,
+    onShareDiagnosticsReport: () -> Unit,
+    onClearDiagnosticsLogs: () -> Unit
 ) {
     val tb = remember(editorViewModel) { buildTimelineBindings(editorViewModel) }
     val cb = remember(editorViewModel) { buildClipToolBindings(editorViewModel) }
@@ -414,7 +458,12 @@ private fun EditorScreenHost(
         onSeekToClipRelativeSec = tb.onSeekToClipRelativeSec,
         onCyclePreviewQuality = ab.onCyclePreviewQuality,
         onCycleSafeZonePreset = ab.onCycleSafeZonePreset,
-        onSetScrubbing = tb.onSetScrubbing
+        onSetScrubbing = tb.onSetScrubbing,
+        onSelectOfflineWhisperModel = ab.onSelectOfflineWhisperModel,
+        diagnosticsEventCount = diagnosticsEventCount,
+        onDownloadDiagnosticsReport = onDownloadDiagnosticsReport,
+        onShareDiagnosticsReport = onShareDiagnosticsReport,
+        onClearDiagnosticsLogs = onClearDiagnosticsLogs
     )
 }
 
@@ -686,7 +735,8 @@ private class AiExportBindings(
     val onResolvePending4kImport: (com.example.model.FourKDownscaleOption, Boolean) -> Unit,
     val onCancel4kTranscode: () -> Unit,
     val onCyclePreviewQuality: () -> Unit,
-    val onCycleSafeZonePreset: () -> Unit
+    val onCycleSafeZonePreset: () -> Unit,
+    val onSelectOfflineWhisperModel: (com.example.model.OfflineWhisperModel) -> Unit
 )
 
 private fun buildAiExportBindings(vm: EditorViewModel) = AiExportBindings(
@@ -729,5 +779,6 @@ private fun buildAiExportBindings(vm: EditorViewModel) = AiExportBindings(
     onResolvePending4kImport = vm::resolvePending4kImport,
     onCancel4kTranscode = vm::cancel4kTranscode,
     onCyclePreviewQuality = vm::cyclePreviewQuality,
-    onCycleSafeZonePreset = vm::cycleSafeZonePreset
+    onCycleSafeZonePreset = vm::cycleSafeZonePreset,
+    onSelectOfflineWhisperModel = vm::selectOfflineWhisperModel
 )

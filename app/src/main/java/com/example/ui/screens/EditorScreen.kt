@@ -104,10 +104,14 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import android.util.Log
 import com.example.R
 import com.example.data.PreviewProxyManager
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Upload
 import com.example.model.AiProvider
 import com.example.model.AiSubtitleScope
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
+import com.example.model.OfflineWhisperModel
 import com.example.model.EasingType
 import com.example.model.EditorAudioTrack
 import com.example.model.EditorClip
@@ -317,6 +321,11 @@ fun EditorScreen(
     onCyclePreviewQuality: () -> Unit = {},
     onCycleSafeZonePreset: () -> Unit = {},
     onSetScrubbing: (Boolean) -> Unit = {},
+    onSelectOfflineWhisperModel: (OfflineWhisperModel) -> Unit = {},
+    diagnosticsEventCount: Int = 0,
+    onDownloadDiagnosticsReport: () -> Unit = {},
+    onShareDiagnosticsReport: () -> Unit = {},
+    onClearDiagnosticsLogs: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Kryptic4kImportOverlay(
@@ -333,6 +342,10 @@ fun EditorScreen(
             draftThumbnails = draftThumbnails,
             isLoading = uiState.isLoadingMedia,
             hasActiveAiKey = uiState.aiProviderSettings.hasActiveKey,
+            diagnosticsEventCount = diagnosticsEventCount,
+            onDownloadDiagnosticsReport = onDownloadDiagnosticsReport,
+            onShareDiagnosticsReport = onShareDiagnosticsReport,
+            onClearDiagnosticsLogs = onClearDiagnosticsLogs,
             onOpenApiKeySettings = onOpenApiKeyDialog,
             onNewProject = { cfg ->
                 onSetPendingNewProjectConfig(cfg)
@@ -356,6 +369,8 @@ fun EditorScreen(
                 onClearKey = onClearAiProviderKey,
                 onResetVerification = onResetAiKeyVerification,
                 offlineWhisperState = uiState.offlineWhisperState,
+                installedWhisperModels = uiState.installedWhisperModels,
+                onSelectWhisperModel = onSelectOfflineWhisperModel,
                 onDownloadWhisper = onStartOfflineWhisperDownload,
                 onCancelWhisperDownload = onCancelOfflineWhisperDownload,
                 onDeleteWhisper = onDeleteOfflineWhisperModel,
@@ -710,9 +725,9 @@ fun EditorScreen(
                     // Always honor exact start position on Play transition (fixes scrub-to-0 jump to stale 4-5s frame)
                     (lastSeekAt == 0L && abs(ep.currentPosition - targetSrcMs) > 60L)
                 } else {
-                    (nowElapsed - lastSeekAt > 950L) &&
+                    (nowElapsed - lastSeekAt > 350L) &&
                         ep.playbackState == Player.STATE_READY &&
-                        abs(ep.currentPosition - targetSrcMs) > 450L
+                        abs(ep.currentPosition - targetSrcMs) > 120L
                 }
             } else if (latestIsScrubbing) {
                 (abs(targetSrcMs - lastTarget) > 35L && (!awaitingFrame || nowElapsed - lastSeekAt > 140L)) ||
@@ -784,9 +799,9 @@ fun EditorScreen(
             if (inRange && !proj.isTrackMuted(audio.trackId) && !audio.muted && !muted && audioVolAtPlayhead > 0.001f) {
                 val targetSrc = (audio.trimStartMs + (localPos * spd).toLong()).coerceIn(audio.trimStartMs, audio.trimEndMs)
                 val lastSeekAt = lastSeekAtPerAudio[audio.id] ?: 0L
-                val driftSeek = (nowElapsed - lastSeekAt > 950L) &&
+                val driftSeek = (nowElapsed - lastSeekAt > 350L) &&
                     ap.playbackState == Player.STATE_READY &&
-                    abs(ap.currentPosition - targetSrc) > 450L
+                    abs(ap.currentPosition - targetSrc) > 120L
                 if (lastSeekAt == 0L || driftSeek) {
                     ap.seekTo(targetSrc)
                     lastSeekAtPerAudio[audio.id] = nowElapsed
@@ -992,7 +1007,11 @@ fun EditorScreen(
             onOpenExportSheet = onOpenExportSheet,
             onOpenAiMagicSheet = onOpenAiMagicSheet,
             onOpenAiSubtitlesSheet = onOpenAiSubtitlesSheet,
-            onOpenApiKeySettings = onOpenApiKeyDialog
+            onOpenApiKeySettings = onOpenApiKeyDialog,
+            diagnosticsEventCount = diagnosticsEventCount,
+            onDownloadDiagnosticsReport = onDownloadDiagnosticsReport,
+            onShareDiagnosticsReport = onShareDiagnosticsReport,
+            onClearDiagnosticsLogs = onClearDiagnosticsLogs
         )
     }
 
@@ -1435,6 +1454,8 @@ fun EditorScreen(
             subtitleScope = uiState.aiSubtitleScope,
             onSelectSubtitleScope = onSetAiSubtitleScope,
             offlineWhisperState = uiState.offlineWhisperState,
+            installedWhisperModels = uiState.installedWhisperModels,
+            onSelectWhisperModel = onSelectOfflineWhisperModel,
             onDownloadWhisper = onStartOfflineWhisperDownload,
             onCancelWhisperDownload = onCancelOfflineWhisperDownload,
             onDeleteWhisper = onDeleteOfflineWhisperModel,
@@ -1456,6 +1477,8 @@ fun EditorScreen(
             onClearKey = onClearAiProviderKey,
             onResetVerification = onResetAiKeyVerification,
             offlineWhisperState = uiState.offlineWhisperState,
+            installedWhisperModels = uiState.installedWhisperModels,
+            onSelectWhisperModel = onSelectOfflineWhisperModel,
             onDownloadWhisper = onStartOfflineWhisperDownload,
             onCancelWhisperDownload = onCancelOfflineWhisperDownload,
             onDeleteWhisper = onDeleteOfflineWhisperModel,
@@ -1707,6 +1730,10 @@ private fun EditorStudioHome(
     draftThumbnails: Map<String, Bitmap>,
     isLoading: Boolean,
     hasActiveAiKey: Boolean,
+    diagnosticsEventCount: Int,
+    onDownloadDiagnosticsReport: () -> Unit,
+    onShareDiagnosticsReport: () -> Unit,
+    onClearDiagnosticsLogs: () -> Unit,
     onOpenApiKeySettings: () -> Unit,
     onNewProject: (NewProjectConfig) -> Unit,
     onOpenDraft: (String) -> Unit,
@@ -1716,9 +1743,11 @@ private fun EditorStudioHome(
     var pendingDeleteDraft by remember { mutableStateOf<EditorDraftSummary?>(null) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
+    Box(modifier = modifier.fillMaxSize()) {
     AmbientObsidianBackdrop(
-        modifier = modifier,
+        modifier = Modifier.fillMaxSize(),
         glowCenterYFraction = 0.04f,
         glowRadiusFraction = 0.5f,
         glowAlpha = 0.06f
@@ -1731,6 +1760,16 @@ private fun EditorStudioHome(
                 title = stringResource(id = R.string.app_name),
                 modifier = Modifier.widthIn(max = 720.dp),
                 actions = {
+                    IconButton(
+                        onClick = { showDiagnosticsDialog = true },
+                        modifier = Modifier.testTag("editor_home_diagnostics_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = "Diagnostics Log",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(
                         onClick = onOpenApiKeySettings,
                         modifier = Modifier.testTag("editor_home_ai_key_button")
@@ -2072,6 +2111,110 @@ private fun EditorStudioHome(
         KrypticOpenSourceLicensesDialog(
             onDismiss = { showLicensesDialog = false }
         )
+    }
+
+    if (showDiagnosticsDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Diagnostics Log") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "$diagnosticsEventCount session events recorded locally. API keys and tokens are automatically redacted before export.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showDiagnosticsDialog = false
+                                onDownloadDiagnosticsReport()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_diagnostics_save_button")
+                        ) {
+                            Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showDiagnosticsDialog = false
+                                onShareDiagnosticsReport()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_diagnostics_share_button")
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Share")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showDiagnosticsDialog = false },
+                    modifier = Modifier.testTag("home_diagnostics_close_button")
+                ) { Text("Close") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onClearDiagnosticsLogs,
+                    modifier = Modifier.testTag("home_diagnostics_clear_button")
+                ) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+            }
+        )
+    }
+
+    if (isLoading) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .pointerInput(Unit) {}
+                .testTag("home_preparing_workspace_overlay"),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(18.dp),
+                tonalElevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        strokeWidth = 2.5.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Preparing workspace…",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Loading media metadata & timeline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
     }
 }
 

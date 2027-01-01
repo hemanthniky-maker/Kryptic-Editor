@@ -49,12 +49,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.background
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +93,10 @@ fun KrypticEditorTopBar(
     onOpenAiMagicSheet: () -> Unit = {},
     onOpenAiSubtitlesSheet: () -> Unit = {},
     onOpenApiKeySettings: () -> Unit = {},
+    diagnosticsEventCount: Int = 0,
+    onDownloadDiagnosticsReport: () -> Unit = {},
+    onShareDiagnosticsReport: () -> Unit = {},
+    onClearDiagnosticsLogs: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -107,16 +121,30 @@ fun KrypticEditorTopBar(
             )
         }
 
+        Box(
+            modifier = Modifier
+                .padding(horizontal = 2.dp)
+                .width(1.dp)
+                .height(22.dp)
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        )
+
+        Spacer(modifier = Modifier.width(6.dp))
+
         Column(
             modifier = Modifier
                 .weight(1f)
-                .clickable { showRenameDialog = true }
-                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .semantics { contentDescription = "Rename project: ${project.title}" }
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = "Rename project"
+                ) { showRenameDialog = true }
+                .padding(horizontal = 6.dp, vertical = 4.dp)
                 .testTag("editor_project_title_button")
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
                     text = project.title,
@@ -129,8 +157,8 @@ fun KrypticEditorTopBar(
                 Icon(
                     imageVector = Icons.Rounded.DriveFileRenameOutline,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.size(13.dp)
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    modifier = Modifier.size(15.dp)
                 )
             }
             Text(
@@ -186,6 +214,13 @@ fun KrypticEditorTopBar(
 
     if (showRenameDialog) {
         var nameInput by remember(project.title) { mutableStateOf(project.title) }
+        val commitRename = {
+            val cleaned = nameInput.trim()
+            if (cleaned.isNotBlank()) {
+                onRenameProject(cleaned)
+                showRenameDialog = false
+            }
+        }
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -196,20 +231,39 @@ fun KrypticEditorTopBar(
                     onValueChange = { nameInput = it.take(40) },
                     label = { Text("Project name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { commitRename() }),
+                    trailingIcon = {
+                        if (nameInput.isNotEmpty()) {
+                            IconButton(
+                                onClick = { nameInput = "" },
+                                modifier = Modifier.testTag("rename_project_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear project name",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_project_input")
                 )
             },
             confirmButton = {
                 Button(
                     enabled = nameInput.isNotBlank(),
-                    onClick = {
-                        onRenameProject(nameInput)
-                        showRenameDialog = false
-                    }
+                    onClick = commitRename,
+                    modifier = Modifier.testTag("rename_project_save_button")
                 ) { Text("Save") }
             },
             dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
+                TextButton(
+                    onClick = { showRenameDialog = false },
+                    modifier = Modifier.testTag("rename_project_cancel_button")
+                ) { Text("Cancel") }
             }
         )
     }
@@ -429,6 +483,70 @@ fun KrypticEditorTopBar(
                         Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Open Source Licenses")
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BugReport,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Diagnostics Log ($diagnosticsEventCount events)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    showSettingsDialog = false
+                                    onDownloadDiagnosticsReport()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("diagnostics_download_button")
+                            ) {
+                                Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Save", style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    showSettingsDialog = false
+                                    onShareDiagnosticsReport()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("diagnostics_share_button")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Share", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                onClick = onClearDiagnosticsLogs,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("diagnostics_clear_button")
+                            ) {
+                                Text("Clear", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
                     }
 
                     TextButton(

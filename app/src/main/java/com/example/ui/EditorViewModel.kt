@@ -43,6 +43,8 @@ import com.example.model.AiProvider
 import com.example.model.AiServiceMode
 import com.example.model.AiSubtitleScope
 import com.example.model.AiSubtitlesState
+import com.example.model.OfflineWhisperModel
+import com.example.util.KrypticDiagnostics
 import com.example.model.AnimatableProperty
 import com.example.model.AspectRatioPreset
 import com.example.model.CachedAiSrtInfo
@@ -515,11 +517,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 redoStack.clear()
                 continuousEditBaseline = null
                 lastSavedProject = null
+                val rawDisplayName = imported.first().displayName
+                    .substringBeforeLast('.')
+                    .trim()
+                val isNumericPickerId = rawDisplayName.isEmpty() || Regex("^\\d+$").matches(rawDisplayName)
                 val baseTitle = pending?.title?.trim()?.take(28)?.ifBlank { null }
-                    ?: imported.first().displayName
-                        .substringBeforeLast('.')
-                        .take(28)
-                        .ifBlank { "Untitled Edit" }
+                    ?: if (isNumericPickerId) "Untitled Edit"
+                    else rawDisplayName.take(28).ifBlank { "Untitled Edit" }
+                KrypticDiagnostics.log(
+                    category = "import",
+                    action = "project_created",
+                    details = "clips=${imported.size}, rawNumericId=$isNumericPickerId, title=$baseTitle"
+                )
                 EditorProject(
                     title = baseTitle,
                     aspectRatio = pending?.aspectRatio ?: AspectRatioPreset.ORIGINAL,
@@ -4990,33 +4999,66 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val app = getApplication<Application>()
         viewModelScope.launch {
             ApiKeyManager.observeSettings(app).collect { settings ->
-                _uiState.update { it.copy(aiProviderSettings = settings) }
+                _uiState.update {
+                    it.copy(
+                        aiProviderSettings = settings,
+                        installedWhisperModels = OfflineWhisperManager.installedModels(app)
+                    )
+                }
+                OfflineWhisperManager.refreshState(app, settings.selectedWhisperModel)
             }
         }
     }
 
     private fun observeOfflineWhisperState() {
         val app = getApplication<Application>()
-        OfflineWhisperManager.refreshState(app)
+        val selected = _uiState.value.aiProviderSettings.selectedWhisperModel
+        OfflineWhisperManager.refreshState(app, selected)
+        _uiState.update { it.copy(installedWhisperModels = OfflineWhisperManager.installedModels(app)) }
         viewModelScope.launch {
             OfflineWhisperManager.state.collect { whisperState ->
-                _uiState.update { it.copy(offlineWhisperState = whisperState) }
+                _uiState.update {
+                    it.copy(
+                        offlineWhisperState = whisperState,
+                        installedWhisperModels = OfflineWhisperManager.installedModels(app)
+                    )
+                }
             }
         }
     }
 
+    fun selectOfflineWhisperModel(model: OfflineWhisperModel) {
+        val app = getApplication<Application>()
+        KrypticDiagnostics.log("whisper", "model_selected", "model=${model.id}")
+        viewModelScope.launch {
+            ApiKeyManager.setSelectedWhisperModel(app, model)
+            _uiState.update {
+                it.copy(
+                    aiProviderSettings = it.aiProviderSettings.copy(selectedWhisperModel = model),
+                    installedWhisperModels = OfflineWhisperManager.installedModels(app)
+                )
+            }
+            OfflineWhisperManager.refreshState(app, model)
+        }
+    }
+
     fun startOfflineWhisperDownload() {
-        OfflineWhisperManager.startDownload(getApplication<Application>())
+        val model = _uiState.value.aiProviderSettings.selectedWhisperModel
+        OfflineWhisperManager.startDownload(getApplication<Application>(), model)
     }
 
     fun cancelOfflineWhisperDownload() {
-        OfflineWhisperManager.cancelDownload(getApplication<Application>())
+        val model = _uiState.value.aiProviderSettings.selectedWhisperModel
+        OfflineWhisperManager.cancelDownload(getApplication<Application>(), model)
     }
 
     fun deleteOfflineWhisperModel() {
+        val app = getApplication<Application>()
+        val model = _uiState.value.aiProviderSettings.selectedWhisperModel
         viewModelScope.launch {
-            OfflineWhisperManager.deleteModel(getApplication<Application>())
-            emit(EditorEvent.ShowMessage("Deleted offline Whisper Large v2 model."))
+            OfflineWhisperManager.deleteModel(app, model)
+            _uiState.update { it.copy(installedWhisperModels = OfflineWhisperManager.installedModels(app)) }
+            emit(EditorEvent.ShowMessage("Deleted offline ${model.displayName} model."))
         }
     }
 
@@ -5123,6 +5165,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     is AiServiceJobState.Failed -> {
+                        KrypticDiagnostics.log(
+                            category = "ai",
+                            action = "job_failed",
+                            details = "mode=${svcState.mode.name}, msg=${svcState.message.take(240)}"
+                        )
                         if (svcState.mode == AiServiceMode.SUBTITLES_ONLY) {
                             _uiState.update {
                                 it.copy(aiSubtitlesState = AiSubtitlesState.Failed(svcState.message))
@@ -5822,12 +5869,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         refreshCachedAiSrtInfo()
         val app = getApplication<Application>()
-        OfflineWhisperManager.refreshState(app)
         viewModelScope.launch {
             val settings = ApiKeyManager.getSettings(app)
+            OfflineWhisperManager.refreshState(app, settings.selectedWhisperModel)
             _uiState.update {
                 it.copy(
                     aiProviderSettings = settings,
+                    installedWhisperModels = OfflineWhisperManager.installedModels(app),
                     showAiSubtitlesSheet = true,
                     showAiMagicSheet = false,
                     aiForceRetranscribe = if (it.aiSubtitlesState is AiSubtitlesState.Running) it.aiForceRetranscribe else false,
@@ -5878,26 +5926,32 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val settings = ApiKeyManager.getSettings(app)
             val provider = settings.selectedProvider
             val apiKey = ApiKeyManager.getApiKey(app, provider).orEmpty()
-            val whisperReady = OfflineWhisperManager.isModelReady(app)
+            val resolvedWhisperModel = OfflineWhisperManager.resolveBestInstalledModel(app, settings.selectedWhisperModel)
+            val whisperReady = resolvedWhisperModel != null
             val useOfflineWhisper = whisperReady && (settings.autoUseOfflineWhisper || !provider.supportsAudioUpload || apiKey.isBlank())
 
             if (!useOfflineWhisper && (!provider.supportsAudioUpload || apiKey.isBlank())) {
                 _uiState.update {
                     it.copy(
                         aiSubtitlesState = AiSubtitlesState.Failed(
-                            "Download Whisper Large v2 (offline) below, or connect an audio-capable AI key."
+                            "Download an offline Whisper model below, or connect an audio-capable AI key."
                         )
                     )
                 }
                 return@launch
             }
+            KrypticDiagnostics.log(
+                category = "ai_subtitles",
+                action = "job_start",
+                details = "engine=${if (useOfflineWhisper) (resolvedWhisperModel?.id ?: "whisper") else provider.id}, scope=${state.aiSubtitleScope.name}, force=${state.aiForceRetranscribe}"
+            )
             cancelLazyPreviewProxyGeneration()
             _uiState.update {
                 it.copy(
                     isPlaying = false,
                     aiSubtitlesState = AiSubtitlesState.Running(
                         0.04f,
-                        if (useOfflineWhisper) "Starting offline Whisper Large v2…" else "Preparing audio for subtitles…"
+                        if (useOfflineWhisper) "Starting offline ${resolvedWhisperModel?.displayName ?: "Whisper"}…" else "Preparing audio for subtitles…"
                     )
                 )
             }
@@ -5956,10 +6010,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicDurationMs = 0L,
                 forceRetranscribe = state.aiForceRetranscribe,
                 mode = AiServiceMode.SUBTITLES_ONLY,
-                detectMultiSpeaker = state.aiSubtitlesMultiSpeaker,
+                detectMultiSpeaker = false,
                 safeZonePresetLabel = state.safeZonePreset.label,
                 subtitleTargets = targets,
-                preferOfflineWhisper = useOfflineWhisper
+                preferOfflineWhisper = useOfflineWhisper,
+                selectedWhisperModel = settings.selectedWhisperModel
             )
             val svc = aiService
             if (svc != null && aiServiceBound) {
@@ -5999,7 +6054,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             AiTimelineBuilder.remapSourceCaptionsToTimeline(
                 captions = result.captions,
                 timelineClips = matchingSourceClips,
-                subtitleTrackId = subtitleTrackId
+                subtitleTrackId = subtitleTrackId,
+                speechWindows = result.speechWindows
             )
         } else {
             val aud = sourceAudio!!
@@ -6073,7 +6129,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val mapped = AiTimelineBuilder.remapSourceCaptionsToTimeline(
                 captions = clipRes.captions,
                 timelineClips = listOf(clip),
-                subtitleTrackId = subtitleTrackId
+                subtitleTrackId = subtitleTrackId,
+                speechWindows = clipRes.speechWindows
             )
             newOverlays += mapped
         }

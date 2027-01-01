@@ -63,13 +63,16 @@ object WhisperAudioFrontend {
         }
     }
 
-    private val melFilterbank: Array<FloatArray> by lazy {
-        buildWhisperMelFilterbank(
-            sampleRate = SAMPLE_RATE,
-            nFft = FFT_SIZE,
-            nMels = N_MELS
-        )
-    }
+    private val melFilterbankCache = java.util.concurrent.ConcurrentHashMap<Int, Array<FloatArray>>()
+
+    private fun getMelFilterbank(nMels: Int): Array<FloatArray> =
+        melFilterbankCache.getOrPut(nMels) {
+            buildWhisperMelFilterbank(
+                sampleRate = SAMPLE_RATE,
+                nFft = FFT_SIZE,
+                nMels = nMels
+            )
+        }
 
     private val fftCos: FloatArray by lazy {
         FloatArray(FFT_SIZE / 2) { k -> cos(-2.0 * PI * k / FFT_SIZE).toFloat() }
@@ -236,10 +239,13 @@ object WhisperAudioFrontend {
     }
 
     /**
-     * Computes Whisper-compatible log-Mel spectrogram tensor flattened in row-major `[1, 80, 3000]`.
+     * Computes Whisper-compatible log-Mel spectrogram tensor flattened in row-major `[1, nMels, 3000]`.
+     * Supports 80 mel bins (Base/Small) and 128 mel bins (Large v3 Turbo).
      * Input audio is padded or truncated to 30s (480,000 samples at 16 kHz).
      */
-    fun computeLogMelSpectrogram(samples: FloatArray): FloatArray {
+    fun computeLogMelSpectrogram(samples: FloatArray, nMels: Int = N_MELS): FloatArray {
+        val safeMels = if (nMels == 128) 128 else N_MELS
+        val filterbank = getMelFilterbank(safeMels)
         val padded = FloatArray(CHUNK_SAMPLES)
         val copyLen = min(samples.size, CHUNK_SAMPLES)
         if (copyLen > 0) {
@@ -251,7 +257,7 @@ object WhisperAudioFrontend {
         val real = FloatArray(FFT_SIZE)
         val imag = FloatArray(FFT_SIZE)
         val magSq = FloatArray(N_FREQ_BINS)
-        val logMel = FloatArray(N_MELS * N_FRAMES)
+        val logMel = FloatArray(safeMels * N_FRAMES)
         var maxVal = Float.NEGATIVE_INFINITY
 
         for (frame in 0 until N_FRAMES) {
@@ -277,8 +283,8 @@ object WhisperAudioFrontend {
                 magSq[k] = r * r + im * im
             }
 
-            for (m in 0 until N_MELS) {
-                val weights = melFilterbank[m]
+            for (m in 0 until safeMels) {
+                val weights = filterbank[m]
                 var sum = 0f
                 for (k in 0 until N_FREQ_BINS) {
                     sum += weights[k] * magSq[k]
@@ -378,7 +384,10 @@ object WhisperAudioFrontend {
             val text = decodeTokenIds(curWords, idToToken)
             val start = curStart ?: 0.0
             if (text.isNotBlank() && !isLikelyHallucinatedOrNonSpeech(text)) {
-                rawSegments += Triple(start, chunkDurationSec.coerceAtLeast(start + 0.4), text)
+                val estWordCount = text.split(multiSpaceRegex).count { it.isNotBlank() }.coerceAtLeast(1)
+                val estimatedEnd = (start + max(0.8, estWordCount * 0.42))
+                    .coerceAtMost(chunkDurationSec.coerceAtLeast(start + 0.4))
+                rawSegments += Triple(start, estimatedEnd, text)
             }
         }
 
@@ -452,24 +461,142 @@ object WhisperAudioFrontend {
     }
 
     /**
-     * Filters a full list of cues produced for a clip so ambient noise clips yield an empty list.
+     * Deduplicates cues that overlap in time across Whisper chunk boundaries (even when text differs slightly).
+     */
+    fun deduplicateOverlappingCues(cues: List<AiCaptionPlan>): List<AiCaptionPlan> {
+        if (cues.size <= 1) return cues
+        val sorted = cues.sortedWith(compareBy<AiCaptionPlan> { it.startSec }.thenBy { it.endSec })
+        val result = mutableListOf<AiCaptionPlan>()
+        for (cue in sorted) {
+            val prev = result.lastOrNull()
+            if (prev == null) {
+                result += cue
+                continue
+            }
+            val prevWords = normalizeWords(prev.text)
+            val curWords = normalizeWords(cue.text)
+            val timeGap = cue.startSec - prev.endSec
+            val overlapSec = min(prev.endSec, cue.endSec) - max(prev.startSec, cue.startSec)
+            val minDur = min(
+                (prev.endSec - prev.startSec).coerceAtLeast(0.05),
+                (cue.endSec - cue.startSec).coerceAtLeast(0.05)
+            )
+            val exactMatch = prev.text.equals(cue.text, ignoreCase = true)
+            if (exactMatch && abs(cue.startSec - prev.startSec) < 2.0) {
+                continue
+            }
+            val overlapRatio = (overlapSec / minDur).coerceAtLeast(0.0)
+            if (prevWords.isNotEmpty() && curWords.isNotEmpty() && (overlapSec > 0.05 || timeGap < 0.65)) {
+                val intersection = prevWords.intersect(curWords).size.toDouble()
+                val union = prevWords.union(curWords).size.toDouble().coerceAtLeast(1.0)
+                val jaccard = intersection / union
+                val containment = intersection / min(prevWords.size, curWords.size).toDouble().coerceAtLeast(1.0)
+                val isDuplicate = (jaccard >= 0.60 && (overlapRatio >= 0.25 || timeGap < 0.5)) ||
+                    (containment >= 0.85 && overlapRatio >= 0.35)
+                if (isDuplicate) {
+                    // Keep the cue with more complete text while anchoring cleanly to prev.startSec
+                    val better = if (curWords.size > prevWords.size) {
+                        cue.copy(startSec = min(prev.startSec, cue.startSec), endSec = max(prev.endSec, cue.endSec))
+                    } else {
+                        prev.copy(endSec = max(prev.endSec, cue.endSec))
+                    }
+                    result[result.lastIndex] = better
+                    continue
+                }
+            }
+            // Clamp tiny negative overlap between distinct consecutive cues so lines never stack
+            val adjustedCue = if (cue.startSec < prev.endSec && cue.startSec >= prev.startSec + 0.15) {
+                result[result.lastIndex] = prev.copy(endSec = round2(cue.startSec.coerceAtLeast(prev.startSec + 0.15)))
+                cue
+            } else {
+                cue
+            }
+            result += adjustedCue
+        }
+        return result
+    }
+
+    /**
+     * Splits a long cue at real acoustic speech-window gaps inside `[cue.startSec, cue.endSec]` when available,
+     * falling back to proportional word-length timing when no pause gap overlaps the cue.
+     */
+    fun splitLongCueUsingSpeechWindows(
+        cue: AiCaptionPlan,
+        speechWindows: List<TimeRangeSec>,
+        maxWords: Int = 5
+    ): List<AiCaptionPlan> {
+        val words = cue.text.trim().split(multiSpaceRegex).filter { it.isNotBlank() }
+        if (words.size <= maxWords) return listOf(cue)
+
+        val inside = speechWindows
+            .map { max(cue.startSec, it.startSec) to min(cue.endSec, it.endSec) }
+            .filter { (s, e) -> e - s >= 0.12 }
+            .sortedBy { it.first }
+
+        val targetGroups = words.chunked(maxWords)
+        if (inside.size >= targetGroups.size) {
+            // Merge adjacent windows down to targetGroups.size using the largest gaps as split points
+            val gaps = (0 until inside.lastIndex).map { i ->
+                i to (inside[i + 1].first - inside[i].second)
+            }.sortedByDescending { it.second }
+                .take(targetGroups.size - 1)
+                .map { it.first }
+                .sorted()
+
+            val groupBounds = mutableListOf<Pair<Double, Double>>()
+            var startWinIdx = 0
+            for (splitAfterIdx in gaps) {
+                groupBounds += inside[startWinIdx].first to inside[splitAfterIdx].second
+                startWinIdx = splitAfterIdx + 1
+            }
+            groupBounds += inside[startWinIdx].first to inside.last().second
+
+            if (groupBounds.size == targetGroups.size) {
+                return targetGroups.mapIndexed { idx, group ->
+                    val (s, e) = groupBounds[idx]
+                    cue.copy(
+                        startSec = round2(s),
+                        endSec = round2(e.coerceAtLeast(s + 0.25)),
+                        text = group.joinToString(" ")
+                    )
+                }
+            }
+        }
+
+        // Fallback: proportional character share
+        val segDur = (cue.endSec - cue.startSec).coerceAtLeast(0.35)
+        val totalChars = words.sumOf { it.length.coerceAtLeast(1) }.toDouble()
+        var cursor = cue.startSec
+        return targetGroups.map { group ->
+            val share = group.sumOf { it.length.coerceAtLeast(1) }.toDouble() / totalChars
+            val cueEnd = (cursor + segDur * share).coerceAtMost(cue.endSec).coerceAtLeast(cursor + 0.25)
+            val built = cue.copy(
+                startSec = round2(cursor),
+                endSec = round2(cueEnd),
+                text = group.joinToString(" ")
+            )
+            cursor = cueEnd
+            built
+        }
+    }
+
+    private fun normalizeWords(text: String): Set<String> =
+        text.lowercase(Locale.US)
+            .replace(nonWordRegex, " ")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+            .split(' ')
+            .filter { it.isNotBlank() }
+            .toSet()
+
+    /**
+     * Filters a full list of cues produced for a clip so ambient noise clips yield an empty list
+     * and chunk-boundary overlaps are cleanly deduplicated.
      */
     fun filterHallucinatedCues(cues: List<AiCaptionPlan>): List<AiCaptionPlan> {
         val isSingle = cues.size == 1
         val filtered = cues.filterNot { isLikelyHallucinatedOrNonSpeech(it.text, isSingleCueInClip = isSingle) }
-        // Deduplicate consecutive identical cues (Whisper chunk overlap boundary artifact)
-        val deduped = mutableListOf<AiCaptionPlan>()
-        for (cue in filtered.sortedBy { it.startSec }) {
-            val prev = deduped.lastOrNull()
-            if (prev != null &&
-                prev.text.equals(cue.text, ignoreCase = true) &&
-                abs(cue.startSec - prev.startSec) < 2.0
-            ) {
-                continue
-            }
-            deduped += cue
-        }
-        return deduped
+        return deduplicateOverlappingCues(filtered)
     }
 
     private fun fftRadix2(real: FloatArray, imag: FloatArray) {

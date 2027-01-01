@@ -18,10 +18,14 @@ import com.example.model.EditorClip
 import com.example.model.EditorProject
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
+import com.example.model.AspectRatioPreset
 import com.example.model.FaceSample
+import com.example.model.OfflineWhisperModel
 import com.example.model.OfflineWhisperState
+import com.example.model.SafeZoneGeometry
 import com.example.model.SafeZonePreset
 import com.example.model.TimeRangeSec
+import com.example.util.KrypticDiagnostics
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -180,39 +184,118 @@ class Phase123AiUpgradeTest {
     // --- Phase 1: OfflineWhisperManager lifecycle ---
 
     @Test
-    fun offlineWhisperManager_modelLifecycle_readyAndDeleteWorkInAppFilesDir() {
+    fun offlineWhisperManager_threeModelRegistry_readyAndDeleteWorkInAppFilesDir() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val dir = OfflineWhisperManager.modelDir(context)
-        assertTrue(dir.path.endsWith("whisper_large_v2"))
-        assertTrue(OfflineWhisperManager.requiredArtifacts.any { it.fileName == "encoder_model_q4.onnx" })
-        assertTrue(OfflineWhisperManager.requiredArtifacts.any { it.fileName == "decoder_model_merged_q4.onnx" })
+        val smallModel = OfflineWhisperModel.SMALL
+        val dir = OfflineWhisperManager.modelDir(context, smallModel)
+        assertTrue(dir.path.endsWith("whisper_small"))
+        assertEquals(80, OfflineWhisperModel.BASE.numMelBins)
+        assertEquals(80, OfflineWhisperModel.SMALL.numMelBins)
+        assertEquals(128, OfflineWhisperModel.LARGE_V3_TURBO.numMelBins)
+        assertEquals(4, OfflineWhisperModel.LARGE_V3_TURBO.numDecoderLayers)
+        assertTrue(OfflineWhisperManager.requiredArtifacts(smallModel).any { it.fileName == "encoder_model_q4.onnx" })
+        assertTrue(OfflineWhisperManager.requiredArtifacts(smallModel).any { it.fileName == "decoder_model_merged_q4.onnx" })
         dir.deleteRecursively()
-        OfflineWhisperManager.refreshState(context)
-        assertFalse(OfflineWhisperManager.isModelReady(context))
+        OfflineWhisperManager.refreshState(context, smallModel)
+        assertFalse(OfflineWhisperManager.isModelReady(context, smallModel))
         assertTrue(OfflineWhisperManager.state.value is OfflineWhisperState.NotInstalled)
 
-        // Legacy whisper_tiny_en folder is also cleaned up on delete
-        val legacyDir = File(context.filesDir, "ai_models/whisper_tiny_en").apply { mkdirs() }
-        File(legacyDir, "dummy.bin").writeText("old")
+        // Both legacy folders are cleaned up on delete
+        val legacyTinyDir = File(context.filesDir, "ai_models/whisper_tiny_en").apply { mkdirs() }
+        val legacyV2Dir = File(context.filesDir, "ai_models/whisper_large_v2").apply { mkdirs() }
+        File(legacyTinyDir, "dummy.bin").writeText("old")
+        File(legacyV2Dir, "dummy.bin").writeText("old_v2")
 
         // Create sparse placeholder files meeting requiredArtifacts minBytes
         dir.mkdirs()
-        OfflineWhisperManager.requiredArtifacts.forEach { art ->
+        OfflineWhisperManager.requiredArtifacts(smallModel).forEach { art ->
             RandomAccessFile(File(dir, art.fileName), "rw").use { raf ->
                 raf.setLength(art.minBytes + 1024L)
             }
         }
-        OfflineWhisperManager.refreshState(context)
-        assertTrue(OfflineWhisperManager.isModelReady(context))
-        assertTrue(OfflineWhisperManager.installedSizeBytes(context) > 0L)
+        OfflineWhisperManager.refreshState(context, smallModel)
+        assertTrue(OfflineWhisperManager.isModelReady(context, smallModel))
+        assertTrue(smallModel in OfflineWhisperManager.installedModels(context))
+        assertTrue(OfflineWhisperManager.installedSizeBytes(context, smallModel) > 0L)
         val readyState = OfflineWhisperManager.state.value as OfflineWhisperState.Ready
-        assertTrue(readyState.variantLabel.contains("Large v2"))
+        assertEquals(smallModel, readyState.model)
+        assertTrue(readyState.variantLabel.contains("Small"))
 
-        runBlocking { OfflineWhisperManager.deleteModel(context) }
-        assertFalse(OfflineWhisperManager.isModelReady(context))
-        assertFalse(legacyDir.exists())
-        assertEquals(0L, OfflineWhisperManager.installedSizeBytes(context))
+        runBlocking { OfflineWhisperManager.deleteModel(context, smallModel) }
+        assertFalse(OfflineWhisperManager.isModelReady(context, smallModel))
+        assertFalse(legacyTinyDir.exists())
+        assertFalse(legacyV2Dir.exists())
+        assertEquals(0L, OfflineWhisperManager.installedSizeBytes(context, smallModel))
         assertTrue(OfflineWhisperManager.state.value is OfflineWhisperState.NotInstalled)
+    }
+
+    @Test
+    fun whisperAudioFrontend_supports128MelDedupsOverlapsAndClampsTail() {
+        val mel128 = WhisperAudioFrontend.computeLogMelSpectrogram(FloatArray(16_000), nMels = 128)
+        assertEquals(128 * WhisperAudioFrontend.N_FRAMES, mel128.size)
+
+        // Unclosed trailing segment must NOT stretch to full 30s chunkDurationSec
+        val vocab = mapOf(100 to "Hello", 101 to "world")
+        val unclosedTokens = listOf(WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN + 100, 100, 101, WhisperAudioFrontend.TOKEN_EOT)
+        val tailCues = WhisperAudioFrontend.parseTimestampedSegments(
+            generatedTokens = unclosedTokens,
+            idToToken = vocab,
+            chunkOffsetSec = 0.0,
+            chunkDurationSec = 30.0
+        )
+        assertEquals(1, tailCues.size)
+        assertTrue("Trailing cue stretched too far: ${tailCues.first().endSec}", tailCues.first().endSec < 5.0)
+
+        // Slightly different text across overlapping chunk boundary deduplicates cleanly
+        val overlapCues = listOf(
+            AiCaptionPlan(startSec = 10.0, endSec = 12.0, text = "We should test this now", speaker = 1),
+            AiCaptionPlan(startSec = 11.4, endSec = 13.0, text = "We should test this now please", speaker = 1),
+            AiCaptionPlan(startSec = 13.5, endSec = 15.0, text = "Next sentence here", speaker = 1)
+        )
+        val deduped = WhisperAudioFrontend.deduplicateOverlappingCues(overlapCues)
+        assertEquals(2, deduped.size)
+        assertTrue(deduped.first().text.contains("please"))
+    }
+
+    @Test
+    fun safeZoneGeometry_adaptsInsetsAcrossAspectRatios() {
+        val vertical = SafeZoneGeometry.computeInsets(SafeZonePreset.REELS, AspectRatioPreset.R_9_16)
+        assertNotNull(vertical)
+        assertTrue(vertical!!.bottomFrac >= 0.22f)
+        assertEquals(null, vertical.actionSafeFrac)
+
+        val wide = SafeZoneGeometry.computeInsets(SafeZonePreset.REELS, AspectRatioPreset.R_16_9)
+        assertNotNull(wide)
+        assertEquals(0.05f, wide!!.actionSafeFrac)
+        assertTrue(wide.bottomFrac <= 0.14f)
+
+        val square = SafeZoneGeometry.computeInsets(SafeZonePreset.UNIVERSAL, AspectRatioPreset.R_1_1)
+        assertNotNull(square)
+        assertEquals(0.06f, square!!.leftFrac)
+
+        val fourFive = SafeZoneGeometry.computeInsets(SafeZonePreset.UNIVERSAL, AspectRatioPreset.R_4_5)
+        assertNotNull(fourFive)
+        assertTrue(fourFive!!.label.contains("4:5"))
+
+        val fourThree = SafeZoneGeometry.computeInsets(SafeZonePreset.UNIVERSAL, AspectRatioPreset.R_4_3)
+        assertNotNull(fourThree)
+        assertEquals(0.04f, fourThree!!.actionSafeFrac)
+
+        val origLandscape = SafeZoneGeometry.computeInsets(SafeZonePreset.TIKTOK, AspectRatioPreset.ORIGINAL, 1920, 1080)
+        assertTrue(origLandscape!!.label.contains("16:9"))
+    }
+
+    @Test
+    fun krypticDiagnostics_redactsSecretsAndTokens() {
+        val fakeGoogle = "AIza" + "SyD1234567890abcdefghijklmnop"
+        val fakeOpenAi = "sk-" + "proj-99999999999999999999"
+        val fakeGroq = "gsk_" + "abc123456789012345"
+        val raw = "Error calling API with key $fakeGoogle and Bearer $fakeOpenAi $fakeGroq"
+        val redacted = KrypticDiagnostics.redactSecrets(raw)
+        assertFalse(redacted.contains(fakeGoogle))
+        assertFalse(redacted.contains(fakeOpenAi))
+        assertFalse(redacted.contains(fakeGroq))
+        assertTrue(redacted.contains("[REDACTED]"))
     }
 
     // --- Phase 2: AiPlanValidator & AiToolExecutor ---

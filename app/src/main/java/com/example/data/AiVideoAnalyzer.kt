@@ -121,8 +121,29 @@ object AiVideoAnalyzer {
     }
 
     /**
+     * Probes the container-level delta (`audioStream.start_time - videoStream.start_time`) in seconds
+     * so extracted audio cues stay locked to the video timeline even when audio has an edit-list delay.
+     */
+    fun probeAudioStartOffsetSec(videoPath: String): Double {
+        if (videoPath.isBlank()) return 0.0
+        return runCatching {
+            val info = com.arthenica.ffmpegkit.FFprobeKit.getMediaInformation(videoPath)?.mediaInformation
+                ?: return@runCatching 0.0
+            val streams = info.streams ?: return@runCatching 0.0
+            val videoStart = streams.firstOrNull { it.type.equals("video", ignoreCase = true) }
+                ?.allProperties?.optString("start_time")?.toDoubleOrNull() ?: 0.0
+            val audioStart = streams.firstOrNull { it.type.equals("audio", ignoreCase = true) }
+                ?.allProperties?.optString("start_time")?.toDoubleOrNull() ?: return@runCatching 0.0
+            val delta = audioStart - videoStart
+            if (delta.isFinite()) delta.coerceIn(-2.0, 2.0) else 0.0
+        }.getOrDefault(0.0)
+    }
+
+    /**
      * Extracts speech vs. silence ranges, compact MP3/transcript audio context,
      * music beat timestamps, and multi-face X positions.
+     * When [fastSubtitleMode] is true, skips silencedetect, beat detection, and the 240-frame ML Kit
+     * face scan so cloud subtitle generation finishes dramatically faster.
      */
     suspend fun analyze(
         context: Context,
@@ -134,14 +155,81 @@ object AiVideoAnalyzer {
         provider: AiProvider = AiProvider.GEMINI,
         musicPath: String? = null,
         skipAudioExtraction: Boolean = false,
+        fastSubtitleMode: Boolean = false,
         onSessionCreated: (Long) -> Unit = {},
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): AiMediaAnalysis = withContext(Dispatchers.IO) {
         val durationSec = (durationMs.coerceAtLeast(300L) / 1000.0)
+        val audioOffsetSec = if (hasAudio) probeAudioStartOffsetSec(videoPath) else 0.0
         val tempDir = File(context.cacheDir, "ai_analyze_${UUID.randomUUID().toString().take(8)}")
         tempDir.mkdirs()
 
         try {
+            if (fastSubtitleMode) {
+                val maxSec = min(MAX_CLOUD_AUDIO_SECONDS, max(1, ceil(durationSec).toInt()))
+                var videoPcmBytes: ByteArray? = null
+                var fineSpeechWindows: List<TimeRangeSec> = emptyList()
+                var audioMp3Base64: String? = null
+                var audioMp3Bytes: ByteArray? = null
+
+                if (hasAudio && !skipAudioExtraction && provider.supportsAudioUpload) {
+                    onProgress(0.18f, "Extracting speech audio…")
+                    val mp3File = File(tempDir, "temp_audio.mp3")
+                    val mp3Args = buildMp3ExtractionArgs(
+                        inputVideoPath = videoPath,
+                        outputMp3Path = mp3File.absolutePath,
+                        maxDurationSec = maxSec
+                    )
+                    val mp3Run = MediaProcessor.executeCommand(
+                        arguments = mp3Args,
+                        expectedDurationMs = durationMs,
+                        onSessionCreated = onSessionCreated
+                    )
+                    if (mp3Run.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
+                    if (mp3Run.succeeded && mp3File.exists() && mp3File.length() in 1L..MAX_AUDIO_MP3_BYTES.toLong()) {
+                        val bytes = mp3File.readBytes()
+                        audioMp3Bytes = bytes
+                        if (provider == AiProvider.GEMINI) {
+                            audioMp3Base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        }
+                    }
+                    runCatching { mp3File.delete() }
+
+                    coroutineContext.ensureActive()
+                    // Light PCM extraction solely for pause-aware speech window alignment & silent-clip skip
+                    onProgress(0.36f, "Mapping speech timing…")
+                    val pcm = extractMonoPcmBytes(
+                        videoPath = videoPath,
+                        tempDir = tempDir,
+                        maxSec = maxSec,
+                        onSessionCreated = onSessionCreated
+                    )
+                    if (pcm != null && pcm.isNotEmpty()) {
+                        videoPcmBytes = pcm
+                        fineSpeechWindows = extractFineSpeechWindows(pcm, PCM_SAMPLE_RATE)
+                    }
+                }
+
+                return@withContext AiMediaAnalysis(
+                    durationSec = durationSec,
+                    width = width.coerceAtLeast(240),
+                    height = height.coerceAtLeast(240),
+                    hasAudio = hasAudio,
+                    silenceRanges = emptyList(),
+                    speechRanges = fineSpeechWindows,
+                    beatTimestampsSec = emptyList(),
+                    faceSamples = emptyList(),
+                    audioMp3Base64 = audioMp3Base64,
+                    audioMp3Bytes = audioMp3Bytes,
+                    spokenTranscript = null,
+                    fineSpeechWindows = fineSpeechWindows,
+                    detectedSpeakerCount = 1,
+                    rawPcmBytes = videoPcmBytes,
+                    pcmSampleRateHz = PCM_SAMPLE_RATE,
+                    videoPath = videoPath,
+                    audioStartOffsetSec = audioOffsetSec
+                )
+            }
             // 1. Silence & speech detection via LGPL-safe FFmpeg silencedetect filter
             val (silenceRanges, speechRanges) = if (hasAudio) {
                 onProgress(0.06f, "Detecting speech & silences…")
@@ -307,7 +395,8 @@ object AiVideoAnalyzer {
                 detectedSpeakerCount = maxVisibleFaces,
                 rawPcmBytes = videoPcmBytes,
                 pcmSampleRateHz = PCM_SAMPLE_RATE,
-                videoPath = videoPath
+                videoPath = videoPath,
+                audioStartOffsetSec = audioOffsetSec
             )
         } finally {
             runCatching { tempDir.deleteRecursively() }

@@ -47,6 +47,79 @@ enum class SafeZonePreset(val label: String, val shortLabel: String) {
     }
 }
 
+data class SafeZoneInsets(
+    val topFrac: Float,
+    val bottomFrac: Float,
+    val rightFrac: Float,
+    val leftFrac: Float,
+    val label: String,
+    val actionSafeFrac: Float? = null
+)
+
+object SafeZoneGeometry {
+    fun resolveFormFactorRatio(
+        aspectRatio: AspectRatioPreset,
+        sourceWidth: Int = 1080,
+        sourceHeight: Int = 1920
+    ): Float = aspectRatio.ratio ?: run {
+        val w = sourceWidth.coerceAtLeast(1).toFloat()
+        val h = sourceHeight.coerceAtLeast(1).toFloat()
+        (w / h).coerceIn(0.25f, 4.0f)
+    }
+
+    fun computeInsets(
+        preset: SafeZonePreset,
+        aspectRatio: AspectRatioPreset,
+        sourceWidth: Int = 1080,
+        sourceHeight: Int = 1920
+    ): SafeZoneInsets? {
+        if (preset == SafeZonePreset.OFF) return null
+        val ratio = resolveFormFactorRatio(aspectRatio, sourceWidth, sourceHeight)
+        return when {
+            // Vertical 9:16 (Reels / TikTok / Shorts full-screen overlay UI)
+            ratio <= 0.75f -> when (preset) {
+                SafeZonePreset.REELS -> SafeZoneInsets(0.11f, 0.24f, 0.16f, 0.05f, "Reels 9:16")
+                SafeZonePreset.TIKTOK -> SafeZoneInsets(0.10f, 0.26f, 0.17f, 0.05f, "TikTok 9:16")
+                SafeZonePreset.SHORTS -> SafeZoneInsets(0.10f, 0.22f, 0.16f, 0.05f, "Shorts 9:16")
+                SafeZonePreset.UNIVERSAL -> SafeZoneInsets(0.12f, 0.26f, 0.18f, 0.05f, "All 9:16")
+                SafeZonePreset.OFF -> null
+            }
+            // Wide landscape 16:9 (broadcast Action 5% / Title 10% + YouTube bottom bar clearance)
+            ratio >= 1.50f -> when (preset) {
+                SafeZonePreset.UNIVERSAL, SafeZonePreset.SHORTS -> SafeZoneInsets(
+                    topFrac = 0.10f,
+                    bottomFrac = 0.14f,
+                    rightFrac = 0.10f,
+                    leftFrac = 0.10f,
+                    label = "16:9 Title & Player",
+                    actionSafeFrac = 0.05f
+                )
+                else -> SafeZoneInsets(
+                    topFrac = 0.10f,
+                    bottomFrac = 0.12f,
+                    rightFrac = 0.10f,
+                    leftFrac = 0.10f,
+                    label = "16:9 Title Safe",
+                    actionSafeFrac = 0.05f
+                )
+            }
+            // Feed formats: 4:5, 1:1, 4:3 (platform UI sits outside frame; only clean edge margin needed)
+            else -> {
+                val ratioTag = if (ratio < 0.90f) "4:5" else if (ratio <= 1.15f) "1:1" else "4:3"
+                val isClassicLandscape = ratio > 1.15f
+                SafeZoneInsets(
+                    topFrac = if (isClassicLandscape) 0.08f else 0.06f,
+                    bottomFrac = if (isClassicLandscape) 0.08f else 0.06f,
+                    rightFrac = if (isClassicLandscape) 0.08f else 0.06f,
+                    leftFrac = if (isClassicLandscape) 0.08f else 0.06f,
+                    label = "$ratioTag Feed Safe",
+                    actionSafeFrac = if (isClassicLandscape) 0.04f else null
+                )
+            }
+        }
+    }
+}
+
 enum class EditorToolTab(val label: String) {
     EDIT("Edit"),
     TRANSFORM("Transform"),
@@ -916,7 +989,7 @@ data class EditorUiState(
     val showAiMagicSheet: Boolean = false,
     val showAiSubtitlesSheet: Boolean = false,
     val showSubtitleStudio: Boolean = false,
-    val aiSubtitlesMultiSpeaker: Boolean = true,
+    val aiSubtitlesMultiSpeaker: Boolean = false,
     val aiSubtitlesState: AiSubtitlesState = AiSubtitlesState.Idle,
     val aiUsageMap: Map<AiProvider, AiProviderUsageSnapshot> = emptyMap(),
     val aiMusicUriString: String? = null,
@@ -932,6 +1005,7 @@ data class EditorUiState(
     val previewProxyPaths: Map<String, String> = emptyMap(),
     val discoveredModelsMap: Map<AiProvider, List<String>> = emptyMap(),
     val offlineWhisperState: OfflineWhisperState = OfflineWhisperState.NotInstalled,
+    val installedWhisperModels: Set<OfflineWhisperModel> = emptySet(),
     val aiSubtitleScope: AiSubtitleScope = AiSubtitleScope.ALL_SPEAKING_CLIPS,
     val aiCopilotHistory: List<AiCopilotTurn> = emptyList(),
     val aiPendingPlanPreview: AiPendingPlanPreview? = null

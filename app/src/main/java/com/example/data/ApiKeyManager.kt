@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AiProvider
 import com.example.model.AiProviderConfigEntry
 import com.example.model.AiProviderSettings
+import com.example.model.OfflineWhisperModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -37,6 +38,7 @@ object ApiKeyManager {
 
     private val KEY_SELECTED_PROVIDER = stringPreferencesKey("ai_selected_provider")
     private val KEY_AUTO_USE_OFFLINE_WHISPER = booleanPreferencesKey("ai_auto_use_offline_whisper")
+    private val KEY_SELECTED_WHISPER_MODEL = stringPreferencesKey("ai_selected_whisper_model")
     private val KEY_CUSTOM_EDITING_RULES = stringPreferencesKey("ai_custom_editing_rules")
     private val KEY_PREVIEW_PLAN_BEFORE_APPLY = booleanPreferencesKey("ai_preview_plan_before_apply")
 
@@ -130,6 +132,7 @@ object ApiKeyManager {
                 selectedProvider = AiProvider.fromId(prefs[KEY_SELECTED_PROVIDER]),
                 configs = configs,
                 autoUseOfflineWhisper = prefs[KEY_AUTO_USE_OFFLINE_WHISPER] ?: false,
+                selectedWhisperModel = OfflineWhisperModel.fromId(prefs[KEY_SELECTED_WHISPER_MODEL]),
                 customEditingRules = prefs[KEY_CUSTOM_EDITING_RULES].orEmpty(),
                 previewPlanBeforeApply = prefs[KEY_PREVIEW_PLAN_BEFORE_APPLY] ?: false
             )
@@ -190,6 +193,12 @@ object ApiKeyManager {
     suspend fun setAutoUseOfflineWhisper(context: Context, enabled: Boolean) {
         context.aiSettingsDataStore.edit { prefs ->
             prefs[KEY_AUTO_USE_OFFLINE_WHISPER] = enabled
+        }
+    }
+
+    suspend fun setSelectedWhisperModel(context: Context, model: OfflineWhisperModel) {
+        context.aiSettingsDataStore.edit { prefs ->
+            prefs[KEY_SELECTED_WHISPER_MODEL] = model.id
         }
     }
 
