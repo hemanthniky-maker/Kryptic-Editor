@@ -910,7 +910,7 @@ fun KrypticAiApiKeyDialog(
                 onResetUsage = { onResetUsage(selectedProvider) }
             )
 
-            // On-demand downloadable Offline Speech Model (Whisper Tiny)
+            // On-demand downloadable Offline Speech Model (Whisper Large v2)
             OfflineWhisperModelCard(
                 whisperState = offlineWhisperState,
                 autoUseEnabled = settings.autoUseOfflineWhisper,
@@ -1967,7 +1967,7 @@ fun KrypticAiSubtitlesBottomSheet(
                 }
             }
 
-            // On-demand downloadable Offline Speech Model (Whisper Tiny)
+            // On-demand downloadable Offline Speech Model (Whisper Large v2)
             OfflineWhisperModelCard(
                 whisperState = offlineWhisperState,
                 autoUseEnabled = providerSettings.autoUseOfflineWhisper,
@@ -1979,7 +1979,7 @@ fun KrypticAiSubtitlesBottomSheet(
             )
 
             if (!whisperReady && !activeProvider.supportsAudioUpload) {
-                AiErrorBanner("Download Whisper Tiny above for offline subtitles, or tap the provider bar to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
+                AiErrorBanner("Download Whisper Large v2 above for offline subtitles, or tap the provider bar to pick Groq, Gemini, Cloudflare, Hugging Face, Vercel AI, or OpenAI.")
             }
 
             when (subtitlesState) {
@@ -2086,12 +2086,12 @@ fun OfflineWhisperModelCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Offline Speech Model (Whisper Tiny)",
+                        text = "Offline Speech Model (Whisper Large v2)",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     val subtitle = when (whisperState) {
-                        OfflineWhisperState.NotInstalled -> "Not downloaded · ~42 MB · Works offline & filters non-dialogue"
+                        OfflineWhisperState.NotInstalled -> "Not downloaded · ~1.17 GB · Works offline (Multilingual)"
                         is OfflineWhisperState.Downloading -> "${whisperState.currentFileLabel} · ${whisperState.bytesRead / (1024 * 1024)} / ${whisperState.totalBytes / (1024 * 1024)} MB"
                         is OfflineWhisperState.Ready -> "Ready · ${whisperState.sizeBytes / (1024 * 1024)} MB on device · ${whisperState.variantLabel}"
                         is OfflineWhisperState.Error -> whisperState.message
@@ -2119,7 +2119,7 @@ fun OfflineWhisperModelCard(
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Download (~42 MB)", fontWeight = FontWeight.SemiBold)
+                        Text("Download (~1.17 GB)", fontWeight = FontWeight.SemiBold)
                     }
                 }
                 is OfflineWhisperState.Downloading -> {

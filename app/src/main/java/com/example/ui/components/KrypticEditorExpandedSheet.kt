@@ -10,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
@@ -91,6 +94,7 @@ import com.example.model.EditorTextOverlay
 import com.example.model.HslBandShift
 import com.example.model.Keyframe
 import com.example.model.KeyframeInterpolator
+import com.example.model.TextAnimationStyle
 import com.example.ui.theme.KrypticMonoStyle
 import java.util.Locale
 import kotlin.math.abs
@@ -194,7 +198,7 @@ fun KrypticEditorExpandedToolSheet(
     val tabTitles: List<String> = when (sheet) {
         EditorSheetType.COLOR -> listOf("Adjust", "White balance", "HSL", "Detail", "Presets")
         EditorSheetType.TRANSFORM -> listOf("Position", "Scale & Angle", "Opacity")
-        EditorSheetType.TEXT_STYLE -> listOf("Fonts", "Colors", "Pill Style")
+        EditorSheetType.TEXT_STYLE -> listOf("Fonts", "Colors", "Pill Style", "Animate")
         EditorSheetType.TRIM -> if (resolvedAudio != null && activeAudioClip != null) listOf("Trim", "Position") else emptyList()
         EditorSheetType.SPEED,
         EditorSheetType.DURATION,
@@ -752,7 +756,8 @@ fun KrypticEditorExpandedToolSheet(
                             subTab = when (safeTabIdx) {
                                 0 -> 4 // Fonts (206 bundled Google Fonts)
                                 1 -> 2 // Colors (Full-spectrum HSV)
-                                else -> 3 // Pill Style
+                                2 -> 3 // Pill Style
+                                else -> 5 // Animate (Entrance + Keyframe Motion Presets)
                             },
                             project = project,
                             activeText = activeText,
@@ -1612,7 +1617,7 @@ private fun ExpandedTextContent(
             }
         }
 
-        else -> { // Pill Style
+        3 -> { // Pill Style
             SheetPillButton(
                 label = if (activeText.hasBackgroundPill) "Background Pill Enabled" else "Enable Background Pill",
                 selected = activeText.hasBackgroundPill,
@@ -1658,6 +1663,150 @@ private fun ExpandedTextContent(
                     onValueChange = { v -> onUpdateText(activeText.id, false) { it.copy(pillPaddingVFactor = v) } },
                     onValueChangeFinished = onCommitContinuousEdit,
                     onReset = { onUpdateText(activeText.id, true) { it.copy(pillPaddingVFactor = 0.28f) } }
+                )
+            }
+        }
+
+        else -> { // 5: Entrance Animations & Keyframe Motion Presets
+            @OptIn(ExperimentalLayoutApi::class)
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Entrance Reveal",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TextAnimationStyle.entries.forEach { style ->
+                        val isSelected = activeText.animationStyle == style
+                        SheetPillButton(
+                            label = style.label,
+                            icon = if (isSelected) Icons.Rounded.Check else null,
+                            selected = isSelected,
+                            testTag = "text_anim_${style.id}",
+                            onClick = {
+                                onUpdateText(activeText.id, true) { it.copy(animationStyle = style) }
+                            }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
+
+                Text(
+                    text = "Keyframe Motion Presets",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                val durSec = (activeText.durationMs / 1000.0).coerceAtLeast(0.25)
+                val fadeDur = minOf(0.35, durSec * 0.28)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SheetPillButton(
+                        label = "Fade In & Out",
+                        icon = Icons.Rounded.AutoAwesome,
+                        selected = activeText.keyframes[AnimatableProperty.OPACITY]?.size == 4,
+                        testTag = "text_motion_fade_io",
+                        onClick = {
+                            onUpdateText(activeText.id, true) { ov ->
+                                val op = ov.opacity.coerceIn(0.1f, 1f)
+                                val fadeKfs = listOf(
+                                    Keyframe(timeOffsetSec = 0.0, value = 0f, easing = EasingType.EASE_OUT),
+                                    Keyframe(timeOffsetSec = fadeDur, value = op, easing = EasingType.LINEAR),
+                                    Keyframe(timeOffsetSec = (durSec - fadeDur).coerceAtLeast(fadeDur + 0.02), value = op, easing = EasingType.EASE_IN),
+                                    Keyframe(timeOffsetSec = durSec, value = 0f, easing = EasingType.EASE_IN)
+                                )
+                                ov.copy(keyframes = ov.keyframes + (AnimatableProperty.OPACITY to fadeKfs))
+                            }
+                        }
+                    )
+                    SheetPillButton(
+                        label = "Drift Up",
+                        icon = Icons.Rounded.AutoAwesome,
+                        selected = !activeText.keyframes[AnimatableProperty.POSITION_Y].isNullOrEmpty(),
+                        testTag = "text_motion_drift_up",
+                        onClick = {
+                            onUpdateText(activeText.id, true) { ov ->
+                                val startY = (ov.normalizedY + 0.035f).coerceIn(0.08f, 0.92f)
+                                val endY = (ov.normalizedY - 0.035f).coerceIn(0.08f, 0.92f)
+                                val yKfs = listOf(
+                                    Keyframe(timeOffsetSec = 0.0, value = startY, easing = EasingType.EASE_OUT),
+                                    Keyframe(timeOffsetSec = durSec, value = endY, easing = EasingType.EASE_IN_OUT)
+                                )
+                                val op = ov.opacity.coerceIn(0.1f, 1f)
+                                val opKfs = listOf(
+                                    Keyframe(timeOffsetSec = 0.0, value = 0f, easing = EasingType.EASE_OUT),
+                                    Keyframe(timeOffsetSec = fadeDur, value = op, easing = EasingType.LINEAR),
+                                    Keyframe(timeOffsetSec = durSec, value = op, easing = EasingType.LINEAR)
+                                )
+                                ov.copy(
+                                    keyframes = ov.keyframes +
+                                        (AnimatableProperty.POSITION_Y to yKfs) +
+                                        (AnimatableProperty.OPACITY to opKfs)
+                                )
+                            }
+                        }
+                    )
+                    SheetPillButton(
+                        label = "Zoom Pulse",
+                        icon = Icons.Rounded.AutoAwesome,
+                        selected = (activeText.keyframes[AnimatableProperty.SCALE]?.size ?: 0) >= 3,
+                        testTag = "text_motion_zoom_pulse",
+                        onClick = {
+                            onUpdateText(activeText.id, true) { ov ->
+                                val baseScale = ov.scale.coerceIn(0.4f, 2.5f)
+                                val peakScale = (baseScale * 1.15f).coerceIn(0.4f, 3.0f)
+                                val sKfs = listOf(
+                                    Keyframe(timeOffsetSec = 0.0, value = baseScale, easing = EasingType.EASE_IN_OUT),
+                                    Keyframe(timeOffsetSec = durSec * 0.5, value = peakScale, easing = EasingType.EASE_IN_OUT),
+                                    Keyframe(timeOffsetSec = durSec, value = baseScale, easing = EasingType.EASE_IN_OUT)
+                                )
+                                ov.copy(keyframes = ov.keyframes + (AnimatableProperty.SCALE to sKfs))
+                            }
+                        }
+                    )
+                    SheetPillButton(
+                        label = "Tilt Sway",
+                        icon = Icons.Rounded.AutoAwesome,
+                        selected = !activeText.keyframes[AnimatableProperty.ROTATION].isNullOrEmpty(),
+                        testTag = "text_motion_tilt_sway",
+                        onClick = {
+                            onUpdateText(activeText.id, true) { ov ->
+                                val baseRot = ov.rotationDeg.coerceIn(-170f, 170f)
+                                val rKfs = listOf(
+                                    Keyframe(timeOffsetSec = 0.0, value = (baseRot - 4f).coerceIn(-180f, 180f), easing = EasingType.EASE_IN_OUT),
+                                    Keyframe(timeOffsetSec = durSec * 0.5, value = (baseRot + 4f).coerceIn(-180f, 180f), easing = EasingType.EASE_IN_OUT),
+                                    Keyframe(timeOffsetSec = durSec, value = (baseRot - 2f).coerceIn(-180f, 180f), easing = EasingType.EASE_IN_OUT)
+                                )
+                                ov.copy(keyframes = ov.keyframes + (AnimatableProperty.ROTATION to rKfs))
+                            }
+                        }
+                    )
+                    if (activeText.hasKeyframes || activeText.animationStyle != TextAnimationStyle.NONE) {
+                        SheetPillButton(
+                            label = "Clear Motion",
+                            icon = Icons.Rounded.Refresh,
+                            selected = false,
+                            testTag = "text_motion_clear",
+                            onClick = {
+                                onUpdateText(activeText.id, true) { ov ->
+                                    ov.copy(
+                                        animationStyle = TextAnimationStyle.NONE,
+                                        keyframes = emptyMap()
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+                Text(
+                    text = "Tip: Fine-tune custom X/Y, Scale, Angle & Opacity diamonds under Transform or in the Premiere keyframe strip above.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

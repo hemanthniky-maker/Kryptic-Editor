@@ -786,14 +786,14 @@ class AiMagicEditUnitTest {
         assertTrue(cfCues.isNotEmpty())
         assertEquals(0.5, cfCues.first().startSec, 0.01)
 
-        // Hugging Face Router Whisper request & chunks parsing
+        // Hugging Face Router Whisper request & chunks parsing (Large v2 priority)
         val hfReq = AiDirectorService.buildHuggingFaceWhisperRequest(
             apiKey = "hf_test",
-            modelId = "openai/whisper-large-v3-turbo",
+            modelId = "openai/whisper-large-v2",
             mp3Bytes = byteArrayOf(4, 5, 6)
         )
         assertEquals(
-            "https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3-turbo",
+            "https://router.huggingface.co/hf-inference/models/openai/whisper-large-v2",
             hfReq.url.toString()
         )
         assertEquals("Bearer hf_test", hfReq.header("Authorization"))

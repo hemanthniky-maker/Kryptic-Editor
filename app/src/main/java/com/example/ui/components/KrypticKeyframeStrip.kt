@@ -110,6 +110,8 @@ fun KrypticKeyframeToolbar(
     onSetKeyframeEasing: (AnimatableProperty, EasingType) -> Unit,
     onJumpAdjacentKeyframe: (Boolean, AnimatableProperty?) -> Unit,
     onClearKeyframes: (AnimatableProperty?) -> Unit = {},
+    showAllProperties: Boolean = false,
+    onToggleShowAllProperties: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -268,6 +270,38 @@ fun KrypticKeyframeToolbar(
                 }
             }
 
+            if (onToggleShowAllProperties != null && target.supportedProperties.size > 1) {
+                Surface(
+                    color = if (showAllProperties) primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(7.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .border(
+                            width = 0.8.dp,
+                            color = if (showAllProperties) primary.copy(alpha = 0.65f) else outlineVariant.copy(alpha = 0.38f),
+                            shape = RoundedCornerShape(7.dp)
+                        )
+                        .clickable { onToggleShowAllProperties() }
+                        .testTag("timeline_kf_show_all_channels")
+                        .semantics {
+                            contentDescription = if (showAllProperties) "Show active keyframe channels" else "Show all clip keyframe channels"
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (showAllProperties) "All" else "Ch",
+                            style = KrypticMonoStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            color = if (showAllProperties) primary else onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.weight(1f))
 
             // Easing cycle chip when playhead rests on a keyframe
@@ -415,6 +449,10 @@ fun KeyframeStripHeaderCell(
     isLocked: Boolean,
     onSelect: () -> Unit,
     onDeleteAll: () -> Unit,
+    isPrimaryHeader: Boolean = true,
+    isSelectedChannel: Boolean = true,
+    onToggleKeyframeAtPlayhead: (() -> Unit)? = null,
+    channelTestTag: String = "timeline_kf_header_unified",
     modifier: Modifier = Modifier
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -426,9 +464,16 @@ fun KeyframeStripHeaderCell(
             .height(KeyframeLaneHeightDp)
             .padding(start = 4.dp, end = 5.dp)
             .clip(RoundedCornerShape(7.dp))
-            .background(if (count > 0) primary.copy(alpha = 0.14f) else surfaceContainer.copy(alpha = 0.72f))
+            .background(
+                when {
+                    isSelectedChannel && count > 0 -> primary.copy(alpha = 0.16f)
+                    isSelectedChannel -> primary.copy(alpha = 0.10f)
+                    count > 0 -> surfaceContainer
+                    else -> surfaceContainer.copy(alpha = 0.62f)
+                }
+            )
             .clickable(onClick = onSelect)
-            .testTag("timeline_kf_header_unified")
+            .testTag(if (isPrimaryHeader) "timeline_kf_header_unified" else channelTestTag)
     ) {
         Box(
             modifier = Modifier
@@ -436,7 +481,7 @@ fun KeyframeStripHeaderCell(
                 .width(3.dp)
                 .fillMaxHeight(0.65f)
                 .clip(RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp))
-                .background(if (hasKeyframeAtPlayhead || count > 0) KeyframeAmberActive else primary.copy(alpha = 0.55f))
+                .background(if (hasKeyframeAtPlayhead || count > 0) KeyframeAmberActive else primary.copy(alpha = if (isSelectedChannel) 0.7f else 0.35f))
         )
         Row(
             modifier = Modifier
@@ -447,13 +492,35 @@ fun KeyframeStripHeaderCell(
         ) {
             Text(
                 text = propertyLabel,
-                style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
-                color = if (count > 0) KeyframeAmberActive else primary,
+                style = KrypticMonoStyle.copy(fontSize = 8.5.sp, fontWeight = if (isSelectedChannel) FontWeight.Bold else FontWeight.Medium),
+                color = if (count > 0) KeyframeAmberActive else if (isSelectedChannel) primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Clip,
                 modifier = Modifier.weight(1f)
             )
-            if (count > 0 && !isLocked) {
+            if (onToggleKeyframeAtPlayhead != null && !isLocked) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onToggleKeyframeAtPlayhead),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .rotate(45f)
+                            .background(
+                                color = if (hasKeyframeAtPlayhead) KeyframeAmberActive else Color.Transparent,
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                            .border(
+                                width = 1.2.dp,
+                                color = if (hasKeyframeAtPlayhead) KeyframeAmberActive else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(1.5.dp)
+                            )
+                    )
+                }
+            } else if (count > 0 && !isLocked) {
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -481,8 +548,8 @@ fun KeyframeStripHeaderCell(
 }
 
 /**
- * Single unified collapsible keyframe lane (~32dp): displays combined diamonds for
- * all animated properties (or the active property) with drag-to-move retiming!
+ * Premiere-style collapsible keyframe channel lane (~32dp): renders either a dedicated
+ * single-property row ([singleProperty] != null) or a combined unified row with drag-to-move retiming.
  */
 @Composable
 fun KeyframeStripLane(
@@ -491,6 +558,8 @@ fun KeyframeStripLane(
     dpPerSec: Float,
     onSeekToRelativeSec: (Double) -> Unit,
     onMoveKeyframe: (property: AnimatableProperty, oldOffsetSec: Double, newOffsetSec: Double, recordUndo: Boolean) -> Unit,
+    singleProperty: AnimatableProperty? = null,
+    isPrimaryLane: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -503,14 +572,20 @@ fun KeyframeStripLane(
     val clipWidthDp = ((target.durationMs / 1000f) * dpPerSec).coerceAtLeast(12f).dp
     val clipDurSec = (target.durationMs / 1000.0).coerceAtLeast(0.25)
 
-    // Combine every animated property into unified markers (gold diamond for selected prop, soft blue dot for others)
-    val allEntries = remember(target.keyframes, selectedProperty) {
-        target.keyframes.entries
-            .flatMap { (prop, list) -> list.map { kf -> prop to kf } }
-            .sortedBy { it.second.timeOffsetSec }
+    val laneProp = singleProperty ?: selectedProperty
+    val allEntries = remember(target.keyframes, selectedProperty, singleProperty) {
+        if (singleProperty != null) {
+            target.keyframes[singleProperty].orEmpty()
+                .map { kf -> singleProperty to kf }
+                .sortedBy { it.second.timeOffsetSec }
+        } else {
+            target.keyframes.entries
+                .flatMap { (prop, list) -> list.map { kf -> prop to kf } }
+                .sortedBy { it.second.timeOffsetSec }
+        }
     }
-    val selectedLineKfs = remember(target.keyframes, selectedProperty) {
-        target.keyframes[selectedProperty].orEmpty().sortedBy { it.timeOffsetSec }
+    val selectedLineKfs = remember(target.keyframes, laneProp) {
+        target.keyframes[laneProp].orEmpty().sortedBy { it.timeOffsetSec }
     }
 
     Box(
@@ -520,7 +595,7 @@ fun KeyframeStripLane(
             .clip(RoundedCornerShape(7.dp))
             .background(surfaceContainer.copy(alpha = 0.34f))
             .border(0.5.dp, outlineVariant.copy(alpha = 0.25f), RoundedCornerShape(7.dp))
-            .testTag("timeline_kf_lane_unified")
+            .testTag(if (isPrimaryLane) "timeline_kf_lane_unified" else "timeline_kf_lane_${laneProp.id}")
     ) {
         Box(
             modifier = Modifier

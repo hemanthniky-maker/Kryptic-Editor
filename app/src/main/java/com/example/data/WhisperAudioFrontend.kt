@@ -22,11 +22,11 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Pure Kotlin audio frontend & tokenizer utilities for Whisper Tiny (EN):
+ * Pure Kotlin audio frontend & tokenizer utilities for Whisper Large v2 (Multilingual):
  * - 80-bin Slaney log-Mel spectrogram matching OpenAI Whisper (16 kHz, n_fft=400, hop=160, 30s pad)
  * - GPT-2 byte-level BPE reverse vocabulary decoder for `vocab.json`
  * - Timestamp token segmenter (`<|0.00|>` .. `<|30.00|>`) into punchy subtitle cues
- * - Ambient/silence hallucination filter
+ * - Ambient/silence hallucination filter & sub-window speech energy helpers
  * - Late-onset PCM slicer for seeking into active speech windows (`0:10+`)
  */
 object WhisperAudioFrontend {
@@ -41,13 +41,21 @@ object WhisperAudioFrontend {
     const val N_FRAMES = 3000 // CHUNK_SAMPLES / HOP_LENGTH
     const val N_FREQ_BINS = FFT_SIZE / 2 + 1 // 257 (matches FFT_SIZE=512)
 
-    // OpenAI whisper-tiny.en exact special token IDs (from config.json / generation_config.json)
-    const val TOKEN_EOT = 50256 // <|endoftext|>
-    const val TOKEN_SOT = 50257 // <|startoftranscript|>
-    const val TOKEN_TRANSCRIBE = 50358
-    const val TOKEN_NO_TIMESTAMPS = 50362 // <|notimestamps|>
-    const val TOKEN_TIMESTAMP_BEGIN = 50363 // <|0.00|>
-    const val TOKEN_TIMESTAMP_END = 51863 // <|30.00|>
+    // OpenAI whisper-large-v2 exact multilingual special token IDs (config.json / generation_config.json)
+    const val TOKEN_EOT = 50257 // <|endoftext|>
+    const val TOKEN_SOT = 50258 // <|startoftranscript|>
+    const val TOKEN_LANG_EN = 50259 // <|en|>
+    const val TOKEN_LANG_BEGIN = 50259 // first language token (<|en|>)
+    const val TOKEN_LANG_END = 50357 // last language token (<|su|>)
+    const val TOKEN_TRANSLATE = 50358 // <|translate|>
+    const val TOKEN_TRANSCRIBE = 50359 // <|transcribe|>
+    const val TOKEN_START_OF_LM = 50360
+    const val TOKEN_START_OF_PREV = 50361
+    const val TOKEN_NO_SPEECH = 50362 // <|nospeech|>
+    const val TOKEN_NO_TIMESTAMPS = 50363 // <|notimestamps|>
+    const val TOKEN_TIMESTAMP_BEGIN = 50364 // <|0.00|>
+    const val TOKEN_TIMESTAMP_END = 51864 // <|30.00|>
+    const val TOKEN_SPACE = 220 // single space in begin_suppress_tokens
 
     private val hannWindow: FloatArray by lazy {
         FloatArray(N_FFT) { n ->
@@ -152,6 +160,46 @@ object WhisperAudioFrontend {
         val rms = sqrt(sumSq / count)
         if (rms <= 1e-6) return -96.0
         return (20.0 * log10(rms)).coerceIn(-96.0, 0.0)
+    }
+
+    /**
+     * Computes the loudest 1-second sub-window RMS dBFS across a chunk so sparse speech
+     * inside an otherwise quiet 30s window is never misclassified as silence.
+     */
+    fun computePeakSubWindowRmsDbfs(
+        samples: FloatArray,
+        startIdx: Int = 0,
+        endIdx: Int = samples.size,
+        windowSamples: Int = SAMPLE_RATE
+    ): Double {
+        val s = startIdx.coerceIn(0, samples.size)
+        val e = endIdx.coerceIn(s, samples.size)
+        if (e <= s || windowSamples <= 0) return -96.0
+        var bestDb = -96.0
+        val hop = (windowSamples / 2).coerceAtLeast(SAMPLE_RATE / 4)
+        var pos = s
+        while (pos < e) {
+            val wEnd = min(e, pos + windowSamples)
+            val db = computeRmsDbfs(samples, pos, wEnd)
+            if (db > bestDb) bestDb = db
+            if (wEnd >= e) break
+            pos += hop
+        }
+        return bestDb
+    }
+
+    /**
+     * Returns the last emitted Whisper timestamp token inside a chunk (in seconds), or null if none.
+     */
+    fun findLastTimestampSec(generatedTokens: List<Int>, chunkDurationSec: Double): Double? {
+        var lastTs: Double? = null
+        for (tok in generatedTokens) {
+            if (tok == TOKEN_EOT) break
+            if (tok in TOKEN_TIMESTAMP_BEGIN..TOKEN_TIMESTAMP_END) {
+                lastTs = ((tok - TOKEN_TIMESTAMP_BEGIN) * 0.02).coerceIn(0.0, chunkDurationSec)
+            }
+        }
+        return lastTs
     }
 
     /**

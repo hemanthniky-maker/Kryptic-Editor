@@ -729,6 +729,11 @@ fun KrypticEditorViewport(
                                 val t = (textLocalSec / 0.18).coerceIn(0.0, 1.0).toFloat()
                                 if (t < 0.7f) 0.78f + (t / 0.7f) * 0.28f else 1.06f - ((t - 0.7f) / 0.3f) * 0.06f
                             }
+                            TextAnimationStyle.ZOOM_OUT -> {
+                                val t = (textLocalSec / 0.22).coerceIn(0.0, 1.0).toFloat()
+                                val easeOut = 1f - (1f - t) * (1f - t)
+                                1.28f - 0.28f * easeOut
+                            }
                             else -> 1f
                         }
                         val animSlideYPx = when (ov.animationStyle) {
@@ -737,12 +742,19 @@ fun KrypticEditorViewport(
                                 val easeOut = 1f - (1f - t) * (1f - t)
                                 with(density) { 18.dp.toPx() } * (1f - easeOut)
                             }
+                            TextAnimationStyle.SLIDE_DOWN -> {
+                                val t = (textLocalSec / 0.20).coerceIn(0.0, 1.0).toFloat()
+                                val easeOut = 1f - (1f - t) * (1f - t)
+                                -with(density) { 18.dp.toPx() } * (1f - easeOut)
+                            }
                             else -> 0f
                         }
                         val animAlpha = when (ov.animationStyle) {
                             TextAnimationStyle.FADE,
-                            TextAnimationStyle.SLIDE_UP -> (textLocalSec / 0.20).coerceIn(0.0, 1.0).toFloat()
+                            TextAnimationStyle.SLIDE_UP,
+                            TextAnimationStyle.SLIDE_DOWN -> (textLocalSec / 0.20).coerceIn(0.0, 1.0).toFloat()
                             TextAnimationStyle.POP -> (textLocalSec / 0.10).coerceIn(0.0, 1.0).toFloat()
+                            TextAnimationStyle.ZOOM_OUT -> (textLocalSec / 0.14).coerceIn(0.0, 1.0).toFloat()
                             TextAnimationStyle.NONE -> 1f
                         }
 

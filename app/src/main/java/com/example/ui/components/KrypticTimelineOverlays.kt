@@ -105,7 +105,8 @@ fun TimelineGapOverlay(
     onSelectGap: () -> Unit,
     onDismissGap: () -> Unit,
     onCloseGap: (rippleAllTracks: Boolean) -> Unit,
-    onCloseAllGaps: () -> Unit = {}
+    onCloseAllGaps: () -> Unit = {},
+    isLeadingSpace: Boolean = false
 ) {
     val dashStroke = remember {
         Stroke(
@@ -136,19 +137,34 @@ fun TimelineGapOverlay(
                             style = dashStroke
                         )
                     }
+                } else if (isLeadingSpace) {
+                    Modifier.drawBehind {
+                        drawRoundRect(
+                            color = Color(0xFF9AA0A6).copy(alpha = 0.08f),
+                            cornerRadius = CornerRadius(10f, 10f)
+                        )
+                        drawRoundRect(
+                            color = Color(0xFF9AA0A6).copy(alpha = 0.35f),
+                            cornerRadius = CornerRadius(10f, 10f),
+                            style = dashStroke
+                        )
+                    }
                 } else Modifier
             )
             .clickable(enabled = !isLocked) { onSelectGap() }
-            .testTag("timeline_gap_${gapKey.trackId}_${gapKey.startMs}")
+            .testTag(
+                if (isLeadingSpace) "timeline_leading_gap_${gapKey.trackId}"
+                else "timeline_gap_${gapKey.trackId}_${gapKey.startMs}"
+            )
     ) {
-        if (isSelected && widthDp >= 28.dp) {
+        if ((isSelected && widthDp >= 28.dp) || (isLeadingSpace && widthDp >= 44.dp)) {
             Surface(
-                color = Color(0xFF202124).copy(alpha = 0.92f),
+                color = Color(0xFF202124).copy(alpha = if (isSelected) 0.92f else 0.68f),
                 shape = RoundedCornerShape(4.dp),
                 modifier = Modifier.align(Alignment.Center)
             ) {
                 Text(
-                    text = gapSecText,
+                    text = if (isLeadingSpace) "Clear $gapSecText" else gapSecText,
                     style = KrypticMonoStyle.copy(fontSize = 8.sp, fontWeight = FontWeight.SemiBold),
                     color = Color(0xFFE8EAED),
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
@@ -162,28 +178,41 @@ fun TimelineGapOverlay(
         ) {
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.CloseFullscreen, contentDescription = null) },
-                text = { Text("Close gap ($gapSecText)") },
+                text = {
+                    Text(
+                        if (isLeadingSpace) "Clear leading space ($gapSecText)"
+                        else "Close gap ($gapSecText)"
+                    )
+                },
                 onClick = {
                     onDismissGap()
                     onCloseGap(false)
-                }
+                },
+                modifier = Modifier.testTag(
+                    if (isLeadingSpace) "timeline_clear_leading_${gapKey.trackId}"
+                    else "timeline_close_gap_${gapKey.trackId}"
+                )
             )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.UnfoldLess, contentDescription = null) },
-                text = { Text("Ripple all tracks") },
+                text = {
+                    Text(if (isLeadingSpace) "Clear & ripple all tracks" else "Ripple all tracks")
+                },
                 onClick = {
                     onDismissGap()
                     onCloseGap(true)
                 }
             )
-            DropdownMenuItem(
-                leadingIcon = { Icon(Icons.Rounded.Compress, contentDescription = null) },
-                text = { Text("Close all gaps") },
-                onClick = {
-                    onDismissGap()
-                    onCloseAllGaps()
-                }
-            )
+            if (!isLeadingSpace) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Rounded.Compress, contentDescription = null) },
+                    text = { Text("Close all gaps") },
+                    onClick = {
+                        onDismissGap()
+                        onCloseAllGaps()
+                    }
+                )
+            }
         }
     }
 }

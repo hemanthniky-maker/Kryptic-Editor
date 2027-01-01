@@ -256,7 +256,10 @@ fun EditorScreen(
     onSetAudioFadesById: (String, Long, Long) -> Unit = { _, _, _ -> },
     onCloseGap: (String, Long, Long, Boolean) -> Unit = { _, _, _, _ -> },
     onCloseAllGaps: (String) -> Unit = {},
+    onClearLeadingSpace: (String, Boolean) -> Unit = { _, _ -> },
     onSetClipTransition: (String, EditorTransitionType, Long, Boolean) -> Unit = { _, _, _, _ -> },
+    onToggleMultiSelectMode: () -> Unit = {},
+    onMoveSelectedTimelineItems: (Set<String>, Long, Boolean) -> Unit = { _, _, _ -> },
     onResetClipSpeed: () -> Unit = {},
     onResetClipColor: () -> Unit = {},
     onResetClipAudio: () -> Unit = {},
@@ -630,7 +633,8 @@ fun EditorScreen(
     val latestIsScrubbing by rememberUpdatedState(uiState.isScrubbing)
 
     fun resolvedClipPlaybackPath(clip: EditorClip): String {
-        val raw = clip.effectivePlaybackPath
+        val rev = clip.reversedCachePath
+        val raw = if (clip.isReversed && !rev.isNullOrBlank() && File(rev).exists()) rev else clip.cachePath
         val targetShortSide = latestPreviewQuality.targetShortSidePx ?: return raw
         val proxy = latestPreviewProxyPaths[PreviewProxyManager.cacheKey(raw, targetShortSide)]
         return if (!proxy.isNullOrBlank() && File(proxy).exists()) proxy else raw
@@ -641,7 +645,8 @@ fun EditorScreen(
         atMs: Long,
         playing: Boolean,
         muted: Boolean,
-        masterTrackId: String? = null
+        masterTrackId: String? = null,
+        forceSeek: Boolean = false
     ) {
         val nowElapsed = SystemClock.elapsedRealtime()
         val activeClips = if (atMs >= proj.totalDurationMs && proj.totalDurationMs > 0L) {
@@ -698,8 +703,8 @@ fun EditorScreen(
             val lastTarget = lastSeekTargetPerTrack[track.id] ?: Long.MIN_VALUE
             val awaitingFrame = awaitingFirstFramePerTrack[track.id] == true
             val isMaster = playing && track.id == masterTrackId
-            val shouldSeek = if (newlyLoaded) {
-                true
+            val shouldSeek = if (newlyLoaded || forceSeek) {
+                abs(ep.currentPosition - targetSrcMs) > 20L || newlyLoaded
             } else if (playing) {
                 if (isMaster) {
                     // Always honor exact start position on Play transition (fixes scrub-to-0 jump to stale 4-5s frame)
@@ -813,6 +818,8 @@ fun EditorScreen(
         }
     }
 
+    var lastSyncedProject by remember { mutableStateOf<EditorProject?>(null) }
+
     LaunchedEffect(
         uiState.playheadMs,
         uiState.isPlaying,
@@ -823,9 +830,17 @@ fun EditorScreen(
         uiState.previewProxyPaths
     ) {
         if (!uiState.isPlaying) {
+            val projectMutated = lastSyncedProject !== project
+            lastSyncedProject = project
             // Coalesce rapid slider/drag recompositions so ExoPlayer isn't thrashed every frame
             delay(45L)
-            syncTrackPlayersAt(project, uiState.playheadMs, playing = false, muted = uiState.isPreviewMuted)
+            syncTrackPlayersAt(
+                project,
+                uiState.playheadMs,
+                playing = false,
+                muted = uiState.isPreviewMuted,
+                forceSeek = projectMutated
+            )
         }
     }
 
@@ -1080,7 +1095,11 @@ fun EditorScreen(
             onSetAudioFades = onSetAudioFadesById,
             onCloseGap = onCloseGap,
             onCloseAllGaps = onCloseAllGaps,
+            onClearLeadingSpace = onClearLeadingSpace,
             onSetClipTransition = onSetClipTransition,
+            isMultiSelectMode = uiState.isMultiSelectMode,
+            onToggleMultiSelectMode = onToggleMultiSelectMode,
+            onMoveSelectedTimelineItems = onMoveSelectedTimelineItems,
             selectedTimelineKeys = uiState.selectedTimelineKeys,
             onTapTimelineItem = onTapTimelineItem,
             onEnsureItemSelectedForMenu = onEnsureItemSelectedForMenu,
@@ -1194,6 +1213,8 @@ fun EditorScreen(
             onEditText = { editingTextTarget = it },
             onDuplicateText = onDuplicateText,
             onDeleteText = onDeleteText,
+            isMultiSelectMode = uiState.isMultiSelectMode,
+            onToggleMultiSelectMode = onToggleMultiSelectMode,
             selectedTimelineKeys = uiState.selectedTimelineKeys,
             onDeleteSelected = onDeleteSelected
         )

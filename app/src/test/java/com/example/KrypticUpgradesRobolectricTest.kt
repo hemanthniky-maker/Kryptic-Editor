@@ -131,8 +131,11 @@ class KrypticUpgradesRobolectricTest {
         vm.splitAtPlayhead()
         val splitClips = vm.uiState.value.project!!.clips.sortedBy { it.timelineStartMs }
         assertEquals(2, splitClips.size)
-        assertEquals(listOf(1.0), splitClips[0].keyframes[AnimatableProperty.SCALE]!!.map { it.timeOffsetSec })
-        assertEquals(listOf(1.0), splitClips[1].keyframes[AnimatableProperty.SCALE]!!.map { it.timeOffsetSec })
+        val leftKfs = splitClips[0].keyframes[AnimatableProperty.SCALE]!!
+        val rightKfs = splitClips[1].keyframes[AnimatableProperty.SCALE]!!
+        assertEquals(listOf(1.0, 2.0), leftKfs.map { it.timeOffsetSec })
+        assertEquals(listOf(0.0, 1.0), rightKfs.map { it.timeOffsetSec })
+        assertEquals(rightKfs.first().value, leftKfs.last().value, 0.02f)
     }
 
     @Test

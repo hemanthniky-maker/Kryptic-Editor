@@ -124,17 +124,37 @@ class Phase123AiUpgradeTest {
         val decoded = WhisperAudioFrontend.decodeTokenIds(listOf(100, 101, 102, 103), idToToken)
         assertEquals("Hello world from Kryptic", decoded)
 
+        // Verify Whisper Large v2 multilingual token IDs & helpers
+        assertEquals(50257, WhisperAudioFrontend.TOKEN_EOT)
+        assertEquals(50258, WhisperAudioFrontend.TOKEN_SOT)
+        assertEquals(50259, WhisperAudioFrontend.TOKEN_LANG_EN)
+        assertEquals(50359, WhisperAudioFrontend.TOKEN_TRANSCRIBE)
+        assertEquals(50363, WhisperAudioFrontend.TOKEN_NO_TIMESTAMPS)
+        assertEquals(50364, WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN)
+        assertEquals(51864, WhisperAudioFrontend.TOKEN_TIMESTAMP_END)
+
         val ts10 = WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN + 500 // 10.00s
         val ts12 = WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN + 600 // 12.00s
         val ts13 = WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN + 650 // 13.00s
         val ts15 = WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN + 750 // 15.00s
 
+        val genTokens = listOf(
+            ts10, 100, 101, 102, 103, ts12,
+            ts13, 200, 201, 202, ts15,
+            WhisperAudioFrontend.TOKEN_EOT
+        )
+        assertEquals(15.0, WhisperAudioFrontend.findLastTimestampSec(genTokens, 30.0) ?: -1.0, 0.01)
+
+        // Sparse 2s speech burst inside 10s silence should retain high peak sub-window dBFS
+        val sparseAudio = FloatArray(WhisperAudioFrontend.SAMPLE_RATE * 10)
+        for (i in 0 until WhisperAudioFrontend.SAMPLE_RATE * 2) {
+            sparseAudio[WhisperAudioFrontend.SAMPLE_RATE * 4 + i] =
+                (0.25 * sin(2.0 * PI * 300.0 * i / WhisperAudioFrontend.SAMPLE_RATE)).toFloat()
+        }
+        assertTrue(WhisperAudioFrontend.computePeakSubWindowRmsDbfs(sparseAudio) > -20.0)
+
         val cues = WhisperAudioFrontend.parseTimestampedSegments(
-            generatedTokens = listOf(
-                ts10, 100, 101, 102, 103, ts12,
-                ts13, 200, 201, 202, ts15,
-                WhisperAudioFrontend.TOKEN_EOT
-            ),
+            generatedTokens = genTokens,
             idToToken = idToToken,
             chunkOffsetSec = 0.0,
             chunkDurationSec = 30.0
@@ -163,10 +183,17 @@ class Phase123AiUpgradeTest {
     fun offlineWhisperManager_modelLifecycle_readyAndDeleteWorkInAppFilesDir() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dir = OfflineWhisperManager.modelDir(context)
+        assertTrue(dir.path.endsWith("whisper_large_v2"))
+        assertTrue(OfflineWhisperManager.requiredArtifacts.any { it.fileName == "encoder_model_q4.onnx" })
+        assertTrue(OfflineWhisperManager.requiredArtifacts.any { it.fileName == "decoder_model_merged_q4.onnx" })
         dir.deleteRecursively()
         OfflineWhisperManager.refreshState(context)
         assertFalse(OfflineWhisperManager.isModelReady(context))
         assertTrue(OfflineWhisperManager.state.value is OfflineWhisperState.NotInstalled)
+
+        // Legacy whisper_tiny_en folder is also cleaned up on delete
+        val legacyDir = File(context.filesDir, "ai_models/whisper_tiny_en").apply { mkdirs() }
+        File(legacyDir, "dummy.bin").writeText("old")
 
         // Create sparse placeholder files meeting requiredArtifacts minBytes
         dir.mkdirs()
@@ -178,10 +205,12 @@ class Phase123AiUpgradeTest {
         OfflineWhisperManager.refreshState(context)
         assertTrue(OfflineWhisperManager.isModelReady(context))
         assertTrue(OfflineWhisperManager.installedSizeBytes(context) > 0L)
-        assertTrue(OfflineWhisperManager.state.value is OfflineWhisperState.Ready)
+        val readyState = OfflineWhisperManager.state.value as OfflineWhisperState.Ready
+        assertTrue(readyState.variantLabel.contains("Large v2"))
 
         runBlocking { OfflineWhisperManager.deleteModel(context) }
         assertFalse(OfflineWhisperManager.isModelReady(context))
+        assertFalse(legacyDir.exists())
         assertEquals(0L, OfflineWhisperManager.installedSizeBytes(context))
         assertTrue(OfflineWhisperManager.state.value is OfflineWhisperState.NotInstalled)
     }

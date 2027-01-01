@@ -342,7 +342,9 @@ enum class TextAnimationStyle(val id: String, val label: String) {
     NONE("none", "None"),
     POP("pop", "Pop"),
     SLIDE_UP("slide_up", "Slide Up"),
-    FADE("fade", "Fade");
+    SLIDE_DOWN("slide_down", "Slide Down"),
+    FADE("fade", "Fade"),
+    ZOOM_OUT("zoom_out", "Zoom Settle");
 
     companion object {
         fun fromId(id: String?): TextAnimationStyle = entries.firstOrNull {
@@ -417,7 +419,8 @@ data class EditorTextOverlay(
             abs(pillCornerRadiusFactor - 0.36f) > 0.01f ||
             abs(pillPaddingHFactor - 0.55f) > 0.01f ||
             abs(pillPaddingVFactor - 0.28f) > 0.01f ||
-            highlightedWordIndices.isNotEmpty()
+            highlightedWordIndices.isNotEmpty() ||
+            animationStyle != TextAnimationStyle.NONE
 
     companion object {
         const val DEFAULT_TEXT_TRACK_ID = "track_t1"
@@ -890,6 +893,7 @@ data class EditorUiState(
     val activeAudioClipId: String? = null,
     val activeTextId: String? = null,
     val selectedTimelineKeys: Set<String> = emptySet(),
+    val isMultiSelectMode: Boolean = false,
     val activeTool: EditorToolTab? = null,
     val activeSheet: EditorSheetType? = null,
     val isToolSheetExpanded: Boolean = false,

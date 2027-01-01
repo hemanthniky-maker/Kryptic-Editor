@@ -33,10 +33,12 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastRewind
@@ -154,12 +156,14 @@ fun KrypticEditorToolBottomRail(
     onDuplicateText: (String) -> Unit,
     onDeleteText: (String) -> Unit,
     // Multi-selection
+    isMultiSelectMode: Boolean = false,
+    onToggleMultiSelectMode: () -> Unit = {},
     selectedTimelineKeys: Set<String> = emptySet(),
     onDeleteSelected: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val bgColor = MaterialTheme.colorScheme.surfaceContainerLowest
-    val isMultiSelect = selectedTimelineKeys.size >= 2
+    val isMultiSelect = isMultiSelectMode || selectedTimelineKeys.size >= 2
     val isLocked = remember(project, activeClip?.trackId, activeAudioClip?.trackId, activeText?.trackId, isMultiSelect, selectedTimelineKeys) {
         if (isMultiSelect) {
             selectedTimelineKeys.isNotEmpty() && selectedTimelineKeys.all { key ->
@@ -219,6 +223,18 @@ fun KrypticEditorToolBottomRail(
                     dimmed = false,
                     testTag = "bar_create_text",
                     onClick = onAddText
+                )
+                DynamicBarItem(
+                    label = "Multi",
+                    icon = Icons.Rounded.Checklist,
+                    selected = false,
+                    dimmed = project.clips.isEmpty() && project.audioTracks.isEmpty() && project.textOverlays.isEmpty(),
+                    testTag = "bar_create_multi_select",
+                    onClick = {
+                        if (project.clips.isNotEmpty() || project.audioTracks.isNotEmpty() || project.textOverlays.isNotEmpty()) {
+                            onToggleMultiSelectMode()
+                        }
+                    }
                 )
                 var showSubtitlesMenu by remember { mutableStateOf(false) }
                 Box {
@@ -345,12 +361,24 @@ fun KrypticEditorToolBottomRail(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     DynamicBarItem(
+                        label = "Done",
+                        icon = Icons.Rounded.Done,
+                        selected = true,
+                        dimmed = false,
+                        testTag = "bar_multi_done",
+                        onClick = onToggleMultiSelectMode
+                    )
+                    DynamicBarItem(
                         label = "Delete (${selectedTimelineKeys.size})",
                         icon = Icons.Rounded.Delete,
                         selected = false,
-                        dimmed = isLocked,
+                        dimmed = isLocked || selectedTimelineKeys.isEmpty(),
                         testTag = "bar_multi_delete",
-                        onClick = barGuard(onDeleteSelected),
+                        onClick = {
+                            if (selectedTimelineKeys.isNotEmpty()) {
+                                barGuard(onDeleteSelected)()
+                            }
+                        },
                         isDestructive = true
                     )
                 }
@@ -446,6 +474,7 @@ fun KrypticEditorToolBottomRail(
                                     DynamicBarItem("Unlink", Icons.Rounded.LinkOff, false, isLocked, "bar_unlink", barGuard { onUnlinkClip(activeClip.id) })
                                 }
                                 DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_duplicate", barGuard(onDuplicateClip))
+                                DynamicBarItem("Multi", Icons.Rounded.Checklist, false, false, "bar_video_multi_select", onToggleMultiSelectMode)
                             }
                         }
 
@@ -503,6 +532,11 @@ fun KrypticEditorToolBottomRail(
                                 DynamicBarItem("Duplicate", Icons.Rounded.ContentCopy, false, isLocked, "bar_text_duplicate", barGuard { onDuplicateText(activeText.id) })
                             }
                         }
+                    }
+                    if (showTimelineActions && activeAudioClip != null) {
+                        DynamicBarItem("Multi", Icons.Rounded.Checklist, false, false, "bar_audio_multi_select", onToggleMultiSelectMode)
+                    } else if (showTimelineActions && activeText != null) {
+                        DynamicBarItem("Multi", Icons.Rounded.Checklist, false, false, "bar_text_multi_select", onToggleMultiSelectMode)
                     }
                 }
 

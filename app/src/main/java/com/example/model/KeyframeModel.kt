@@ -241,13 +241,37 @@ object KeyframeInterpolator {
         val span = (toSec - fromSec).coerceAtLeast(0.05)
         val out = mutableMapOf<AnimatableProperty, List<Keyframe>>()
         tracks.forEach { (prop, list) ->
-            val inside = list.filter { it.timeOffsetSec in (fromSec - 0.02)..(toSec + 0.02) }
+            val sorted = list.sortedBy { it.timeOffsetSec }
+            val inside = sorted.filter { it.timeOffsetSec in (fromSec - 0.02)..(toSec + 0.02) }
                 .map {
                     it.copy(
                         id = UUID.randomUUID().toString(),
                         timeOffsetSec = roundTimeSec((it.timeOffsetSec - fromSec).coerceIn(0.0, span))
                     )
                 }
+                .toMutableList()
+            val spansStart = fromSec > 0.0 &&
+                sorted.any { it.timeOffsetSec < fromSec - 0.02 } &&
+                sorted.any { it.timeOffsetSec > fromSec + 0.02 }
+            if (spansStart && inside.none { it.timeOffsetSec <= 0.02 }) {
+                val boundaryVal = evaluateAt(sorted, fromSec, sorted.first().value)
+                inside += Keyframe(
+                    timeOffsetSec = 0.0,
+                    value = boundaryVal,
+                    easing = EasingType.LINEAR
+                )
+            }
+            val spansEnd = sorted.any { it.timeOffsetSec < toSec - 0.02 } &&
+                sorted.any { it.timeOffsetSec > toSec + 0.02 }
+            if (spansEnd && inside.none { abs(it.timeOffsetSec - span) <= 0.02 }) {
+                val boundaryVal = evaluateAt(sorted, toSec, sorted.last().value)
+                val segEasing = sorted.firstOrNull { it.timeOffsetSec > toSec }?.easing ?: EasingType.EASE_IN_OUT
+                inside += Keyframe(
+                    timeOffsetSec = roundTimeSec(span),
+                    value = boundaryVal,
+                    easing = segEasing
+                )
+            }
             if (inside.isNotEmpty()) {
                 out[prop] = inside.sortedBy { it.timeOffsetSec }
             }

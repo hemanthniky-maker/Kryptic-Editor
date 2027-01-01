@@ -83,8 +83,11 @@ class KrypticUpgradesTest {
         )
         val leftSlice = KeyframeInterpolator.sliceKeyframes(fullTrack, 0.0, 2.0)
         val rightSlice = KeyframeInterpolator.sliceKeyframes(fullTrack, 2.0, 4.0)
-        assertEquals(listOf(0.5), leftSlice[AnimatableProperty.SCALE]!!.map { it.timeOffsetSec })
-        assertEquals(listOf(0.5, 1.5), rightSlice[AnimatableProperty.SCALE]!!.map { it.timeOffsetSec })
+        val leftKfs = leftSlice[AnimatableProperty.SCALE]!!
+        val rightKfs = rightSlice[AnimatableProperty.SCALE]!!
+        assertEquals(listOf(0.5, 2.0), leftKfs.map { it.timeOffsetSec })
+        assertEquals(listOf(0.0, 0.5, 1.5), rightKfs.map { it.timeOffsetSec })
+        assertEquals(rightKfs.first().value, leftKfs.last().value, 0.01f)
     }
 
     @Test

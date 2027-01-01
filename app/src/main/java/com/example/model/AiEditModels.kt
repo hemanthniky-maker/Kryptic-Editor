@@ -393,11 +393,11 @@ sealed interface OfflineWhisperState {
         val progress: Float,
         val bytesRead: Long,
         val totalBytes: Long,
-        val currentFileLabel: String = "Whisper Tiny"
+        val currentFileLabel: String = "Whisper Large v2"
     ) : OfflineWhisperState
     data class Ready(
         val sizeBytes: Long,
-        val variantLabel: String = "Whisper Tiny EN (INT8)"
+        val variantLabel: String = "Whisper Large v2 (Q4 · Multilingual)"
     ) : OfflineWhisperState
     data class Error(val message: String) : OfflineWhisperState
 }
@@ -466,7 +466,8 @@ data class AiMediaAnalysis(
     val timelineSnapshotSummary: String? = null,
     val isTimelineEdited: Boolean = false,
     val clipDigests: List<AiMediaClipDigest> = emptyList(),
-    val customEditingRules: String = ""
+    val customEditingRules: String = "",
+    val copilotHistory: List<String> = emptyList()
 )
 
 enum class AiMagicPreset(

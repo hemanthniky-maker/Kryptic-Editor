@@ -27,6 +27,8 @@ import com.example.model.AiMediaAnalysis
 import com.example.model.AiProvider
 import com.example.model.AiServiceMode
 import com.example.model.EditorClip
+import com.example.model.EditorProject
+import com.example.model.SafeZonePreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -112,7 +114,11 @@ data class AiServiceRequest(
     val subtitleTargets: List<AiSubtitleClipTarget> = emptyList(),
     val preferOfflineWhisper: Boolean = false,
     val projectClipsSnapshot: List<EditorClip> = emptyList(),
-    val customEditingRules: String = ""
+    val customEditingRules: String = "",
+    val copilotHistory: List<String> = emptyList(),
+    val baseProject: EditorProject? = null,
+    val safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
+    val timelineDurationMs: Long = 0L
 )
 
 class AiProcessingService : Service() {
@@ -220,13 +226,31 @@ class AiProcessingService : Service() {
                 }
 
                 val hasMusic = request.mode == AiServiceMode.MAGIC_EDIT && !request.musicCachePath.isNullOrBlank()
-                val cachedFeatures = if (!hasMusic) {
+                val hasSourceVideo = request.videoPath.isNotBlank() && request.durationMs > 0L
+                val cachedFeatures = if (!hasMusic && hasSourceVideo) {
                     AiTranscriptCache.loadCachedMediaFeatures(applicationContext, mediaSig)
                 } else {
                     null
                 }
 
-                val rawAnalysis = if (cachedFeatures != null && (cachedSrt != null || !request.hasAudio)) {
+                val rawAnalysis = if (!hasSourceVideo) {
+                    updateProgress(0.45f, "Inspecting 0-clip timeline layers…")
+                    AiMediaAnalysis(
+                        durationSec = (request.timelineDurationMs.coerceAtLeast(3_000L) / 1000.0),
+                        width = request.width.coerceAtLeast(1080),
+                        height = request.height.coerceAtLeast(1920),
+                        hasAudio = request.hasAudio,
+                        videoPath = "",
+                        silenceRanges = emptyList(),
+                        speechRanges = emptyList(),
+                        beatTimestampsSec = emptyList(),
+                        faceSamples = emptyList(),
+                        safeZonePresetLabel = request.safeZonePresetLabel,
+                        timelineSnapshotSummary = request.timelineSnapshotSummary,
+                        isTimelineEdited = request.isTimelineEdited,
+                        copilotHistory = request.copilotHistory
+                    )
+                } else if (cachedFeatures != null && (cachedSrt != null || !request.hasAudio)) {
                     updateProgress(0.45f, "Reusing saved SRT & media analysis…")
                     val faceSpeakers = cachedFeatures.faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
                     AiMediaAnalysis(
@@ -243,7 +267,8 @@ class AiProcessingService : Service() {
                         detectedSpeakerCount = faceSpeakers,
                         safeZonePresetLabel = request.safeZonePresetLabel,
                         timelineSnapshotSummary = request.timelineSnapshotSummary,
-                        isTimelineEdited = request.isTimelineEdited
+                        isTimelineEdited = request.isTimelineEdited,
+                        copilotHistory = request.copilotHistory
                     )
                 } else {
                     AiVideoAnalyzer.analyze(
@@ -267,7 +292,8 @@ class AiProcessingService : Service() {
                     }.copy(
                         safeZonePresetLabel = request.safeZonePresetLabel,
                         timelineSnapshotSummary = request.timelineSnapshotSummary,
-                        isTimelineEdited = request.isTimelineEdited
+                        isTimelineEdited = request.isTimelineEdited,
+                        copilotHistory = request.copilotHistory
                     )
                 }
 
@@ -314,8 +340,8 @@ class AiProcessingService : Service() {
                     return@launch
                 }
 
-                val clipDigests = if (request.projectClipsSnapshot.size > 1) {
-                    updateProgress(0.56f, "Scanning all ${request.projectClipsSnapshot.size} timeline clips…")
+                val clipDigests = if (request.projectClipsSnapshot.isNotEmpty()) {
+                    updateProgress(0.56f, "Scanning ${request.projectClipsSnapshot.size} timeline clip(s)…")
                     AiVideoAnalyzer.buildProjectMediaDigest(
                         context = applicationContext,
                         clips = request.projectClipsSnapshot,
@@ -330,7 +356,8 @@ class AiProcessingService : Service() {
 
                 val baseWithContext = rawAnalysis.copy(
                     clipDigests = clipDigests,
-                    customEditingRules = request.customEditingRules
+                    customEditingRules = request.customEditingRules,
+                    copilotHistory = request.copilotHistory
                 )
                 val analysis = if (cachedSrt != null) {
                     AiUsageTracker.recordCacheHit(applicationContext, request.provider)
@@ -359,6 +386,8 @@ class AiProcessingService : Service() {
                     userPrompt = request.userPrompt,
                     analysis = analysis,
                     hasBackgroundMusic = hasMusic,
+                    baseProject = request.baseProject,
+                    safeZonePreset = request.safeZonePreset,
                     onTranscriptGenerated = { captions, _ ->
                         if (captions.isNotEmpty()) {
                             AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
@@ -435,7 +464,7 @@ class AiProcessingService : Service() {
 
     /**
      * Multi-clip smart subtitle generator with 3-stage offline/cloud speech-vs-ambient filtering.
-     * Supports 100% offline Whisper Tiny transcription when downloaded, or cloud audio-capable AI.
+     * Supports 100% offline Whisper Large v2 transcription when downloaded, or cloud audio-capable AI.
      */
     private suspend fun runMultiClipSubtitles(request: AiServiceRequest) {
         val targets = request.subtitleTargets.ifEmpty {
@@ -457,7 +486,7 @@ class AiProcessingService : Service() {
 
         if (!useWhisper && !canUseCloudAudio) {
             _jobState.value = AiServiceJobState.Failed(
-                message = "Download Whisper Tiny (offline) or connect an audio-capable AI key first.",
+                message = "Download Whisper Large v2 (offline) or connect an audio-capable AI key first.",
                 mode = AiServiceMode.SUBTITLES_ONLY
             )
             return
@@ -527,10 +556,10 @@ class AiProcessingService : Service() {
                 }
             }
 
-            // Stage 3: transcribe via offline Whisper Tiny (full-clip chunked) or cloud audio AI
+            // Stage 3: transcribe via offline Whisper Large v2 (full-clip pause-aligned chunks) or cloud audio AI
             updateProgress(
                 basePct + spanPct * 0.15f,
-                if (useWhisper) "Whisper checking $label (${idx + 1}/${targets.size})…"
+                if (useWhisper) "Whisper Large v2 checking $label (${idx + 1}/${targets.size})…"
                 else "Checking dialogue: $label (${idx + 1}/${targets.size})…"
             )
 
@@ -547,7 +576,9 @@ class AiProcessingService : Service() {
                     null
                 } else {
                     val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
-                    if (rmsDb < -54.0) {
+                    val samplesForProbe = WhisperAudioFrontend.pcm16ToFloatArray(pcm)
+                    val peak1sDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(samplesForProbe)
+                    if (rmsDb < -64.0 && peak1sDb < -50.0) {
                         AiTranscriptCache.markNonDialogueClip(applicationContext, sig, true)
                         skippedCount++
                         seenSignatures[sig] = null
@@ -651,7 +682,7 @@ class AiProcessingService : Service() {
             return
         }
 
-        val engineNote = if (useWhisper) " · Whisper Tiny (offline)" else ""
+        val engineNote = if (useWhisper) " · Whisper Large v2 (offline)" else ""
         val skipNote = if (skippedCount > 0) " · skipped $skippedCount non-dialogue" else ""
         _jobState.value = AiServiceJobState.MultiSubtitlesCompleted(
             clipResults = results,
