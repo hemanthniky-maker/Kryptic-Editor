@@ -125,11 +125,25 @@ object AiToolExecutor {
     fun shouldUsePatchMode(
         plan: AiEditPlan,
         baseProject: EditorProject,
-        analysisEditedFlag: Boolean
+        analysisEditedFlag: Boolean,
+        userPrompt: String = ""
     ): Boolean {
+        val requestedTargetSec = AiPostEditVerifier.parseRequestedDurationSec(userPrompt)
+        val isUneditedSingleClip = baseProject.clips.size == 1 && !analysisEditedFlag
+        val wantsCutsOrReel = isUneditedSingleClip && (
+            requestedTargetSec != null ||
+                Regex("""\b(reel|highlight|viral|montage|cuts?|shorten|trim\s+down|remove\s+silences?|pauses?|dead\s+air)\b""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(userPrompt)
+            )
+        val hasCuttingOp = plan.operations.any {
+            it.op.trim().lowercase(Locale.US) in setOf("trim_clip", "split_clip", "delete_clip", "set_clip_speed")
+        }
+        val exceedsRequestedTarget = requestedTargetSec != null &&
+            baseProject.totalDurationMs > (requestedTargetSec * 1150.0).toLong()
         // Multi-clip safety: NEVER allow rebuild mode to wipe an existing 2+ clip timeline.
         val usePatch = when {
             baseProject.clips.size > 1 -> true
+            wantsCutsOrReel && (plan.clips.isNotEmpty() || (exceedsRequestedTarget && !hasCuttingOp)) -> false
             plan.mode.trim().lowercase(Locale.US) == "patch" && plan.operations.isNotEmpty() -> true
             plan.mode.trim().lowercase(Locale.US) == "rebuild" -> false
             plan.operations.isNotEmpty() && plan.clips.isEmpty() -> true
@@ -140,7 +154,7 @@ object AiToolExecutor {
             category = "ai_executor",
             action = "resolve_mode",
             details = "resolvedMode=${if (usePatch) "patch" else "rebuild"}, planMode=${plan.mode}, " +
-                "baseClips=${baseProject.clips.size}, incomingClips=${plan.clips.size}, incomingOps=${plan.operations.size}, editedFlag=$analysisEditedFlag"
+                "baseClips=${baseProject.clips.size}, incomingClips=${plan.clips.size}, incomingOps=${plan.operations.size}, editedFlag=$analysisEditedFlag, targetSec=${requestedTargetSec ?: "-"}"
         )
         return usePatch
     }
@@ -2208,14 +2222,19 @@ object AiToolExecutor {
             }
             if (applied > appliedBefore) {
                 appliedOps += op
-            }
-            if (skipped > skippedBefore && skippedOps.size == skippedOpsBefore) {
-                skippedOps += AiPlanValidationIssue(
-                    opIndex = validIdx,
-                    opName = kind,
-                    reason = notes.lastOrNull() ?: "Operation '$kind' was skipped",
-                    wasSkipped = true
-                )
+                KrypticDiagnostics.log("ai_executor", "op_$kind", "status=applied, idx=$validIdx, clipId=${op.clipId ?: "-"}")
+            } else if (skipped > skippedBefore) {
+                if (skippedOps.size == skippedOpsBefore) {
+                    skippedOps += AiPlanValidationIssue(
+                        opIndex = validIdx,
+                        opName = kind,
+                        reason = notes.lastOrNull() ?: "Operation '$kind' was skipped",
+                        wasSkipped = true
+                    )
+                }
+                KrypticDiagnostics.log("ai_executor", "op_$kind", "status=skipped, idx=$validIdx, clipId=${op.clipId ?: "-"}")
+            } else {
+                KrypticDiagnostics.log("ai_executor", "op_$kind", "status=noop, idx=$validIdx, clipId=${op.clipId ?: "-"}")
             }
             if (postOpTransform != null) {
                 project = postOpTransform(validIdx, op, project)
@@ -2414,7 +2433,10 @@ object AiToolExecutor {
         clipId: String?,
         tempClipIds: Map<String, String> = emptyMap()
     ): EditorClip? {
-        val raw = clipId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val raw = clipId?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return if (project.clips.size == 1) project.clips.first() else null
+        }
         val resolvedId = tempClipIds[raw] ?: raw
         return project.clips.firstOrNull { it.id == resolvedId }
     }

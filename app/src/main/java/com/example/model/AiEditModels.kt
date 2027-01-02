@@ -537,7 +537,8 @@ data class AiPendingPlanPreview(
     val operations: List<AiEditOperation> = emptyList(),
     val approvedOpIndices: Set<Int> = operations.indices.toSet(),
     val hasRevisionConflict: Boolean = false,
-    val conflictMessage: String? = null
+    val conflictMessage: String? = null,
+    val cachedSrtCues: List<AiCaptionPlan> = emptyList()
 ) {
     fun approvedOperations(): List<AiEditOperation> =
         operations.filterIndexed { idx, _ -> idx in approvedOpIndices }

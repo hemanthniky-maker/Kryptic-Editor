@@ -76,7 +76,8 @@ sealed interface AiServiceJobState {
         val musicDisplayName: String?,
         val musicDurationMs: Long,
         val baseProjectRevision: Long = 0L,
-        val qcRepairAttempted: Boolean = false
+        val qcRepairAttempted: Boolean = false,
+        val cachedSrtCues: List<AiCaptionPlan> = emptyList()
     ) : AiServiceJobState
     data class SubtitlesCompleted(
         val captions: List<AiCaptionPlan>,
@@ -275,7 +276,7 @@ class AiProcessingService : Service() {
 
                 val hasMusic = request.mode == AiServiceMode.MAGIC_EDIT && !request.musicCachePath.isNullOrBlank()
                 val hasSourceVideo = request.videoPath.isNotBlank() && request.durationMs > 0L
-                val cachedFeatures = if (!hasMusic && hasSourceVideo) {
+                val cachedFeatures = if (hasSourceVideo) {
                     AiTranscriptCache.loadCachedMediaFeatures(applicationContext, mediaSig)
                 } else {
                     null
@@ -304,12 +305,16 @@ class AiProcessingService : Service() {
                 }
                 val isComplexMultiStage = complexity == com.example.data.AiRequestComplexity.COMPLEX_MULTI_STAGE
 
+                val parsedTargetSec = if (request.mode == AiServiceMode.MAGIC_EDIT) {
+                    com.example.data.AiPostEditVerifier.parseRequestedDurationSec(request.userPrompt)
+                } else null
                 if (request.mode == AiServiceMode.MAGIC_EDIT) {
                     KrypticDiagnostics.log(
                         category = "ai_magic_edit",
                         action = "job_start",
                         details = "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, " +
                             "route=${complexity.name}, qcRepair=${request.qcRepairAttempted}, " +
+                            "promptLen=${request.userPrompt.trim().length}, parsedTargetDurationSec=${parsedTargetSec ?: "none"}, " +
                             "isTimelineEdited=${request.isTimelineEdited}, clips=${request.projectClipsSnapshot.size}, " +
                             "hasMusic=$hasMusic, forceRetranscribe=${request.forceRetranscribe}, " +
                             "cachedSrt=${cachedSrt != null}, cachedFeatures=${cachedFeatures != null}, isDigestOnly=$isDigestOnly"
@@ -371,7 +376,7 @@ class AiProcessingService : Service() {
                                 updateProgress(pct, stage)
                             }
                         ).also { analyzed ->
-                            if (!hasMusic && request.mode != AiServiceMode.SUBTITLES_ONLY) {
+                            if (request.mode != AiServiceMode.SUBTITLES_ONLY) {
                                 AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
                             }
                         }.copy(
@@ -693,12 +698,24 @@ class AiProcessingService : Service() {
                         AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, plan.captions)
                     }
 
+                    val opNamesList = plan.operations.take(20).joinToString(",") { it.op }
                     KrypticDiagnostics.log(
                         category = "ai_magic_edit",
                         action = "plan_ready",
                         details = "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, " +
-                            "mode=${plan.mode}, clips=${plan.clips.size}, ops=${plan.operations.size}, captions=${plan.captions.size}"
+                            "mode=${plan.mode}, clips=${plan.clips.size}, ops=${plan.operations.size}, captions=${plan.captions.size}, " +
+                            "planTargetDurationSec=${plan.targetDurationSec ?: "none"}, aspectRatio=${plan.aspectRatio}, " +
+                            "colorPreset=${plan.colorPreset}, opNames=[$opNamesList]"
                     )
+
+                    val cachedSrtCaptions = cachedSrt?.cues?.map { cue ->
+                        AiCaptionPlan(
+                            startSec = cue.startMs / 1000.0,
+                            endSec = cue.endMs / 1000.0,
+                            text = cue.text,
+                            speaker = if (request.detectMultiSpeaker) cue.speakerId.coerceIn(1, 6) else 1
+                        )
+                    }?.let { WhisperAudioFrontend.filterHallucinatedCues(it) }.orEmpty()
 
                     updateProgress(0.96f, if (isComplexMultiStage) "Stage 4/5: Validating & applying timeline ops…" else "Applying timeline edits…")
                     _jobState.value = AiServiceJobState.Completed(
@@ -710,7 +727,8 @@ class AiProcessingService : Service() {
                         musicDisplayName = request.musicDisplayName,
                         musicDurationMs = request.musicDurationMs,
                         baseProjectRevision = request.baseProjectRevision,
-                        qcRepairAttempted = request.qcRepairAttempted
+                        qcRepairAttempted = request.qcRepairAttempted,
+                        cachedSrtCues = cachedSrtCaptions
                     )
                     val summaryMsg = if (plan.operations.isNotEmpty() && plan.clips.isEmpty()) {
                         "Applied ${plan.operations.size} timeline tool edits (${plan.aspectRatio})."

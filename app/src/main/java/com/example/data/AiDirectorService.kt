@@ -88,6 +88,7 @@ object AiDirectorService {
         "deepseek/deepseek-chat"
     )
     private val geminiModelCache = ConcurrentHashMap<Int, List<String>>()
+    private val blacklisted404Models = ConcurrentHashMap.newKeySet<String>()
     private val openAiCompatibleModelCache = ConcurrentHashMap<String, List<String>>()
     private val versionRegex = Regex("""(?:gemini|helium)[-_]?(\d+)(?:\.(\d+))?""", RegexOption.IGNORE_CASE)
 
@@ -122,7 +123,7 @@ object AiDirectorService {
         OkHttpClient.Builder()
             .dispatcher(singleFlightDispatcher)
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(105, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
     }
@@ -739,13 +740,15 @@ Rules:
             ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
 
         val candidates = buildList {
-            if (explicitOverride != null) {
+            if (explicitOverride != null && explicitOverride !in blacklisted404Models) {
                 add(explicitOverride)
             }
             if (liveRanked.isNotEmpty()) {
-                liveRanked.forEach { if (it !in this) add(it) }
+                liveRanked.forEach { if (it !in this && it !in blacklisted404Models) add(it) }
             }
-            FALLBACK_GEMINI_MODELS.forEach { if (it !in this) add(it) }
+            FALLBACK_GEMINI_MODELS.forEach { if (it !in this && it !in blacklisted404Models) add(it) }
+        }.ifEmpty {
+            FALLBACK_GEMINI_MODELS.filter { it !in blacklisted404Models }.ifEmpty { FALLBACK_GEMINI_MODELS }
         }
 
         // Stage 1: If audio is attached and no cached SRT transcript exists yet, transcribe audio once at temperature=0.0
@@ -881,6 +884,10 @@ Rules:
                     continue
                 }
             }
+            if (attempt.httpCode == 404) {
+                blacklisted404Models += modelId
+                KrypticDiagnostics.log("ai_director", "model_blacklisted_404", "provider=gemini, model=$modelId")
+            }
             if (attempt.httpCode != 404 && attempt.httpCode != 429 && attempt.httpCode !in listOf(502, 503, 504)) {
                 throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
             }
@@ -890,7 +897,7 @@ Rules:
 
         // Refresh discovery cache in case cached list became stale
         if (timeoutCount < 2) {
-            val refreshed = discoverAvailableGeminiModels(apiKey, exclude = triedModels).also { list ->
+            val refreshed = discoverAvailableGeminiModels(apiKey, exclude = triedModels + blacklisted404Models).also { list ->
                 if (list.isNotEmpty()) geminiModelCache[keyHash] = list
             }
             for (modelId in refreshed.take(3)) {
@@ -912,6 +919,10 @@ Rules:
                     timeoutCount++
                     lastErrorMessage = attempt.errorMessage
                     continue
+                }
+                if (attempt.httpCode == 404) {
+                    blacklisted404Models += modelId
+                    KrypticDiagnostics.log("ai_director", "model_blacklisted_404", "provider=gemini, model=$modelId")
                 }
                 if (attempt.httpCode != 404 && attempt.httpCode != 429 && attempt.httpCode !in listOf(502, 503, 504)) {
                     throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
@@ -2778,8 +2789,14 @@ Rules:
         val match = versionRegex.find(lower)
         val major = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
         val minor = match?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
-        val genScore = major * 1_000_000L + minor * 10_000L
         val isPreviewOrExp = lower.contains("preview") || lower.contains("-exp") || lower.contains("experimental")
+        val rawGenScore = major * 1_000_000L + minor * 10_000L
+        // Keep experimental / non-helium gemini-4-* variants below stable gemini-2.5-flash on auto rotation
+        val genScore = if (major >= 4L && (isPreviewOrExp || !lower.contains("helium"))) {
+            2_000_000L
+        } else {
+            rawGenScore
+        }
         val stabilityBonus = if (!isPreviewOrExp) 2_500_000L else 0L
         val tierBonus = when {
             lower.contains("helium") && lower.contains("flash") -> 4_500L
@@ -2816,14 +2833,14 @@ Rules:
     )
 
     private val modelIdLeakRegex = Regex(
-        """(?<![a-zA-Z0-9._/-])(?:(?:models/|@cf/|openai/|meta-llama/|qwen/|google/|anthropic/)[a-zA-Z0-9._:/-]+|(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek|qwen|mixtral|gemma|mistral)-[a-zA-Z0-9._:-]+)(?![a-zA-Z0-9.-]*\.(?:ai|com|io|org|sh|dev|net)\b)""",
+        """(?<![a-zA-Z0-9._/-])(?:(?:models/|@cf/|openai/|meta-llama/|qwen/|google/|anthropic/)[a-zA-Z0-9._:/-]+|(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek|qwen|mixtral|gemma|mistral)-\d[a-zA-Z0-9._:-]*|(?:gpt-oss)[a-zA-Z0-9._:-]*)(?![a-zA-Z0-9.-]*\.(?:ai|com|io|org|sh|dev|net)\b)""",
         RegexOption.IGNORE_CASE
     )
 
     internal fun sanitizeUiErrorDetail(raw: String, redactKey: String = ""): String {
         val redacted = if (redactKey.isNotBlank()) raw.replace(redactKey, "[REDACTED]") else raw
         return redacted
-            .replace(modelIdLeakRegex, "selected AI engine")
+            .replace(modelIdLeakRegex, "this AI model")
             .replace(Regex("""\s{2,}"""), " ")
             .trim()
             .take(200)
@@ -3292,8 +3309,8 @@ STRICT RULES:
         }
     }
 
-    private fun formatFacesTimeline(analysis: AiMediaAnalysis): String =
-        analysis.faceSamples.take(180).joinToString(", ") { sample ->
+    private fun formatFacesTimeline(analysis: AiMediaAnalysis, maxSamples: Int = 180): String =
+        analysis.faceSamples.take(maxSamples).joinToString(", ") { sample ->
             if (sample.faces.size >= 2) {
                 val list = sample.faces.mapIndexed { i, f -> "F${i + 1}@${fmt2(f.centerX.toDouble())}" }.joinToString(",")
                 "${fmt2(sample.timeSec)}s:${sample.faces.size}faces[$list]"
@@ -3316,6 +3333,10 @@ STRICT RULES:
         if (plan.operations.isEmpty()) return null
         if (!plan.mode.equals("patch", ignoreCase = true) && plan.clips.isNotEmpty()) return null
         val validation = AiPlanValidator.validate(baseProject, plan.operations, safeZonePreset)
+        val skippedCount = validation.issues.count { it.wasSkipped }
+        if (validation.validOps.isNotEmpty() && skippedCount <= 1) {
+            return null
+        }
         return AiPlanValidator.formatIssuesForRepairPrompt(validation.issues).takeIf { it.isNotBlank() }
     }
 
@@ -3356,18 +3377,28 @@ STRICT RULES:
         hasBackgroundMusic: Boolean,
         includeSpeechTranscript: Boolean
     ): String {
-        val silenceJson = analysis.silenceRanges.take(150).joinToString(", ") {
+        val snapshot = analysis.timelineSnapshotSummary?.trim().orEmpty()
+        val hasJsonSnapshot = snapshot.startsWith("{")
+        val maxSil = if (hasJsonSnapshot) 24 else 150
+        val maxSpeech = if (hasJsonSnapshot) 24 else 150
+        val maxBeats = if (hasJsonSnapshot) 32 else 200
+        val maxFaces = if (hasJsonSnapshot) 24 else 180
+        val silenceJson = analysis.silenceRanges.take(maxSil).joinToString(", ") {
             "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
         }
-        val speechJson = analysis.speechRanges.take(150).joinToString(", ") {
+        val speechJson = analysis.speechRanges.take(maxSpeech).joinToString(", ") {
             "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
         }
-        val beatsJson = analysis.beatTimestampsSec.take(200).joinToString(", ") { fmt2(it) }
-        val facesJson = formatFacesTimeline(analysis)
+        val beatsJson = analysis.beatTimestampsSec.take(maxBeats).joinToString(", ") { fmt2(it) }
+        val facesJson = formatFacesTimeline(analysis, maxSamples = maxFaces)
         val isMultiSpeaker = analysis.detectedSpeakerCount >= 2 || analysis.faceSamples.any { it.faces.size >= 2 }
+        val parsedTargetSec = AiPostEditVerifier.parseRequestedDurationSec(userPrompt)
 
         return buildString {
             appendLine("USER EDIT REQUEST: ${userPrompt.trim().ifBlank { "Create a clean, engaging edit removing dead air." }}")
+            if (parsedTargetSec != null) {
+                appendLine("TARGET FINAL DURATION: ${fmt2(parsedTargetSec)}s — total kept clip duration MUST be within ±15% (${fmt2(parsedTargetSec * 0.85)}s–${fmt2(parsedTargetSec * 1.15)}s). Set \"targetDurationSec\": ${fmt2(parsedTargetSec)}. On an unedited 1-clip source, return \"mode\":\"rebuild\" with multiple cohesive spoken cuts in \"clips\":[]!")
+            }
             if (analysis.customEditingRules.isNotBlank()) {
                 appendLine("USER CUSTOM EDITING RULES (follow these preferences): ${analysis.customEditingRules.trim().take(800)}")
             }
@@ -3386,14 +3417,12 @@ STRICT RULES:
             if (isMultiSpeaker) {
                 appendLine("MULTI-SPEAKER SCENE DETECTED: Tag captions[] with \"speaker\": 1, 2, ... and set each clip's cropCenterX (or position_x keyframes) to follow the active speaker's face X!")
             }
-            if (analysis.fineSpeechWindows.isNotEmpty()) {
-                val fineJson = analysis.fineSpeechWindows.take(360).joinToString(", ") {
+            if (analysis.fineSpeechWindows.isNotEmpty() && !(hasJsonSnapshot && analysis.speechRanges.isNotEmpty())) {
+                val fineJson = analysis.fineSpeechWindows.take(if (hasJsonSnapshot) 40 else 360).joinToString(", ") {
                     "[${fmt2(it.startSec)}, ${fmt2(it.endSec)}]"
                 }
                 appendLine("HIGH-RES SPEECH WINDOWS (sec — anchor caption onset/offset cleanly to these active voice windows): [$fineJson]")
             }
-            val snapshot = analysis.timelineSnapshotSummary?.trim().orEmpty()
-            val hasJsonSnapshot = snapshot.startsWith("{")
             if (analysis.clipDigests.isNotEmpty()) {
                 appendLine()
                 if (hasJsonSnapshot) {

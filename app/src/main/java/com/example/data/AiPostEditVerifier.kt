@@ -118,7 +118,13 @@ object AiPostEditVerifier {
 
         val finalIssues = currentIssues
 
-        logIssues(finalIssues, fixedCount)
+        logIssues(
+            issues = finalIssues,
+            autoFixedCount = fixedCount,
+            beforeProject = beforeProject,
+            afterProject = working,
+            targetDurationSec = targetDurationSec
+        )
 
         val needsAiRepair = finalIssues.any { it.severity == QcSeverity.CRITICAL && !it.autoFixable }
         return QcReport(
@@ -481,7 +487,7 @@ object AiPostEditVerifier {
             if (driftFrac > DURATION_DRIFT_WARN_FRAC) {
                 val pct = (driftFrac * 100.0).toInt()
                 issues += QcIssue(
-                    severity = if (driftFrac > DURATION_DRIFT_CRITICAL_FRAC) QcSeverity.CRITICAL else QcSeverity.WARNING,
+                    severity = QcSeverity.CRITICAL,
                     code = "DURATION_DRIFT",
                     entityId = project.id,
                     message = "Duration ${fmt2(actualSec)}s drifts $pct% from target ${fmt2(targetDurationSec)}s",
@@ -632,14 +638,32 @@ object AiPostEditVerifier {
         return Triple(current, fixCount, notes)
     }
 
-    private fun logIssues(issues: List<QcIssue>, autoFixedCount: Int) {
+    private fun logIssues(
+        issues: List<QcIssue>,
+        autoFixedCount: Int,
+        beforeProject: EditorProject? = null,
+        afterProject: EditorProject? = null,
+        targetDurationSec: Double? = null
+    ) {
         val crit = issues.count { it.severity == QcSeverity.CRITICAL }
         val warn = issues.count { it.severity == QcSeverity.WARNING }
+        val metricsSuffix = if (afterProject != null) {
+            val beforeDurMs = beforeProject?.totalDurationMs ?: -1L
+            val afterDurMs = afterProject.totalDurationMs
+            val targetStr = targetDurationSec?.let { fmt2(it) } ?: "none"
+            ", beforeDurMs=$beforeDurMs, afterDurMs=$afterDurMs, targetSec=$targetStr, " +
+                "clips=${afterProject.clips.size}, subs=${afterProject.textOverlays.size}, audioTracks=${afterProject.audioTracks.size}"
+        } else ""
         if (issues.isEmpty() && autoFixedCount == 0) {
-            KrypticDiagnostics.log("ai_qc", "verify_summary", "status=pass, autoFixed=0")
+            KrypticDiagnostics.log("ai_qc", "verify_summary", "status=pass, autoFixed=0$metricsSuffix")
             return
         }
-        val summary = "status=${if (crit > 0) "critical" else "warning"}, critical=$crit, warning=$warn, autoFixed=$autoFixedCount"
+        val status = when {
+            crit > 0 -> "critical"
+            warn > 0 -> "warning"
+            else -> "pass"
+        }
+        val summary = "status=$status, critical=$crit, warning=$warn, autoFixed=$autoFixedCount$metricsSuffix"
         if (crit > 0) {
             KrypticDiagnostics.logError("ai_qc", "verify_summary", message = summary)
         } else {
@@ -652,6 +676,52 @@ object AiPostEditVerifier {
                 details = "sev=${iss.severity.name}, id=${iss.entityId ?: "-"}, autoFix=${iss.autoFixable}, msg=${iss.message.take(120)}"
             )
         }
+    }
+
+    /**
+     * Parses an explicit requested final duration from a user prompt (e.g., "30sec", "30s",
+     * "30-second", "1 min", "1.5 minutes", "1m 30s", "0:30"). Returns null if no valid duration
+     * request is found.
+     */
+    fun parseRequestedDurationSec(userPrompt: String): Double? {
+        if (userPrompt.isBlank()) return null
+        val lower = userPrompt.lowercase(Locale.US)
+
+        // Combined minutes + seconds, e.g. "1m 30s", "1 min 15 sec", "2m10s"
+        val minSecRegex = Regex("""\b(\d{1,2})\s*(?:m|min|mins|minute|minutes)\s*(\d{1,2})\s*(?:s|sec|secs|second|seconds)\b""")
+        minSecRegex.find(lower)?.let { m ->
+            val mins = m.groupValues[1].toDoubleOrNull() ?: 0.0
+            val secs = m.groupValues[2].toDoubleOrNull() ?: 0.0
+            val total = mins * 60.0 + secs
+            if (total > 1.0 && total <= 3600.0 && secs < 60.0) return total
+        }
+
+        // mm:ss format, e.g. "0:30", "1:05" (avoid matching aspect ratios like 9:16 or 16:9)
+        val colonRegex = Regex("""(?<!\d)(\d{1,2}):([0-5]\d)(?!\d)""")
+        for (m in colonRegex.findAll(lower)) {
+            val mins = m.groupValues[1].toIntOrNull() ?: continue
+            val secs = m.groupValues[2].toIntOrNull() ?: continue
+            val raw = m.value
+            if (raw == "9:16" || raw == "16:9" || raw == "4:5" || raw == "4:3" || raw == "1:1" || raw == "16:10") continue
+            val total = mins * 60.0 + secs
+            if (total > 1.0 && total <= 3600.0) return total
+        }
+
+        // Decimal or integer minutes, e.g. "1.5 min", "2 minutes", "1-minute"
+        val minOnlyRegex = Regex("""\b(\d{1,2}(?:\.\d{1,2})?)\s*[-\s]?\s*(?:min|mins|minute|minutes)\b""")
+        minOnlyRegex.find(lower)?.let { m ->
+            val total = (m.groupValues[1].toDoubleOrNull() ?: return@let) * 60.0
+            if (total > 1.0 && total <= 3600.0) return total
+        }
+
+        // Decimal or integer seconds, e.g. "30s", "30 sec", "30sec", "30-second", "45 seconds"
+        val secOnlyRegex = Regex("""\b(\d{1,4}(?:\.\d{1,2})?)\s*[-\s]?\s*(?:s|sec|secs|second|seconds)\b""")
+        secOnlyRegex.find(lower)?.let { m ->
+            val total = m.groupValues[1].toDoubleOrNull() ?: return@let
+            if (total > 1.0 && total <= 3600.0) return total
+        }
+
+        return null
     }
 
     private fun fmt2(v: Double): String = String.format(Locale.US, "%.2f", v)

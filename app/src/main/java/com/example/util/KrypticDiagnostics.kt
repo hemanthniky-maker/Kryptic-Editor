@@ -263,6 +263,22 @@ object KrypticDiagnostics {
     }
 
     suspend fun buildReportText(context: Context): String = withContext(Dispatchers.IO) {
+        // Flush any queued log lines directly to disk before reading sessionFile
+        runCatching {
+            val file = sessionFile
+            if (file != null && (!file.exists() || file.length() <= MAX_LOG_BYTES)) {
+                val pending = mutableListOf<String>()
+                while (true) {
+                    val line = channel.tryReceive().getOrNull() ?: break
+                    pending += line
+                }
+                if (pending.isNotEmpty()) {
+                    file.parentFile?.mkdirs()
+                    file.appendText(pending.joinToString(separator = "\n", postfix = "\n"), Charsets.UTF_8)
+                }
+            }
+        }
+
         val elapsedSec = ((safeElapsedRealtime() - sessionStartElapsed).coerceAtLeast(0L)) / 1000.0
         val header = buildString {
             appendLine("=== Kryptic Editor Session Diagnostics Report ===")
@@ -284,6 +300,29 @@ object KrypticDiagnostics {
             if (errs.isNotEmpty()) {
                 appendLine("--- Recent Errors ---")
                 errs.forEach { appendLine("• $it") }
+                appendLine()
+            }
+            val prevCrashBlock = runCatching {
+                val dir = File(context.applicationContext.filesDir, DIR_NAME)
+                val currentPath = sessionFile?.absolutePath
+                val prevFile = dir.listFiles { f ->
+                    f.isFile && f.name.startsWith("session_") && f.name.endsWith(".jsonl") && f.absolutePath != currentPath
+                }?.maxByOrNull { it.lastModified() }
+                if (prevFile != null && prevFile.exists()) {
+                    val crashLines = prevFile.readLines(Charsets.UTF_8)
+                        .filter { it.contains("\"cat\":\"crash\"") }
+                        .takeLast(5)
+                    if (crashLines.isNotEmpty()) {
+                        buildString {
+                            appendLine("--- Previous Session Crash ---")
+                            appendLine("Source: ${prevFile.name}")
+                            crashLines.forEach { appendLine(redactSecrets(it)) }
+                        }
+                    } else null
+                } else null
+            }.getOrNull()
+            if (!prevCrashBlock.isNullOrBlank()) {
+                append(prevCrashBlock)
                 appendLine()
             }
             appendLine("--- Raw Event Log (JSONL, secrets redacted) ---")

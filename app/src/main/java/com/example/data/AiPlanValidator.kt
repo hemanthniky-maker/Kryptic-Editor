@@ -132,8 +132,22 @@ object AiPlanValidator {
                 return@forEachIndexed
             }
 
-            // Validate clip target existence & lock state (strict stable IDs for structural mutations)
-            val requestedClipId = op.clipId?.trim().orEmpty()
+            // Validate clip target existence & lock state (strict stable IDs for multi-clip structural mutations;
+            // on 1-clip projects, auto-bind a blank clipId to the sole clip so the LLM cannot drop the only cut op).
+            val rawRequestedClipId = op.clipId?.trim().orEmpty()
+            val autoBindSingleClipOps = setOf(
+                "trim_clip", "split_clip", "set_color", "set_transform",
+                "apply_face_pan", "set_clip_speed", "set_fades"
+            )
+            val autoBoundSingleClipId = rawRequestedClipId.isEmpty() &&
+                op.clipIndex == null &&
+                sortedClips.size == 1 &&
+                kind in autoBindSingleClipOps
+            val requestedClipId = if (autoBoundSingleClipId) {
+                sortedClips.first().id
+            } else {
+                rawRequestedClipId
+            }
             val isTempClipRef = requestedClipId.isNotEmpty() && requestedClipId in knownTempClipIds
             if (kind in strictClipIdOps && requestedClipId.isEmpty()) {
                 issues += AiPlanValidationIssue(
@@ -151,7 +165,7 @@ object AiPlanValidator {
             } else if (kind in requiresSingleClip ||
                 (kind in clipTargetedOps && (requestedClipId.isNotEmpty() && !requestedClipId.equals("all", true) || op.clipIndex != null))
             ) {
-                resolveLiveClip(op.clipId, op.clipIndex)
+                resolveLiveClip(requestedClipId.takeIf { it.isNotEmpty() } ?: op.clipId, op.clipIndex)
             } else {
                 null
             }
@@ -631,7 +645,7 @@ object AiPlanValidator {
                 }
             }
 
-            valid += op
+            valid += if (autoBoundSingleClipId) op.copy(clipId = requestedClipId) else op
             val aliasTemp = op.tempId?.trim()?.takeIf { it.isNotEmpty() }
             val aliasCreated = op.createdClipId?.trim()?.takeIf { it.isNotEmpty() }
             when (kind) {

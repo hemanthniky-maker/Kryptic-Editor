@@ -5311,7 +5311,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicUriString = pending.musicUriString,
                 musicDisplayName = pending.musicDisplayName,
                 musicDurationMs = pending.musicDurationMs,
-                baseProjectRevision = pending.baseProjectRevision
+                baseProjectRevision = pending.baseProjectRevision,
+                cachedSrtCues = pending.cachedSrtCues
             ),
             promptLabel = pending.prompt,
             approvedOpsOverride = approvedOps,
@@ -5935,7 +5936,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         operations = validOps,
                         approvedOpIndices = validOps.indices.toSet(),
                         hasRevisionConflict = hasRevisionConflict,
-                        conflictMessage = conflictMsg
+                        conflictMessage = conflictMsg,
+                        cachedSrtCues = result.cachedSrtCues
                     )
                 )
             }
@@ -5957,11 +5959,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         expectedRevision: Long? = null
     ) {
         val currentProject = _uiState.value.project ?: return
+        val requestedTargetSec = AiPostEditVerifier.parseRequestedDurationSec(promptLabel) ?: result.plan.targetDurationSec
+        val lowerPrompt = promptLabel.lowercase(java.util.Locale.US)
+        val userAskedNoCaptions = Regex("""\b(remove|delete|clear|hide|no|without|strip|turn off|disable)\s+(?:all\s+|the\s+)?(?:captions?|subtitles?|subs?)\b""").containsMatchIn(lowerPrompt)
+        val cachedSrtFallback = if (userAskedNoCaptions) emptyList() else result.cachedSrtCues
+        val effectiveCaptionsFallback = if (userAskedNoCaptions) {
+            result.plan.captions
+        } else {
+            result.plan.captions.ifEmpty { cachedSrtFallback }
+        }
+
         if (expectedRevision != null && currentProject.revision != expectedRevision) {
             val usePatch = AiToolExecutor.shouldUsePatchMode(
                 plan = result.plan,
                 baseProject = currentProject,
-                analysisEditedFlag = result.analysis.isTimelineEdited
+                analysisEditedFlag = result.analysis.isTimelineEdited,
+                userPrompt = promptLabel
             )
             val revalidated = AiToolExecutor.revalidatePendingPreview(
                 currentProject = currentProject,
@@ -5977,7 +5990,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     musicDisplayName = result.musicDisplayName,
                     musicDurationMs = result.musicDurationMs,
                     baseProjectRevision = expectedRevision,
-                    operations = approvedOpsOverride.orEmpty()
+                    operations = approvedOpsOverride.orEmpty(),
+                    cachedSrtCues = cachedSrtFallback
                 ),
                 safeZonePreset = _uiState.value.safeZonePreset
             )
@@ -5988,11 +6002,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val sourceClip = currentProject.clips.firstOrNull { it.id == result.targetClipId }
             ?: currentProject.clips.firstOrNull { !it.isImage }
 
-        val usePatchMode = AiToolExecutor.shouldUsePatchMode(
+        val initialPatchMode = AiToolExecutor.shouldUsePatchMode(
             plan = result.plan,
             baseProject = currentProject,
-            analysisEditedFlag = result.analysis.isTimelineEdited
-        ) || sourceClip == null
+            analysisEditedFlag = result.analysis.isTimelineEdited,
+            userPrompt = promptLabel
+        )
+        val hasCuttingOp = (approvedOpsOverride ?: result.plan.operations).any {
+            it.op.lowercase(java.util.Locale.US) in setOf("trim_clip", "split_clip", "delete_clip", "set_clip_speed")
+        }
+        val forceRebuildForDuration = sourceClip != null &&
+            currentProject.clips.size == 1 &&
+            !result.analysis.isTimelineEdited &&
+            requestedTargetSec != null &&
+            currentProject.totalDurationMs > (requestedTargetSec * 1150.0).toLong() &&
+            (!hasCuttingOp || result.plan.clips.isNotEmpty())
+        val usePatchMode = (initialPatchMode && !forceRebuildForDuration) || sourceClip == null
 
         if (!usePatchMode && sourceClip == null) {
             emit(EditorEvent.ShowMessage("No video clip available for cut rebuild; import a clip or use patch edits."))
@@ -6012,7 +6037,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     AiToolExecutor.applyOperationsToProject(
                         baseProject = currentProject,
                         operations = effectiveOps,
-                        captionsFallback = result.plan.captions,
+                        captionsFallback = effectiveCaptionsFallback,
                         safeZonePreset = safeZone,
                         musicCachePath = result.musicCachePath,
                         musicUriString = result.musicUriString,
@@ -6036,7 +6061,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     musicCachePath = result.musicCachePath,
                     musicUriString = result.musicUriString,
                     musicDisplayName = result.musicDisplayName,
-                    musicDurationMs = result.musicDurationMs
+                    musicDurationMs = result.musicDurationMs,
+                    targetDurationOverrideSec = requestedTargetSec,
+                    silenceRanges = result.analysis.silenceRanges,
+                    cachedCaptionsFallback = cachedSrtFallback
                 )
                 exec to rebuilt
             }
@@ -6067,7 +6095,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     afterProject = updatedProject,
                     safeZonePreset = safeZone,
                     clipDigests = result.analysis.clipDigests,
-                    targetDurationSec = result.plan.targetDurationSec,
+                    targetDurationSec = requestedTargetSec,
                     autoFix = true
                 )
             }

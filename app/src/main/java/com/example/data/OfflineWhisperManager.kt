@@ -541,6 +541,7 @@ object OfflineWhisperManager {
                     val allCues = mutableListOf<AiCaptionPlan>()
                     val encodedChunks = mutableListOf<EncodedChunk>()
                     var lockedLangToken: Int? = null
+                    var skippedNoSpeechChunks = 0
 
                     // Pass 1: load encoder session ONCE across all chunks
                     createSessionOptions().use { opts ->
@@ -586,7 +587,10 @@ object OfflineWhisperManager {
                                     lockedLangToken = lockedLangToken,
                                     chunkPeakRmsDbfs = chunkPeakDb
                                 )
-                                if (decoded.skippedAsNoSpeech) continue
+                                if (decoded.skippedAsNoSpeech) {
+                                    skippedNoSpeechChunks++
+                                    continue
+                                }
                                 if (lockedLangToken == null && decoded.tokens.isNotEmpty()) {
                                     lockedLangToken = decoded.detectedLangToken
                                 }
@@ -658,7 +662,10 @@ object OfflineWhisperManager {
                                             lockedLangToken = lockedLangToken,
                                             chunkPeakRmsDbfs = chunkPeakDb
                                         )
-                                        if (decoded.skippedAsNoSpeech) continue
+                                        if (decoded.skippedAsNoSpeech) {
+                                            skippedNoSpeechChunks++
+                                            continue
+                                        }
                                         allCues += WhisperAudioFrontend.parseTimestampedSegments(
                                             generatedTokens = decoded.tokens,
                                             idToToken = vocab,
@@ -679,7 +686,15 @@ object OfflineWhisperManager {
                     } else {
                         deduped
                     }
-                    refined.filter { it.startSec < totalSec && it.endSec > it.startSec + 0.05 }
+                    val finalCues = refined.filter { it.startSec < totalSec && it.endSec > it.startSec + 0.05 }
+                    val totalChars = finalCues.sumOf { it.text.length }
+                    val lockedLangLabel = lockedLangToken?.let { vocab[it] } ?: "auto"
+                    KrypticDiagnostics.log(
+                        category = "offline_whisper",
+                        action = "transcribe_summary",
+                        details = "cues=${finalCues.size}, chars=$totalChars, skippedNoSpeechChunks=$skippedNoSpeechChunks, lockedLang=$lockedLangLabel"
+                    )
+                    finalCues
                 }
             }
         }

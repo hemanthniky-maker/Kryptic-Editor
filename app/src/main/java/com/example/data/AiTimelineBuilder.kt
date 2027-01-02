@@ -290,14 +290,18 @@ object AiTimelineBuilder {
         musicCachePath: String? = null,
         musicUriString: String? = null,
         musicDisplayName: String? = null,
-        musicDurationMs: Long = 0L
+        musicDurationMs: Long = 0L,
+        targetDurationOverrideSec: Double? = null,
+        silenceRanges: List<TimeRangeSec> = emptyList(),
+        cachedCaptionsFallback: List<AiCaptionPlan> = emptyList()
     ): EditorProject {
+        val effectiveCaptions = plan.captions.ifEmpty { cachedCaptionsFallback }
         if (baseProject.clips.size > 1) {
             val safeOps = AiToolExecutor.resolveEffectiveOperationsForMultiClip(plan, baseProject)
             return AiToolExecutor.applyOperationsToProject(
                 baseProject = baseProject,
                 operations = safeOps,
-                captionsFallback = plan.captions,
+                captionsFallback = effectiveCaptions,
                 musicCachePath = musicCachePath,
                 musicUriString = musicUriString,
                 musicDisplayName = musicDisplayName,
@@ -307,11 +311,29 @@ object AiTimelineBuilder {
             ).project
         }
         val srcDurationSec = (sourceClip.sourceDurationMs.coerceAtLeast(300L) / 1000.0)
-        val smoothedClips = smoothAndPadCuts(
+        val effectiveTargetSec = (targetDurationOverrideSec ?: plan.targetDurationSec)?.takeIf { it > 1.0 }
+        var smoothedClips = smoothAndPadCuts(
             clips = plan.clips,
             beatTimestampsSec = beatTimestampsSec,
             videoDurationSec = srcDurationSec
         )
+        val rawKeptSec = smoothedClips.sumOf { (it.endSec - it.startSec).coerceAtLeast(0.0) / it.speed.coerceIn(0.25, 4.0) }
+        val needsDurationSynthesis = effectiveTargetSec != null &&
+            srcDurationSec > effectiveTargetSec * 1.15 &&
+            (smoothedClips.isEmpty() || (smoothedClips.size == 1 && rawKeptSec > effectiveTargetSec * 1.15) || rawKeptSec > effectiveTargetSec * 1.25)
+        if (needsDurationSynthesis) {
+            val synthesized = synthesizeDurationCuts(
+                videoDurationSec = srcDurationSec,
+                targetDurationSec = effectiveTargetSec!!,
+                speechWindows = speechWindows,
+                silenceRanges = silenceRanges,
+                captions = effectiveCaptions,
+                beatTimestampsSec = beatTimestampsSec
+            )
+            if (synthesized.isNotEmpty()) {
+                smoothedClips = synthesized
+            }
+        }
 
         val workingTracks = baseProject.tracks.toMutableList()
         val videoTrackId = workingTracks
@@ -366,7 +388,7 @@ object AiTimelineBuilder {
         val stageRefW = stageRatio * 1080f
         val stageRefH = 1080f
         val voiceVol = plan.voiceGain.toFloat().coerceIn(0.5f, 1.5f)
-        val targetTotalMs = plan.targetDurationSec?.takeIf { it > 1.0 }?.let { (it * 1000.0).roundToLong() }
+        val targetTotalMs = effectiveTargetSec?.let { (it * 1000.0).roundToLong() }
 
         val newClips = mutableListOf<EditorClip>()
         val newAudios = mutableListOf<EditorAudioTrack>()
@@ -548,7 +570,7 @@ object AiTimelineBuilder {
         val resolvedCapAnim = TextAnimationStyle.fromId(plan.captionAnimation)
         val resolvedCapFont = mapCaptionFont(plan.captionFont)
         val newSubtitles = remapSourceCaptionsToTimeline(
-            captions = plan.captions,
+            captions = effectiveCaptions,
             timelineClips = newClips,
             subtitleTrackId = subtitleTrackId,
             speechWindows = speechWindows,
@@ -787,6 +809,217 @@ object AiTimelineBuilder {
                     )
                 }
             }
+        }
+    }
+
+    internal fun synthesizeDurationCuts(
+        videoDurationSec: Double,
+        targetDurationSec: Double,
+        speechWindows: List<TimeRangeSec>,
+        silenceRanges: List<TimeRangeSec>,
+        captions: List<AiCaptionPlan>,
+        beatTimestampsSec: List<Double>
+    ): List<AiClipPlan> {
+        val safeDur = videoDurationSec.coerceAtLeast(1.0)
+        val safeTarget = targetDurationSec.coerceIn(1.5, safeDur)
+        if (safeDur <= safeTarget * 1.15) {
+            return listOf(AiClipPlan(startSec = 0.0, endSec = round3(safeDur), startZoom = 1.0, endZoom = 1.0))
+        }
+
+        // 1. Build candidate non-silent spoken segments
+        val rawCandidates: MutableList<Pair<Double, Double>> = mutableListOf()
+
+        // Prefer speechWindows when reasonably populated
+        val cleanSpeech = speechWindows
+            .map { (it.startSec.coerceIn(0.0, safeDur)) to (it.endSec.coerceIn(0.0, safeDur)) }
+            .filter { it.second - it.first >= 1.2 }
+            .sortedBy { it.first }
+
+        // Group adjacent captions into cohesive sentences/blocks (2.5–8s)
+        val captionBlocks = mutableListOf<Pair<Double, Double>>()
+        if (captions.isNotEmpty()) {
+            val sortedCaps = captions
+                .filter { it.endSec > it.startSec && it.text.isNotBlank() }
+                .sortedBy { it.startSec }
+            var blockStart = -1.0
+            var blockEnd = -1.0
+            for (c in sortedCaps) {
+                val cs = c.startSec.coerceIn(0.0, safeDur)
+                val ce = c.endSec.coerceIn(cs, safeDur)
+                if (ce - cs < 0.1) continue
+                if (blockStart < 0.0) {
+                    blockStart = cs
+                    blockEnd = ce
+                } else if (cs - blockEnd <= 0.9 && (ce - blockStart) <= 7.5) {
+                    blockEnd = maxOf(blockEnd, ce)
+                } else {
+                    if (blockEnd - blockStart >= 1.5) {
+                        captionBlocks += blockStart to blockEnd
+                    }
+                    blockStart = cs
+                    blockEnd = ce
+                }
+            }
+            if (blockStart >= 0.0 && blockEnd - blockStart >= 1.5) {
+                captionBlocks += blockStart to blockEnd
+            }
+        }
+
+        if (captionBlocks.isNotEmpty()) {
+            rawCandidates += captionBlocks
+        } else if (cleanSpeech.isNotEmpty()) {
+            // Merge very close speech windows and split overly long ones into ~4-6s chunks
+            var curS = cleanSpeech.first().first
+            var curE = cleanSpeech.first().second
+            for (i in 1 until cleanSpeech.size) {
+                val (s, e) = cleanSpeech[i]
+                if (s - curE <= 0.45 && (e - curS) <= 6.5) {
+                    curE = maxOf(curE, e)
+                } else {
+                    rawCandidates += curS to curE
+                    curS = s
+                    curE = e
+                }
+            }
+            rawCandidates += curS to curE
+        } else if (silenceRanges.isNotEmpty()) {
+            // Complement of silenceRanges
+            val sortedSil = silenceRanges
+                .map { it.startSec.coerceIn(0.0, safeDur) to it.endSec.coerceIn(0.0, safeDur) }
+                .filter { it.second > it.first }
+                .sortedBy { it.first }
+            var cursor = 0.0
+            for ((ss, se) in sortedSil) {
+                if (ss - cursor >= 1.5) {
+                    rawCandidates += cursor to ss
+                }
+                cursor = maxOf(cursor, se)
+            }
+            if (safeDur - cursor >= 1.5) {
+                rawCandidates += cursor to safeDur
+            }
+        }
+
+        // Split any very long single candidate (> 7.5s) into punchy ~4.5-6.0s beats
+        val splitCandidates = mutableListOf<Pair<Double, Double>>()
+        for ((s, e) in rawCandidates) {
+            val len = e - s
+            if (len <= 7.5) {
+                splitCandidates += s to e
+            } else {
+                val parts = ((len / 5.0).roundToLong().toInt()).coerceAtLeast(2)
+                val step = len / parts
+                for (p in 0 until parts) {
+                    val ps = s + p * step
+                    val pe = if (p == parts - 1) e else (ps + step - 0.05).coerceAtLeast(ps + 1.5)
+                    splitCandidates += ps to pe.coerceAtMost(safeDur)
+                }
+            }
+        }
+
+        // Fallback: evenly spaced speaking blocks across the video
+        if (splitCandidates.size < 2 || splitCandidates.sumOf { it.second - it.first } < safeTarget * 0.65) {
+            splitCandidates.clear()
+            val numCuts = (safeTarget / 5.0).roundToLong().toInt().coerceIn(3, 8)
+            val segLen = (safeTarget / numCuts).coerceIn(1.8, 7.5)
+            val stride = if (numCuts > 1) ((safeDur - segLen) / (numCuts - 1)).coerceAtLeast(segLen) else safeDur
+            for (i in 0 until numCuts) {
+                val start = (i * stride).coerceIn(0.0, (safeDur - segLen).coerceAtLeast(0.0))
+                val end = (start + segLen).coerceAtMost(safeDur)
+                if (end - start >= 1.5) {
+                    splitCandidates += start to end
+                }
+            }
+        }
+
+        // Deduplicate & keep sorted non-overlapping candidates
+        val ordered = mutableListOf<Pair<Double, Double>>()
+        for ((s, e) in splitCandidates.sortedBy { it.first }) {
+            val cs = s.coerceIn(0.0, safeDur)
+            val ce = e.coerceIn(cs, safeDur)
+            if (ce - cs < 1.5) continue
+            val last = ordered.lastOrNull()
+            if (last == null || cs >= last.second - 0.05) {
+                ordered += (if (last != null) maxOf(cs, last.second) else cs) to ce
+            }
+        }
+        if (ordered.isEmpty()) {
+            return listOf(AiClipPlan(startSec = 0.0, endSec = round3(safeTarget), startZoom = 1.0, endZoom = 1.0))
+        }
+
+        // 2. Select cohesive subset spanning hook (beginning), middle beats, and ending CTA
+        val selected = mutableListOf<Pair<Double, Double>>()
+        val totalAvail = ordered.sumOf { it.second - it.first }
+        if (totalAvail <= safeTarget * 1.12) {
+            selected += ordered
+        } else {
+            val targetSegCount = (safeTarget / 4.8).roundToLong().toInt().coerceIn(2, ordered.size)
+            val chosenIndices = sortedSetOf<Int>()
+            // Always anchor hook (first) and closing (last) when we have >= 2 slots
+            chosenIndices += 0
+            if (targetSegCount >= 2 && ordered.size > 1) chosenIndices += ordered.lastIndex
+            // Distribute remaining picks evenly across the middle
+            val remainingSlots = (targetSegCount - chosenIndices.size).coerceAtLeast(0)
+            if (remainingSlots > 0 && ordered.size > 2) {
+                for (k in 1..remainingSlots) {
+                    val idx = ((k.toDouble() / (remainingSlots + 1)) * (ordered.size - 1)).roundToLong().toInt()
+                        .coerceIn(1, ordered.lastIndex - 1)
+                    chosenIndices += idx
+                }
+            }
+            var accum = 0.0
+            for (idx in chosenIndices) {
+                val seg = ordered[idx]
+                selected += seg
+                accum += (seg.second - seg.first)
+            }
+            // If still short of 90% target, add unused middle segments in chronological order
+            if (accum < safeTarget * 0.90) {
+                for (idx in ordered.indices) {
+                    if (idx in chosenIndices) continue
+                    val seg = ordered[idx]
+                    val segLen = seg.second - seg.first
+                    if (accum + segLen <= safeTarget * 1.15 || accum < safeTarget * 0.85) {
+                        chosenIndices += idx
+                        accum += segLen
+                    }
+                    if (accum >= safeTarget * 0.98) break
+                }
+                selected.clear()
+                chosenIndices.forEach { selected += ordered[it] }
+            }
+            // Trim proportionally from the longest segments if slightly over 108% target
+            var curSum = selected.sumOf { it.second - it.first }
+            while (curSum > safeTarget * 1.08 && selected.size > 1) {
+                val longestIdx = selected.indices.maxByOrNull { selected[it].second - selected[it].first } ?: break
+                val (s, e) = selected[longestIdx]
+                val len = e - s
+                if (len <= 2.2) break
+                val excess = curSum - safeTarget
+                val trimBy = minOf(excess, len - 2.0)
+                val newEnd = (e - trimBy).coerceAtLeast(s + 1.5)
+                selected[longestIdx] = s to newEnd
+                curSum = selected.sumOf { it.second - it.first }
+            }
+        }
+
+        // 3. Snap cut boundaries gently toward nearby audio beats & alternate subtle punch-in zooms
+        return selected.mapIndexed { idx, (s, e) ->
+            val snappedStart = beatTimestampsSec.firstOrNull { kotlin.math.abs(it - s) <= 0.15 }
+                ?.coerceIn(0.0, (e - 1.5).coerceAtLeast(0.0)) ?: s
+            val snappedEnd = beatTimestampsSec.firstOrNull { kotlin.math.abs(it - e) <= 0.15 }
+                ?.coerceIn((snappedStart + 1.5).coerceAtMost(safeDur), safeDur) ?: e
+            val punchZoom = if (idx % 2 == 1) 1.12 else 1.0
+            AiClipPlan(
+                startSec = round3(snappedStart),
+                endSec = round3(snappedEnd.coerceAtLeast(snappedStart + 1.5).coerceAtMost(safeDur)),
+                speed = 1.0,
+                startZoom = punchZoom,
+                endZoom = punchZoom,
+                transitionIn = if (idx == 0) "none" else "fade",
+                fadeInSec = if (idx == 0) 0.12 else 0.08,
+                fadeOutSec = if (idx == selected.lastIndex) 0.18 else 0.08
+            )
         }
     }
 
