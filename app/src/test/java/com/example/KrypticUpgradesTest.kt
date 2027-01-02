@@ -105,8 +105,8 @@ class KrypticUpgradesTest {
             clampMax = 4.0f
         )
         assertTrue(expr.contains("if(lt((t-1.5)"))
-        assertTrue(expr.contains("cos(PI*clip"))
-        assertTrue(expr.contains("sin(PI/2*clip"))
+        assertTrue(expr.contains("2*pow(clip"))
+        assertTrue(expr.contains("(1-pow(1-clip"))
         assertFalse(expr.contains("eq="))
 
         val animatedClip = EditorClip(

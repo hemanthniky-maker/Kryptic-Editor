@@ -385,7 +385,15 @@ data class AiMediaClipDigest(
     val primaryFaceY: Float = 0.5f,
     val faceSamples: List<FaceSample> = emptyList(),
     val shotSummary: String = "",
-    val isDialogueClip: Boolean = false
+    val isDialogueClip: Boolean = false,
+    val sourceUriString: String = "",
+    val trimStartSec: Double = 0.0,
+    val trimEndSec: Double = 0.0,
+    val silenceRanges: List<TimeRangeSec> = emptyList(),
+    val speechRanges: List<TimeRangeSec> = emptyList(),
+    val beatTimestampsSec: List<Double> = emptyList(),
+    val subtitleCues: List<AiCaptionPlan> = emptyList(),
+    val audioStartOffsetSec: Double = 0.0
 )
 
 enum class OfflineWhisperModel(
@@ -524,8 +532,16 @@ data class AiPendingPlanPreview(
     val musicCachePath: String? = null,
     val musicUriString: String? = null,
     val musicDisplayName: String? = null,
-    val musicDurationMs: Long = 0L
-)
+    val musicDurationMs: Long = 0L,
+    val baseProjectRevision: Long = 0L,
+    val operations: List<AiEditOperation> = emptyList(),
+    val approvedOpIndices: Set<Int> = operations.indices.toSet(),
+    val hasRevisionConflict: Boolean = false,
+    val conflictMessage: String? = null
+) {
+    fun approvedOperations(): List<AiEditOperation> =
+        operations.filterIndexed { idx, _ -> idx in approvedOpIndices }
+}
 
 data class AiCopilotTurn(
     val id: String,

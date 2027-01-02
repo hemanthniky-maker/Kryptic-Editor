@@ -74,7 +74,9 @@ sealed interface AiServiceJobState {
         val musicCachePath: String?,
         val musicUriString: String?,
         val musicDisplayName: String?,
-        val musicDurationMs: Long
+        val musicDurationMs: Long,
+        val baseProjectRevision: Long = 0L,
+        val qcRepairAttempted: Boolean = false
     ) : AiServiceJobState
     data class SubtitlesCompleted(
         val captions: List<AiCaptionPlan>,
@@ -126,7 +128,9 @@ data class AiServiceRequest(
     val copilotHistory: List<String> = emptyList(),
     val baseProject: EditorProject? = null,
     val safeZonePreset: SafeZonePreset = SafeZonePreset.OFF,
-    val timelineDurationMs: Long = 0L
+    val timelineDurationMs: Long = 0L,
+    val baseProjectRevision: Long = 0L,
+    val qcRepairAttempted: Boolean = false
 )
 
 class AiProcessingService : Service() {
@@ -186,6 +190,7 @@ class AiProcessingService : Service() {
                 if (cachedSrt == null &&
                     !request.forceRetranscribe &&
                     request.mode == AiServiceMode.MAGIC_EDIT &&
+                    request.projectClipsSnapshot.size <= 1 &&
                     request.existingProjectSubtitles.isNotEmpty()
                 ) {
                     cachedSrt = AiTranscriptCache.saveCachedSrt(
@@ -206,9 +211,23 @@ class AiProcessingService : Service() {
 
                 // Fast path for dedicated single-clip AI Subtitles when cached SRT already exists
                 if (request.mode == AiServiceMode.SUBTITLES_ONLY && cachedSrt != null) {
+                    val singleTarget = request.subtitleTargets.firstOrNull { it.clipId == request.targetClipId }
+                    if (singleTarget?.isMuted == true) {
+                        _jobState.value = AiServiceJobState.SubtitlesCompleted(
+                            captions = emptyList(),
+                            speakerCount = 1,
+                            usedCachedSrt = true,
+                            targetClipId = request.targetClipId
+                        )
+                        finishForeground()
+                        return@launch
+                    }
                     AiUsageTracker.recordCacheHit(applicationContext, request.provider)
                     updateProgress(0.92f, "Loading saved SRT (${cachedSrt.info.cueCount} cues)…")
-                    val cachedCaptions = cachedSrt.cues.map { cue ->
+                    val cachedFeaturesForSub = if (request.videoPath.isNotBlank() && request.durationMs > 0L) {
+                        AiTranscriptCache.loadCachedMediaFeatures(applicationContext, mediaSig)
+                    } else null
+                    val rawCachedCaptions = cachedSrt.cues.map { cue ->
                         AiCaptionPlan(
                             startSec = cue.startMs / 1000.0,
                             endSec = cue.endMs / 1000.0,
@@ -216,18 +235,39 @@ class AiProcessingService : Service() {
                             speaker = if (request.detectMultiSpeaker) cue.speakerId.coerceIn(1, 6) else 1
                         )
                     }
+                    val cachedCaptions = WhisperAudioFrontend.filterHallucinatedCues(rawCachedCaptions)
                     val spkCount = cachedCaptions.map { it.speaker.coerceIn(1, 6) }.distinct().size.coerceAtLeast(1)
                     val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
                     _jobState.value = AiServiceJobState.SubtitlesCompleted(
                         captions = cachedCaptions,
                         speakerCount = spkCount,
                         usedCachedSrt = true,
-                        targetClipId = request.targetClipId
+                        targetClipId = request.targetClipId,
+                        speechWindows = cachedFeaturesForSub?.fineSpeechWindows
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: cachedFeaturesForSub?.speechRanges.orEmpty()
                     )
                     postResultNotification(
                         title = "AI Subtitles ready",
                         message = "Loaded ${cachedCaptions.size} subtitle cues$spkNote from saved SRT.",
                         isError = false
+                    )
+                    finishForeground()
+                    return@launch
+                }
+
+                // Skip single muted clip before running cloud transcription
+                if (request.mode == AiServiceMode.SUBTITLES_ONLY &&
+                    request.subtitleTargets.firstOrNull { it.clipId == request.targetClipId }?.isMuted == true
+                ) {
+                    KrypticDiagnostics.logError(
+                        "ai_subtitles",
+                        "single_muted",
+                        message = "provider=${request.provider.id}, clipId=${request.targetClipId}"
+                    )
+                    _jobState.value = AiServiceJobState.Failed(
+                        message = "Selected clip is muted. Unmute it or pick another clip for AI Subtitles.",
+                        mode = AiServiceMode.SUBTITLES_ONLY
                     )
                     finishForeground()
                     return@launch
@@ -240,236 +280,479 @@ class AiProcessingService : Service() {
                 } else {
                     null
                 }
-
-                val rawAnalysis = if (!hasSourceVideo) {
-                    updateProgress(0.45f, "Inspecting 0-clip timeline layers…")
-                    AiMediaAnalysis(
-                        durationSec = (request.timelineDurationMs.coerceAtLeast(3_000L) / 1000.0),
-                        width = request.width.coerceAtLeast(1080),
-                        height = request.height.coerceAtLeast(1920),
-                        hasAudio = request.hasAudio,
-                        videoPath = "",
-                        silenceRanges = emptyList(),
-                        speechRanges = emptyList(),
-                        beatTimestampsSec = emptyList(),
-                        faceSamples = emptyList(),
-                        safeZonePresetLabel = request.safeZonePresetLabel,
-                        timelineSnapshotSummary = request.timelineSnapshotSummary,
-                        isTimelineEdited = request.isTimelineEdited,
-                        copilotHistory = request.copilotHistory
+                val isDigestOnly = !hasSourceVideo || (
+                    cachedFeatures != null &&
+                        cachedFeatures.shotSummary != null &&
+                        cachedFeatures.silenceRanges.isEmpty() &&
+                        cachedFeatures.beatTimestampsSec.isEmpty()
                     )
-                } else if (cachedFeatures != null && (cachedSrt != null || !request.hasAudio)) {
-                    updateProgress(0.45f, "Reusing saved SRT & media analysis…")
-                    val faceSpeakers = cachedFeatures.faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
-                    AiMediaAnalysis(
-                        durationSec = cachedFeatures.durationSec,
-                        width = cachedFeatures.width,
-                        height = cachedFeatures.height,
-                        hasAudio = cachedFeatures.hasAudio,
-                        videoPath = request.videoPath,
-                        silenceRanges = cachedFeatures.silenceRanges,
-                        speechRanges = cachedFeatures.speechRanges,
-                        beatTimestampsSec = cachedFeatures.beatTimestampsSec,
-                        faceSamples = cachedFeatures.faceSamples,
-                        fineSpeechWindows = cachedFeatures.fineSpeechWindows,
-                        detectedSpeakerCount = faceSpeakers,
-                        safeZonePresetLabel = request.safeZonePresetLabel,
-                        timelineSnapshotSummary = request.timelineSnapshotSummary,
-                        isTimelineEdited = request.isTimelineEdited,
-                        copilotHistory = request.copilotHistory
+                val requestedModel = request.modelId?.takeIf { it.isNotBlank() } ?: "auto"
+                val selectedModel = if (requestedModel.equals("auto", ignoreCase = true)) {
+                    request.provider.defaultModelId
+                } else {
+                    requestedModel
+                }
+
+                val complexity = if (request.mode == AiServiceMode.MAGIC_EDIT) {
+                    com.example.data.AiTimelineInspector.classifyRequestComplexity(
+                        userPrompt = request.userPrompt,
+                        project = request.baseProject,
+                        hasMusic = hasMusic
                     )
                 } else {
-                    AiVideoAnalyzer.analyze(
-                        context = applicationContext,
-                        videoPath = request.videoPath,
-                        durationMs = request.durationMs,
-                        width = request.width,
-                        height = request.height,
-                        hasAudio = request.hasAudio,
-                        provider = request.provider,
-                        musicPath = if (request.mode == AiServiceMode.MAGIC_EDIT) request.musicCachePath else null,
-                        skipAudioExtraction = (cachedSrt != null),
-                        fastSubtitleMode = (request.mode == AiServiceMode.SUBTITLES_ONLY),
-                        onSessionCreated = { activeFfmpegSessionId = it },
-                        onProgress = { pct, stage ->
-                            updateProgress(pct, stage)
-                        }
-                    ).also { analyzed ->
-                        if (!hasMusic && request.mode != AiServiceMode.SUBTITLES_ONLY) {
-                            AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
-                        }
-                    }.copy(
-                        safeZonePresetLabel = request.safeZonePresetLabel,
-                        timelineSnapshotSummary = request.timelineSnapshotSummary,
-                        isTimelineEdited = request.isTimelineEdited,
-                        copilotHistory = request.copilotHistory
+                    com.example.data.AiRequestComplexity.SIMPLE_PATCH
+                }
+                val isComplexMultiStage = complexity == com.example.data.AiRequestComplexity.COMPLEX_MULTI_STAGE
+
+                if (request.mode == AiServiceMode.MAGIC_EDIT) {
+                    KrypticDiagnostics.log(
+                        category = "ai_magic_edit",
+                        action = "job_start",
+                        details = "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, " +
+                            "route=${complexity.name}, qcRepair=${request.qcRepairAttempted}, " +
+                            "isTimelineEdited=${request.isTimelineEdited}, clips=${request.projectClipsSnapshot.size}, " +
+                            "hasMusic=$hasMusic, forceRetranscribe=${request.forceRetranscribe}, " +
+                            "cachedSrt=${cachedSrt != null}, cachedFeatures=${cachedFeatures != null}, isDigestOnly=$isDigestOnly"
                     )
                 }
 
-                if (request.mode == AiServiceMode.SUBTITLES_ONLY) {
-                    val subResult = KrypticDiagnostics.measureSuspendSpan(
-                        category = "ai_subtitles",
-                        action = "cloud_transcribe_single",
-                        details = "provider=${request.provider.id}, durationMs=${request.durationMs}"
-                    ) {
-                        AiDirectorService.transcribeSubtitlesOnly(
+                suspend fun executeMagicEditOrSubtitles() {
+                    val rawAnalysis = if (!hasSourceVideo) {
+                        updateProgress(0.45f, "Inspecting 0-clip timeline layers…")
+                        AiMediaAnalysis(
+                            durationSec = (request.timelineDurationMs.coerceAtLeast(3_000L) / 1000.0),
+                            width = request.width.coerceAtLeast(1080),
+                            height = request.height.coerceAtLeast(1920),
+                            hasAudio = request.hasAudio,
+                            videoPath = "",
+                            silenceRanges = emptyList(),
+                            speechRanges = emptyList(),
+                            beatTimestampsSec = emptyList(),
+                            faceSamples = emptyList(),
+                            safeZonePresetLabel = request.safeZonePresetLabel,
+                            timelineSnapshotSummary = request.timelineSnapshotSummary,
+                            isTimelineEdited = request.isTimelineEdited,
+                            copilotHistory = request.copilotHistory
+                        )
+                    } else if (cachedFeatures != null && (cachedSrt != null || !request.hasAudio)) {
+                        updateProgress(0.45f, "Reusing saved SRT & media analysis…")
+                        val faceSpeakers = cachedFeatures.faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
+                        AiMediaAnalysis(
+                            durationSec = cachedFeatures.durationSec,
+                            width = cachedFeatures.width,
+                            height = cachedFeatures.height,
+                            hasAudio = cachedFeatures.hasAudio,
+                            videoPath = request.videoPath,
+                            silenceRanges = cachedFeatures.silenceRanges,
+                            speechRanges = cachedFeatures.speechRanges,
+                            beatTimestampsSec = cachedFeatures.beatTimestampsSec,
+                            faceSamples = cachedFeatures.faceSamples,
+                            fineSpeechWindows = cachedFeatures.fineSpeechWindows,
+                            detectedSpeakerCount = faceSpeakers,
+                            safeZonePresetLabel = request.safeZonePresetLabel,
+                            timelineSnapshotSummary = request.timelineSnapshotSummary,
+                            isTimelineEdited = request.isTimelineEdited,
+                            copilotHistory = request.copilotHistory
+                        )
+                    } else {
+                        AiVideoAnalyzer.analyze(
                             context = applicationContext,
+                            videoPath = request.videoPath,
+                            durationMs = request.durationMs,
+                            width = request.width,
+                            height = request.height,
+                            hasAudio = request.hasAudio,
                             provider = request.provider,
-                            apiKey = request.apiKey,
-                            modelId = request.modelId,
-                            customBaseUrl = request.customBaseUrl,
-                            analysis = rawAnalysis,
-                            detectMultiSpeaker = request.detectMultiSpeaker,
-                            onStageProgress = { pct, stage -> updateProgress(pct, stage) }
+                            musicPath = if (request.mode == AiServiceMode.MAGIC_EDIT) request.musicCachePath else null,
+                            skipAudioExtraction = (cachedSrt != null),
+                            fastSubtitleMode = (request.mode == AiServiceMode.SUBTITLES_ONLY),
+                            onSessionCreated = { activeFfmpegSessionId = it },
+                            onProgress = { pct, stage ->
+                                updateProgress(pct, stage)
+                            }
+                        ).also { analyzed ->
+                            if (!hasMusic && request.mode != AiServiceMode.SUBTITLES_ONLY) {
+                                AiTranscriptCache.saveCachedMediaFeatures(applicationContext, mediaSig, analyzed)
+                            }
+                        }.copy(
+                            safeZonePresetLabel = request.safeZonePresetLabel,
+                            timelineSnapshotSummary = request.timelineSnapshotSummary,
+                            isTimelineEdited = request.isTimelineEdited,
+                            copilotHistory = request.copilotHistory
                         )
                     }
-                    val (rawCaptions, spkCount) = subResult.getOrElse { err ->
-                        val errMsg = err.message ?: "Unable to generate subtitles."
-                        KrypticDiagnostics.logError("ai_subtitles", "single_failed", err, "provider=${request.provider.id}")
-                        _jobState.value = AiServiceJobState.Failed(
-                            message = errMsg,
-                            mode = AiServiceMode.SUBTITLES_ONLY
+
+                    if (request.mode == AiServiceMode.SUBTITLES_ONLY) {
+                        val subResult = KrypticDiagnostics.measureSuspendSpan(
+                            category = "ai_subtitles",
+                            action = "cloud_transcribe_single",
+                            details = "provider=${request.provider.id}, durationMs=${request.durationMs}"
+                        ) {
+                            AiDirectorService.transcribeSubtitlesOnly(
+                                context = applicationContext,
+                                provider = request.provider,
+                                apiKey = request.apiKey,
+                                modelId = request.modelId,
+                                customBaseUrl = request.customBaseUrl,
+                                analysis = rawAnalysis,
+                                detectMultiSpeaker = request.detectMultiSpeaker,
+                                onStageProgress = { pct, stage -> updateProgress(pct, stage) }
+                            )
+                        }
+                        val (rawCaptions, spkCount) = subResult.getOrElse { err ->
+                            val errMsg = err.message ?: "Unable to generate subtitles."
+                            KrypticDiagnostics.logError("ai_subtitles", "single_failed", err, "provider=${request.provider.id}")
+                            _jobState.value = AiServiceJobState.Failed(
+                                message = errMsg,
+                                mode = AiServiceMode.SUBTITLES_ONLY
+                            )
+                            postResultNotification(
+                                title = "AI Subtitles failed",
+                                message = errMsg,
+                                isError = true
+                            )
+                            finishForeground()
+                            return
+                        }
+                        val offsetSec = rawAnalysis.audioStartOffsetSec
+                        val captions = shiftCaptionsByOffset(
+                            WhisperAudioFrontend.filterHallucinatedCues(rawCaptions),
+                            offsetSec,
+                            rawAnalysis.durationSec
+                        )
+                        AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
+                        updateProgress(0.96f, "Adding ${captions.size} subtitles…")
+                        val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
+                        _jobState.value = AiServiceJobState.SubtitlesCompleted(
+                            captions = captions,
+                            speakerCount = spkCount,
+                            usedCachedSrt = false,
+                            targetClipId = request.targetClipId,
+                            speechWindows = rawAnalysis.fineSpeechWindows,
+                            audioStartOffsetSec = offsetSec
                         )
                         postResultNotification(
-                            title = "AI Subtitles failed",
+                            title = "AI Subtitles ready",
+                            message = "Generated ${captions.size} subtitle cues$spkNote.",
+                            isError = false
+                        )
+                        finishForeground()
+                        return
+                    }
+
+                    var clipDigests = if (request.projectClipsSnapshot.isNotEmpty()) {
+                        updateProgress(0.56f, "Scanning ${request.projectClipsSnapshot.size} timeline clip(s)…")
+                        val digestStartMs = System.nanoTime() / 1_000_000L
+                        val built = AiVideoAnalyzer.buildProjectMediaDigest(
+                            context = applicationContext,
+                            clips = request.projectClipsSnapshot,
+                            existingProjectSubtitles = request.baseProject?.textOverlays.orEmpty(),
+                            onSessionCreated = { activeFfmpegSessionId = it },
+                            onProgress = { pct, stage ->
+                                updateProgress(0.56f + pct * 0.06f, stage)
+                            }
+                        )
+                        val digestElapsedMs = ((System.nanoTime() / 1_000_000L) - digestStartMs).coerceAtLeast(0L)
+                        val skippedAudioClips = request.projectClipsSnapshot.count { c ->
+                            !c.isImage && c.hasAudio && !c.muted &&
+                                built.firstOrNull { it.clipId == c.id }?.let { d ->
+                                    d.speechRanges.isEmpty() && d.silenceRanges.isEmpty() && d.rmsDbfs == null
+                                } == true
+                        }
+                        val failedClips = (request.projectClipsSnapshot.size - built.size).coerceAtLeast(0)
+                        KrypticDiagnostics.log(
+                            category = "ai_magic_edit",
+                            action = "multi_clip_digest",
+                            details = "clips=${built.size}/${request.projectClipsSnapshot.size}, skippedNoAudio=$skippedAudioClips, failed=$failedClips",
+                            durationMs = digestElapsedMs
+                        )
+                        built
+                    } else {
+                        emptyList()
+                    }
+
+                    // Free-tier / zero-token optimization: prefer installed on-device Offline Whisper for missing
+                    // per-clip transcripts on ANY provider (saves cloud audio tokens and avoids a Stage 1 LLM call).
+                    if (request.projectClipsSnapshot.isNotEmpty() && !request.qcRepairAttempted) {
+                        val whisperModel = OfflineWhisperManager.resolveBestInstalledModel(
+                            applicationContext,
+                            request.selectedWhisperModel
+                        )
+                        if (whisperModel != null) {
+                            if (isComplexMultiStage) {
+                                updateProgress(0.62f, "Stage 2/5: Gathering dialogue transcripts locally (${whisperModel.shortLabel})…")
+                            }
+                            val digestMap = clipDigests.associateBy { it.clipId }
+                            val missingSpeakingClips = request.projectClipsSnapshot.filter { clip ->
+                                !clip.isImage && clip.hasAudio && !clip.muted && clip.sourceDurationMs >= 250L &&
+                                    digestMap[clip.id]?.subtitleCues.isNullOrEmpty()
+                            }
+                            if (missingSpeakingClips.isNotEmpty()) {
+                                val seenWhisperSigs = mutableSetOf<String>()
+                                var transcribedAny = false
+                                var whisperOkCount = 0
+                                var whisperFailCount = 0
+                                missingSpeakingClips.forEachIndexed { mIdx, clip ->
+                                    val sig = AiTranscriptCache.computeMediaSignature(clip.effectivePlaybackPath, clip.sourceDurationMs)
+                                    if (!seenWhisperSigs.add(sig)) return@forEachIndexed
+                                    if (AiTranscriptCache.loadCachedSrtBySignature(applicationContext, sig) != null) return@forEachIndexed
+                                    updateProgress(
+                                        0.62f + (mIdx.toFloat() / missingSpeakingClips.size.toFloat()) * 0.05f,
+                                        "Offline ${whisperModel.shortLabel} transcribing ${clip.displayName.take(18)}…"
+                                    )
+                                    val pcm = AiVideoAnalyzer.extractMonoPcmForClip(
+                                        context = applicationContext,
+                                        videoPath = clip.effectivePlaybackPath,
+                                        durationMs = clip.sourceDurationMs.coerceAtMost(180_000L),
+                                        onSessionCreated = { activeFfmpegSessionId = it }
+                                    ) ?: run {
+                                        whisperFailCount++
+                                        return@forEachIndexed
+                                    }
+                                    if (pcm.isEmpty()) {
+                                        whisperFailCount++
+                                        return@forEachIndexed
+                                    }
+                                    val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
+                                    val peak1sDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(
+                                        WhisperAudioFrontend.pcm16ToFloatArray(pcm)
+                                    )
+                                    if (rmsDb < -64.0 && peak1sDb < -50.0) {
+                                        AiTranscriptCache.markNonDialogueClip(applicationContext, sig, true)
+                                        return@forEachIndexed
+                                    }
+                                    val clipSpeechWins = AiVideoAnalyzer.extractFineSpeechWindows(pcm, 16_000)
+                                    val whisperRes = OfflineWhisperManager.transcribePcm(
+                                        context = applicationContext,
+                                        pcmBytes = pcm,
+                                        model = whisperModel,
+                                        speechWindows = clipSpeechWins,
+                                        onProgress = { _, _ -> }
+                                    )
+                                    val whisperOut = whisperRes.getOrElse { err ->
+                                        whisperFailCount++
+                                        KrypticDiagnostics.logError(
+                                            "ai_magic_edit",
+                                            "offline_whisper_backfill_failed",
+                                            err,
+                                            "model=${whisperModel.id}"
+                                        )
+                                        emptyList()
+                                    }
+                                    val cleaned = shiftCaptionsByOffset(
+                                        WhisperAudioFrontend.filterHallucinatedCues(whisperOut),
+                                        AiVideoAnalyzer.probeAudioStartOffsetSec(clip.effectivePlaybackPath),
+                                        clip.sourceDurationMs / 1000.0
+                                    )
+                                    if (cleaned.isNotEmpty()) {
+                                        AiTranscriptCache.saveCachedSrt(applicationContext, sig, cleaned)
+                                        transcribedAny = true
+                                        whisperOkCount++
+                                    }
+                                }
+                                KrypticDiagnostics.log(
+                                    category = "ai_magic_edit",
+                                    action = "offline_whisper_backfill",
+                                    details = "model=${whisperModel.id}, missing=${missingSpeakingClips.size}, transcribed=$whisperOkCount, failed=$whisperFailCount"
+                                )
+                                if (transcribedAny) {
+                                    clipDigests = AiVideoAnalyzer.buildProjectMediaDigest(
+                                        context = applicationContext,
+                                        clips = request.projectClipsSnapshot,
+                                        existingProjectSubtitles = request.baseProject?.textOverlays.orEmpty(),
+                                        onSessionCreated = { activeFfmpegSessionId = it },
+                                        onProgress = { _, _ -> }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Ensure targetClip's digest reflects the full rawAnalysis (silences, speech, beats, faces)
+                    if (clipDigests.isNotEmpty() && request.targetClipId.isNotBlank()) {
+                        clipDigests = clipDigests.map { d ->
+                            if (d.clipId != request.targetClipId) d else d.copy(
+                                silenceRanges = d.silenceRanges.ifEmpty { rawAnalysis.silenceRanges.take(24) },
+                                speechRanges = d.speechRanges.ifEmpty { rawAnalysis.speechRanges.ifEmpty { rawAnalysis.fineSpeechWindows }.take(24) },
+                                beatTimestampsSec = d.beatTimestampsSec.ifEmpty { rawAnalysis.beatTimestampsSec.take(32) },
+                                faceSamples = if (rawAnalysis.faceSamples.size > d.faceSamples.size) rawAnalysis.faceSamples.take(24) else d.faceSamples,
+                                audioStartOffsetSec = if (kotlin.math.abs(d.audioStartOffsetSec) < 0.001) rawAnalysis.audioStartOffsetSec else d.audioStartOffsetSec
+                            )
+                        }
+                    }
+
+                    val refreshedSnapshot = request.baseProject?.let { proj ->
+                        com.example.data.AiTimelineInspector.buildCompactJsonSnapshot(
+                            project = proj,
+                            safeZonePreset = request.safeZonePreset,
+                            clipDigests = clipDigests,
+                            userPrompt = request.userPrompt
+                        )
+                    } ?: request.timelineSnapshotSummary
+
+                    val baseWithContext = rawAnalysis.copy(
+                        clipDigests = clipDigests,
+                        customEditingRules = request.customEditingRules,
+                        copilotHistory = request.copilotHistory,
+                        timelineSnapshotSummary = refreshedSnapshot
+                    )
+                    val multiClipTranscript = if (clipDigests.size > 1 && clipDigests.any { it.subtitleCues.isNotEmpty() }) {
+                        val combined = buildString {
+                            clipDigests.forEachIndexed { idx, d ->
+                                if (d.subtitleCues.isNotEmpty()) {
+                                    appendLine("C$idx ${d.clipId}:")
+                                    appendLine(
+                                        com.example.data.AiTimelineInspector.buildCompactTranscript(
+                                            cues = d.subtitleCues,
+                                            maxTokenBudget = (1500 / clipDigests.size.coerceAtLeast(1)).coerceAtLeast(220)
+                                        )
+                                    )
+                                }
+                            }
+                        }.trim()
+                        com.example.data.AiTimelineInspector.buildCompactTranscriptFromText(combined, maxTokenBudget = 1500)
+                    } else null
+                    val analysis = when {
+                        cachedSrt != null && clipDigests.size <= 1 -> {
+                            AiUsageTracker.recordCacheHit(applicationContext, request.provider)
+                            updateProgress(0.64f, "Reusing saved SRT (${cachedSrt.info.cueCount} cues · audio skipped)…")
+                            baseWithContext.copy(
+                                audioMp3Base64 = null,
+                                audioMp3Bytes = null,
+                                spokenTranscript = cachedSrt.promptTranscript,
+                                detectedSpeakerCount = maxOf(baseWithContext.detectedSpeakerCount, cachedSrt.info.speakerCount),
+                                usedCachedSrt = true
+                            )
+                        }
+                        !multiClipTranscript.isNullOrBlank() && baseWithContext.spokenTranscript.isNullOrBlank() -> {
+                            baseWithContext.copy(
+                                spokenTranscript = multiClipTranscript,
+                                usedCachedSrt = request.baseProject?.textOverlays?.any { it.isSubtitle } == true
+                            )
+                        }
+                        else -> baseWithContext
+                    }
+
+                    val providerName = request.provider.displayName
+                    val stageLabel = when {
+                        request.qcRepairAttempted -> "Stage 5/5: Running single targeted QC repair with $providerName…"
+                        isComplexMultiStage -> "Stage 3/5: Planning structure & ops with $providerName…"
+                        else -> "Fast patch with $providerName…"
+                    }
+                    updateProgress(0.68f, stageLabel)
+
+                    var transcriptSaved = false
+                    val planResult = AiDirectorService.generateEditPlan(
+                        context = applicationContext,
+                        provider = request.provider,
+                        apiKey = request.apiKey,
+                        modelId = request.modelId,
+                        customBaseUrl = request.customBaseUrl,
+                        userPrompt = request.userPrompt,
+                        analysis = analysis,
+                        hasBackgroundMusic = hasMusic,
+                        baseProject = request.baseProject,
+                        safeZonePreset = request.safeZonePreset,
+                        onTranscriptGenerated = { captions, _ ->
+                            if (captions.isNotEmpty()) {
+                                AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
+                                transcriptSaved = true
+                            }
+                        },
+                        onStageProgress = { pct, stage ->
+                            updateProgress(pct, stage)
+                        }
+                    )
+
+                    val plan = planResult.getOrElse { err ->
+                        val errMsg = err.message ?: "Unable to generate AI edit plan."
+                        KrypticDiagnostics.logError(
+                            "ai_magic_edit",
+                            "plan_failed",
+                            err,
+                            "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, clips=${request.projectClipsSnapshot.size}"
+                        )
+                        _jobState.value = AiServiceJobState.Failed(
+                            message = errMsg,
+                            mode = AiServiceMode.MAGIC_EDIT
+                        )
+                        postResultNotification(
+                            title = "AI Magic Edit failed",
                             message = errMsg,
                             isError = true
                         )
                         finishForeground()
-                        return@launch
+                        return
                     }
-                    val offsetSec = rawAnalysis.audioStartOffsetSec
-                    val captions = shiftCaptionsByOffset(
-                        WhisperAudioFrontend.deduplicateOverlappingCues(rawCaptions),
-                        offsetSec,
-                        rawAnalysis.durationSec
+
+                    if (!transcriptSaved &&
+                        cachedSrt == null &&
+                        !plan.mode.equals("patch", ignoreCase = true) &&
+                        plan.captions.isNotEmpty()
+                    ) {
+                        AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, plan.captions)
+                    }
+
+                    KrypticDiagnostics.log(
+                        category = "ai_magic_edit",
+                        action = "plan_ready",
+                        details = "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, " +
+                            "mode=${plan.mode}, clips=${plan.clips.size}, ops=${plan.operations.size}, captions=${plan.captions.size}"
                     )
-                    AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
-                    updateProgress(0.96f, "Adding ${captions.size} subtitles…")
-                    val spkNote = if (spkCount > 1) " · $spkCount speakers" else ""
-                    _jobState.value = AiServiceJobState.SubtitlesCompleted(
-                        captions = captions,
-                        speakerCount = spkCount,
-                        usedCachedSrt = false,
+
+                    updateProgress(0.96f, if (isComplexMultiStage) "Stage 4/5: Validating & applying timeline ops…" else "Applying timeline edits…")
+                    _jobState.value = AiServiceJobState.Completed(
+                        plan = plan,
+                        analysis = analysis.copy(audioMp3Base64 = null, audioMp3Bytes = null, rawPcmBytes = null),
                         targetClipId = request.targetClipId,
-                        speechWindows = rawAnalysis.fineSpeechWindows,
-                        audioStartOffsetSec = offsetSec
+                        musicCachePath = request.musicCachePath,
+                        musicUriString = request.musicUriString,
+                        musicDisplayName = request.musicDisplayName,
+                        musicDurationMs = request.musicDurationMs,
+                        baseProjectRevision = request.baseProjectRevision,
+                        qcRepairAttempted = request.qcRepairAttempted
                     )
+                    val summaryMsg = if (plan.operations.isNotEmpty() && plan.clips.isEmpty()) {
+                        "Applied ${plan.operations.size} timeline tool edits (${plan.aspectRatio})."
+                    } else {
+                        "Applied ${plan.clips.size} cuts and ${plan.captions.size} captions (${plan.aspectRatio})."
+                    }
                     postResultNotification(
-                        title = "AI Subtitles ready",
-                        message = "Generated ${captions.size} subtitle cues$spkNote.",
+                        title = "AI Magic Edit complete",
+                        message = summaryMsg,
                         isError = false
                     )
-                    finishForeground()
-                    return@launch
                 }
 
-                val clipDigests = if (request.projectClipsSnapshot.isNotEmpty()) {
-                    updateProgress(0.56f, "Scanning ${request.projectClipsSnapshot.size} timeline clip(s)…")
-                    AiVideoAnalyzer.buildProjectMediaDigest(
-                        context = applicationContext,
-                        clips = request.projectClipsSnapshot,
-                        onSessionCreated = { activeFfmpegSessionId = it },
-                        onProgress = { pct, stage ->
-                            updateProgress(0.56f + pct * 0.08f, stage)
-                        }
-                    )
-                } else {
-                    emptyList()
-                }
-
-                val baseWithContext = rawAnalysis.copy(
-                    clipDigests = clipDigests,
-                    customEditingRules = request.customEditingRules,
-                    copilotHistory = request.copilotHistory
-                )
-                val analysis = if (cachedSrt != null) {
-                    AiUsageTracker.recordCacheHit(applicationContext, request.provider)
-                    updateProgress(0.64f, "Reusing saved SRT (${cachedSrt.info.cueCount} cues · audio skipped)…")
-                    baseWithContext.copy(
-                        audioMp3Base64 = null,
-                        audioMp3Bytes = null,
-                        spokenTranscript = cachedSrt.promptTranscript,
-                        detectedSpeakerCount = maxOf(baseWithContext.detectedSpeakerCount, cachedSrt.info.speakerCount),
-                        usedCachedSrt = true
-                    )
-                } else {
-                    baseWithContext
-                }
-
-                val providerName = request.provider.displayName
-                updateProgress(0.68f, "Directing edit with $providerName…")
-
-                var transcriptSaved = false
-                val planResult = AiDirectorService.generateEditPlan(
-                    context = applicationContext,
-                    provider = request.provider,
-                    apiKey = request.apiKey,
-                    modelId = request.modelId,
-                    customBaseUrl = request.customBaseUrl,
-                    userPrompt = request.userPrompt,
-                    analysis = analysis,
-                    hasBackgroundMusic = hasMusic,
-                    baseProject = request.baseProject,
-                    safeZonePreset = request.safeZonePreset,
-                    onTranscriptGenerated = { captions, _ ->
-                        if (captions.isNotEmpty()) {
-                            AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, captions)
-                            transcriptSaved = true
-                        }
-                    },
-                    onStageProgress = { pct, stage ->
-                        updateProgress(pct, stage)
+                if (request.mode == AiServiceMode.MAGIC_EDIT) {
+                    KrypticDiagnostics.measureSuspendSpan(
+                        category = "ai_magic_edit",
+                        action = "run_job",
+                        details = "provider=${request.provider.id}, reqModel=$requestedModel, selModel=$selectedModel, " +
+                            "isTimelineEdited=${request.isTimelineEdited}, clips=${request.projectClipsSnapshot.size}, " +
+                            "cachedSrt=${cachedSrt != null}, cachedFeatures=${cachedFeatures != null}, isDigestOnly=$isDigestOnly, " +
+                            "hasMusic=$hasMusic, forceRetranscribe=${request.forceRetranscribe}"
+                    ) {
+                        executeMagicEditOrSubtitles()
                     }
-                )
-
-                val plan = planResult.getOrElse { err ->
-                    val errMsg = err.message ?: "Unable to generate AI edit plan."
-                    _jobState.value = AiServiceJobState.Failed(
-                        message = errMsg,
-                        mode = AiServiceMode.MAGIC_EDIT
-                    )
-                    postResultNotification(
-                        title = "AI Magic Edit failed",
-                        message = errMsg,
-                        isError = true
-                    )
-                    finishForeground()
-                    return@launch
-                }
-
-                if (!transcriptSaved &&
-                    cachedSrt == null &&
-                    !plan.mode.equals("patch", ignoreCase = true) &&
-                    plan.captions.isNotEmpty()
-                ) {
-                    AiTranscriptCache.saveCachedSrt(applicationContext, mediaSig, plan.captions)
-                }
-
-                updateProgress(0.96f, "Applying timeline edits…")
-                _jobState.value = AiServiceJobState.Completed(
-                    plan = plan,
-                    analysis = analysis.copy(audioMp3Base64 = null, audioMp3Bytes = null, rawPcmBytes = null),
-                    targetClipId = request.targetClipId,
-                    musicCachePath = request.musicCachePath,
-                    musicUriString = request.musicUriString,
-                    musicDisplayName = request.musicDisplayName,
-                    musicDurationMs = request.musicDurationMs
-                )
-                val summaryMsg = if (plan.operations.isNotEmpty() && plan.clips.isEmpty()) {
-                    "Applied ${plan.operations.size} timeline tool edits (${plan.aspectRatio})."
                 } else {
-                    "Applied ${plan.clips.size} cuts and ${plan.captions.size} captions (${plan.aspectRatio})."
+                    executeMagicEditOrSubtitles()
                 }
-                postResultNotification(
-                    title = "AI Magic Edit complete",
-                    message = summaryMsg,
-                    isError = false
-                )
             } catch (_: CancellationException) {
+                KrypticDiagnostics.log(
+                    category = if (activeMode == AiServiceMode.SUBTITLES_ONLY) "ai_subtitles" else "ai_magic_edit",
+                    action = "job_cancelled",
+                    details = "provider=${request.provider.id}"
+                )
                 _jobState.value = AiServiceJobState.Idle
             } catch (t: Throwable) {
                 val errMsg = t.message ?: "AI processing encountered an unexpected error."
+                KrypticDiagnostics.logError(
+                    category = if (activeMode == AiServiceMode.SUBTITLES_ONLY) "ai_subtitles" else "ai_magic_edit",
+                    action = "job_exception",
+                    throwable = t,
+                    message = "provider=${request.provider.id}, clips=${request.projectClipsSnapshot.size}"
+                )
                 _jobState.value = AiServiceJobState.Failed(
                     message = errMsg,
                     mode = activeMode
@@ -514,6 +797,11 @@ class AiProcessingService : Service() {
         val whisperLabel = activeWhisperModel?.displayName ?: request.selectedWhisperModel.displayName
 
         if (!useWhisper && !canUseCloudAudio) {
+            KrypticDiagnostics.logError(
+                "ai_subtitles",
+                "multi_no_engine",
+                message = "provider=${request.provider.id}, targets=${targets.size}"
+            )
             _jobState.value = AiServiceJobState.Failed(
                 message = "Download an offline Whisper model or connect an audio-capable AI key first.",
                 mode = AiServiceMode.SUBTITLES_ONLY
@@ -721,6 +1009,11 @@ class AiProcessingService : Service() {
         }
 
         if (results.isEmpty() && lastError != null) {
+            KrypticDiagnostics.logError(
+                "ai_subtitles",
+                "multi_failed",
+                message = "provider=${request.provider.id}, skipped=$skippedCount, err=${lastError.orEmpty().take(160)}"
+            )
             _jobState.value = AiServiceJobState.Failed(
                 message = lastError ?: "Unable to generate subtitles.",
                 mode = AiServiceMode.SUBTITLES_ONLY

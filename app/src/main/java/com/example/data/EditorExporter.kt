@@ -523,20 +523,21 @@ object EditorExporter {
             filterParts += "[$i:v]$vChain[$vLabel]"
 
             if (hasTrans && transType == EditorTransitionType.WIPE_LEFT) {
-                val clipDurSec = fmtSec(clip.effectiveDurationMs + tailHoldMs)
-                val wmBg = "wmbg$i"
-                val wmFg = "wmfg$i"
-                val wMask = "wmask$i"
-                val vPlaced = "vpl$i"
-                val vMasked = "vmask$i"
-                filterParts += "color=c=black:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmBg]"
-                filterParts += "color=c=white:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmFg]"
-                filterParts += "[$wmBg][$wmFg]overlay=x='-W+W*min(1,max(0,(t-$startSec)/$td))':y=0:eof_action=pass,format=gray[$wMask]"
-                filterParts += "color=c=black@0.0:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=yuva420p,setpts=PTS+$startSec/TB[$vPlaced]"
-                val vCanvas = "vcan$i"
-                filterParts += "[$vPlaced][$vLabel]overlay=x='$xExpr':y='$yExpr':enable='between(t,$startSec,$endSec)':eof_action=pass[$vCanvas]"
-                filterParts += "[$vCanvas][$wMask]alphamerge[$vMasked]"
-                filterParts += "[$currentVLabel][$vMasked]overlay=0:0:enable='between(t,$startSec,$endSec)':eof_action=pass[$vOutLabel]"
+                filterParts += buildWipeLeftFilterParts(
+                    idx = i,
+                    outW = outW,
+                    outH = outH,
+                    renderFps = renderFps,
+                    clipDurSec = fmtSec(clip.effectiveDurationMs + tailHoldMs),
+                    startSec = startSec,
+                    endSec = endSec,
+                    td = td,
+                    xExpr = xExpr,
+                    yExpr = yExpr,
+                    vLabel = vLabel,
+                    currentVLabel = currentVLabel,
+                    vOutLabel = vOutLabel
+                )
             } else {
                 filterParts += "[$currentVLabel][$vLabel]overlay=x='$xExpr':y='$yExpr':enable='between(t,$startSec,$endSec)':eof_action=pass[$vOutLabel]"
             }
@@ -684,6 +685,46 @@ object EditorExporter {
         }
     }
 
+    internal fun buildWipeLeftFilterParts(
+        idx: Int,
+        outW: Int,
+        outH: Int,
+        renderFps: Int,
+        clipDurSec: String,
+        startSec: String,
+        endSec: String,
+        td: String,
+        xExpr: String,
+        yExpr: String,
+        vLabel: String,
+        currentVLabel: String,
+        vOutLabel: String
+    ): List<String> {
+        val wmBg = "wmbg$idx"
+        val wmFg = "wmfg$idx"
+        val wMask = "wmask$idx"
+        val vPlaced = "vpl$idx"
+        val vCanvas = "vcan$idx"
+        val vCanvasSrc = "vcans$idx"
+        val vCanvasA = "vcana$idx"
+        val vOrigAlpha = "voriga$idx"
+        val wMaskMul = "wmul$idx"
+        val vMasked = "vmask$idx"
+        return listOf(
+            "color=c=black:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmBg]",
+            "color=c=white:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=gray,setpts=PTS+$startSec/TB[$wmFg]",
+            "[$wmBg][$wmFg]overlay=x='-W+W*min(1,max(0,(t-$startSec)/$td))':y=0:eof_action=pass,format=gray[$wMask]",
+            "color=c=black@0.0:s=${outW}x${outH}:r=$renderFps:d=$clipDurSec,format=yuva420p,setpts=PTS+$startSec/TB[$vPlaced]",
+            "[$vPlaced][$vLabel]overlay=x='$xExpr':y='$yExpr':enable='between(t,$startSec,$endSec)':eof_action=pass,format=yuva420p[$vCanvas]",
+            // Multiply wipe mask alpha with the clip's existing alpha so opacity, fades, and rotation transparency survive.
+            "[$vCanvas]split=2[$vCanvasSrc][$vCanvasA]",
+            "[$vCanvasA]alphaextract,format=gray[$vOrigAlpha]",
+            "[$vOrigAlpha][$wMask]blend=all_mode=multiply:shortest=1,format=gray[$wMaskMul]",
+            "[$vCanvasSrc][$wMaskMul]alphamerge[$vMasked]",
+            "[$currentVLabel][$vMasked]overlay=0:0:enable='between(t,$startSec,$endSec)':eof_action=pass[$vOutLabel]"
+        )
+    }
+
     internal fun buildTimelineVideoFilterChain(
         clip: EditorClip,
         outW: Int,
@@ -718,11 +759,17 @@ object EditorExporter {
         steps += "setsar=1"
         steps += "fps=$renderFps"
 
+        val effSec = clip.effectiveDurationMs / 1000f
+        val zoomTransExpr = if (clip.transitionInType == EditorTransitionType.ZOOM && clip.transitionInDurationMs >= 100L) {
+            val td = fmtFloat((clip.transitionInDurationMs / 1000f).coerceAtMost(effSec / 2f).coerceAtLeast(0.1f))
+            "(1.35-0.35*min(1,t/$td))"
+        } else null
+
         val scaleKfs = clip.keyframes[AnimatableProperty.SCALE].orEmpty()
         val userScale = clip.scale.coerceIn(0.20f, 4.0f)
         val endScale = (clip.endScale ?: userScale).coerceIn(0.20f, 4.0f)
-        if (scaleKfs.isNotEmpty()) {
-            val scaleExpr = KeyframeFfmpegCompiler.compileExpression(
+        val baseScaleExpr = when {
+            scaleKfs.isNotEmpty() -> KeyframeFfmpegCompiler.compileExpression(
                 keyframes = scaleKfs,
                 defaultValue = userScale,
                 timeVar = "t",
@@ -730,12 +777,21 @@ object EditorExporter {
                 clampMin = 0.20f,
                 clampMax = 4.0f
             )
-            steps += "scale=w='max(16,trunc(iw*($scaleExpr)/2)*2)':h='max(16,trunc(ih*($scaleExpr)/2)*2)':eval=frame"
-        } else if (abs(endScale - userScale) > 0.005f) {
-            val s0 = fmtFloat(userScale)
-            val s1 = fmtFloat(endScale)
-            val durSec = fmtFloat((clip.effectiveDurationMs / 1000f).coerceAtLeast(0.25f))
-            steps += "scale=w='max(16,trunc(iw*($s0+($s1-$s0)*min(1,t/$durSec))/2)*2)':h='max(16,trunc(ih*($s0+($s1-$s0)*min(1,t/$durSec))/2)*2)':eval=frame"
+            abs(endScale - userScale) > 0.005f -> {
+                val s0 = fmtFloat(userScale)
+                val s1 = fmtFloat(endScale)
+                val durSec = fmtFloat((clip.effectiveDurationMs / 1000f).coerceAtLeast(0.25f))
+                "($s0+($s1-$s0)*min(1,t/$durSec))"
+            }
+            else -> null
+        }
+        if (baseScaleExpr != null || zoomTransExpr != null) {
+            val combined = when {
+                baseScaleExpr != null && zoomTransExpr != null -> "($baseScaleExpr)*$zoomTransExpr"
+                baseScaleExpr != null -> baseScaleExpr
+                else -> "${fmtFloat(userScale)}*$zoomTransExpr"
+            }
+            steps += "scale=w='max(16,trunc(iw*($combined)/2)*2)':h='max(16,trunc(ih*($combined)/2)*2)':eval=frame"
         } else if (abs(userScale - 1f) > 0.01f) {
             val sf = fmtFloat(userScale)
             steps += "scale='max(16,trunc(iw*$sf/2)*2)':'max(16,trunc(ih*$sf/2)*2)'"
@@ -747,26 +803,28 @@ object EditorExporter {
         val satKfs = clip.keyframes[AnimatableProperty.COLOR_SATURATION].orEmpty()
 
         if (!g.isNeutral || brightKfs.isNotEmpty() || contrastKfs.isNotEmpty() || satKfs.isNotEmpty()) {
+            // Match preview ColorMatrix math in KrypticEditorViewport.buildAndroidColorMatrix
             val bands = g.normalizedBands()
-            val avgHueDeg = (bands.map { it.hue }.average().toFloat() * 35f).coerceIn(-90f, 90f)
-            val avgHslSat = bands.map { it.saturation }.average().toFloat()
-            val avgHslLum = bands.map { it.luminance }.average().toFloat()
+            val nonNeutralCount = bands.count { !it.isNeutral }.coerceAtLeast(1)
+            val avgBandHue = bands.sumOf { it.hue.toDouble() }.toFloat() / nonNeutralCount
+            val avgHslSat = bands.sumOf { it.saturation.toDouble() }.toFloat() / nonNeutralCount
+            val avgHslLum = bands.sumOf { it.luminance.toDouble() }.toFloat() / nonNeutralCount
+            val avgHueDeg = (avgBandHue * 25f).coerceIn(-25f, 25f)
 
             val staticBrightness = (
                 (if (brightKfs.isEmpty()) g.brightness else 0f) +
-                    (g.shadows + g.highlights) * 0.14f +
-                    avgHslLum * 0.16f
+                    g.highlights * 0.12f + g.shadows * 0.16f +
+                    avgHslLum * 0.18f
                 ).coerceIn(-0.5f, 0.5f)
-            val staticContrast = if (contrastKfs.isEmpty()) g.contrast.coerceIn(0.5f, 1.8f) else 1f
-            val staticSatMult = (1f + avgHslSat * 0.45f).coerceIn(0.2f, 2.0f)
-            val netSaturation = (g.saturation * staticSatMult).coerceIn(0f, 2.5f)
-            val netGamma = (1f + g.highlights * 0.25f - g.shadows * 0.25f).coerceIn(0.45f, 2.2f)
+            val staticContrast = if (contrastKfs.isEmpty()) {
+                (g.contrast.coerceIn(0.5f, 1.8f) + (g.highlights - g.shadows) * 0.12f).coerceIn(0.5f, 1.9f)
+            } else 1f
+            val hslSatOffset = avgHslSat * 0.45f
+            val netSaturation = (g.saturation + hslSatOffset).coerceIn(0f, 2.0f)
 
-            if (abs(staticBrightness) > 0.005f || abs(staticContrast - 1f) > 0.005f || abs(netGamma - 1f) > 0.01f) {
-                val invGamma = 1.0 / netGamma.toDouble().coerceIn(0.45, 2.2)
+            if (abs(staticBrightness) > 0.005f || abs(staticContrast - 1f) > 0.005f) {
                 val curvePoints = listOf(0.0, 0.25, 0.5, 0.75, 1.0).joinToString(" ") { x ->
-                    val lin = ((x - 0.5) * staticContrast + 0.5 + staticBrightness).coerceIn(0.0, 1.0)
-                    val y = Math.pow(lin, invGamma).coerceIn(0.0, 1.0)
+                    val y = ((x - 0.5) * staticContrast + 0.5 + staticBrightness).coerceIn(0.0, 1.0)
                     String.format(Locale.US, "%.2f/%.3f", x, y)
                 }
                 steps += "curves=m='$curvePoints'"
@@ -796,7 +854,7 @@ object EditorExporter {
                         clampMin = 0f,
                         clampMax = 2f
                     )
-                    hueParts += "s='clip(($satExpr)*${fmtFloat(staticSatMult)},0,2.5)'"
+                    hueParts += "s='clip(($satExpr)+(${fmtFloat(hslSatOffset)}),0,2.0)'"
                 } else if (abs(netSaturation - 1f) > 0.005f) {
                     hueParts += "s=${fmtFloat(netSaturation)}"
                 }
@@ -818,10 +876,11 @@ object EditorExporter {
             if (abs(g.warmth) > 0.01f || abs(g.tint) > 0.01f) {
                 val w = g.warmth.coerceIn(-1f, 1f)
                 val t = g.tint.coerceIn(-1f, 1f)
-                val rs = fmtFloat((w * 0.22f + t * 0.08f).coerceIn(-0.45f, 0.45f))
-                val gs = fmtFloat((-t * 0.18f).coerceIn(-0.45f, 0.45f))
-                val bs = fmtFloat((-w * 0.22f + t * 0.08f).coerceIn(-0.45f, 0.45f))
-                steps += "colorbalance=rs=$rs:gs=$gs:bs=$bs"
+                val rs = fmtFloat((w * 0.18f + t * 0.08f).coerceIn(-0.45f, 0.45f))
+                val gs = fmtFloat((-t * 0.16f).coerceIn(-0.45f, 0.45f))
+                val bs = fmtFloat((-w * 0.18f + t * 0.08f).coerceIn(-0.45f, 0.45f))
+                // Apply warmth/tint evenly across shadows, midtones, and highlights to match preview RGB offset matrix.
+                steps += "colorbalance=rs=$rs:gs=$gs:bs=$bs:rm=$rs:gm=$gs:bm=$bs:rh=$rs:gh=$gs:bh=$bs"
             }
             if (g.sharpen > 0.01f) {
                 val amt = fmtFloat((g.sharpen * 1.4f).coerceIn(0.1f, 1.5f))
@@ -865,13 +924,12 @@ object EditorExporter {
             )
             steps += "geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*($opExpr)'"
         } else {
-            val opacity = clip.opacity.coerceIn(0.05f, 1f)
+            val opacity = clip.opacity.coerceIn(0f, 1f)
             if (opacity < 0.99f) {
                 steps += "colorchannelmixer=aa=${fmtFloat(opacity)}"
             }
         }
 
-        val effSec = clip.effectiveDurationMs / 1000f
         if (clip.fadeInMs > 50L) {
             val d = fmtFloat((clip.fadeInMs / 1000f).coerceAtMost(effSec / 2f))
             steps += "fade=t=in:st=0:d=$d:alpha=1"
@@ -882,11 +940,8 @@ object EditorExporter {
                 EditorTransitionType.DIP_BLACK -> steps += "fade=t=in:st=0:d=$td:color=black:alpha=0"
                 EditorTransitionType.DIP_WHITE -> steps += "fade=t=in:st=0:d=$td:color=white:alpha=0"
                 EditorTransitionType.CROSSFADE -> steps += "fade=t=in:st=0:d=$td:alpha=1"
-                EditorTransitionType.ZOOM -> {
-                    steps += "scale=w='max(2,trunc(iw*(1.35-0.35*min(1,t/$td))/2)*2)':h='max(2,trunc(ih*(1.35-0.35*min(1,t/$td))/2)*2)':eval=frame"
-                    steps += "crop=w=$outW:h=$outH:x='(iw-ow)/2':y='(ih-oh)/2'"
-                    steps += "fade=t=in:st=0:d=$td:alpha=1"
-                }
+                // ZOOM scale factor is folded into the clip's main scale stage above so pan overhang survives and iw < outW never crashes.
+                EditorTransitionType.ZOOM -> steps += "fade=t=in:st=0:d=$td:alpha=1"
                 // SLIDE_LEFT, SLIDE_RIGHT, and WIPE_LEFT are animated cleanly at overlay/mask time
                 EditorTransitionType.SLIDE_LEFT,
                 EditorTransitionType.SLIDE_RIGHT,

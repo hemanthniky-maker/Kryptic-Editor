@@ -221,9 +221,36 @@ class SubtitleStudioAndUsageUnitTest {
             speechRanges = emptyList(),
             beatTimestampsSec = emptyList(),
             faceSamples = listOf(
-                com.example.model.FaceSample(timeSec = 1.0, centerX = 0.25f),
-                com.example.model.FaceSample(timeSec = 3.5, centerX = 0.78f),
-                com.example.model.FaceSample(timeSec = 6.0, centerX = 0.28f)
+                com.example.model.FaceSample(
+                    timeSec = 1.0,
+                    centerX = 0.25f,
+                    faces = listOf(com.example.model.DetectedFace(0.25f, 0.5f, 0.12f))
+                ),
+                com.example.model.FaceSample(
+                    timeSec = 2.0,
+                    centerX = 0.26f,
+                    faces = listOf(com.example.model.DetectedFace(0.26f, 0.5f, 0.12f))
+                ),
+                com.example.model.FaceSample(
+                    timeSec = 2.8,
+                    centerX = 0.78f,
+                    faces = listOf(com.example.model.DetectedFace(0.78f, 0.5f, 0.12f))
+                ),
+                com.example.model.FaceSample(
+                    timeSec = 4.0,
+                    centerX = 0.76f,
+                    faces = listOf(com.example.model.DetectedFace(0.76f, 0.5f, 0.12f))
+                ),
+                com.example.model.FaceSample(
+                    timeSec = 4.9,
+                    centerX = 0.28f,
+                    faces = listOf(com.example.model.DetectedFace(0.28f, 0.5f, 0.12f))
+                ),
+                com.example.model.FaceSample(
+                    timeSec = 6.0,
+                    centerX = 0.27f,
+                    faces = listOf(com.example.model.DetectedFace(0.27f, 0.5f, 0.12f))
+                )
             )
         )
         val result = AiDirectorService.applyFaceCutSpeakerHeuristic(cues, analysis)

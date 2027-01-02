@@ -18,8 +18,10 @@ import com.example.model.AiMediaClipDigest
 import com.example.model.AiProvider
 import com.example.model.DetectedFace
 import com.example.model.EditorClip
+import com.example.model.EditorTextOverlay
 import com.example.model.FaceSample
 import com.example.model.TimeRangeSec
+import com.example.util.KrypticDiagnostics
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -113,6 +115,11 @@ object AiVideoAnalyzer {
             if (run.succeeded && mp3File.exists() && mp3File.length() in 1L..MAX_AUDIO_MP3_BYTES.toLong()) {
                 Base64.encodeToString(mp3File.readBytes(), Base64.NO_WRAP)
             } else {
+                KrypticDiagnostics.log(
+                    category = "ai_analyzer",
+                    action = "mp3_slice_failed",
+                    details = "startSec=${round2(startSec)}, winSec=$windowSec, ok=${run.succeeded}, bytes=${mp3File.length()}"
+                )
                 null
             }
         } finally {
@@ -192,6 +199,12 @@ object AiVideoAnalyzer {
                         if (provider == AiProvider.GEMINI) {
                             audioMp3Base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                         }
+                    } else {
+                        KrypticDiagnostics.log(
+                            category = "ai_analyzer",
+                            action = "fast_mp3_extract_failed",
+                            details = "provider=${provider.id}, durationMs=$durationMs, maxSec=$maxSec, ok=${mp3Run.succeeded}, bytes=${mp3File.length()}"
+                        )
                     }
                     runCatching { mp3File.delete() }
 
@@ -210,6 +223,17 @@ object AiVideoAnalyzer {
                     }
                 }
 
+                val fastRms = videoPcmBytes?.takeIf { it.isNotEmpty() }?.let {
+                    round2(WhisperAudioFrontend.computeRmsDbfsFromPcm(it))
+                }
+                val fastTruncated = ceil(durationSec).toInt() > MAX_CLOUD_AUDIO_SECONDS
+                KrypticDiagnostics.log(
+                    category = "ai_analyzer",
+                    action = "analyze_fast_complete",
+                    details = "durationMs=$durationMs, maxSec=$maxSec, truncated=$fastTruncated, " +
+                        "audioStartOffsetSec=${round2(audioOffsetSec)}, silences=0, speech=0, " +
+                        "fineSpeech=${fineSpeechWindows.size}, beats=0, faces=0, speakers=1, rmsDbfs=$fastRms, isNonDialogue=${fineSpeechWindows.isEmpty()}"
+                )
                 return@withContext AiMediaAnalysis(
                     durationSec = durationSec,
                     width = width.coerceAtLeast(240),
@@ -249,6 +273,13 @@ object AiVideoAnalyzer {
                     onSessionCreated = onSessionCreated
                 )
                 if (result.cancelled) throw kotlinx.coroutines.CancellationException("Analysis cancelled")
+                if (!result.succeeded) {
+                    KrypticDiagnostics.log(
+                        category = "ai_analyzer",
+                        action = "silencedetect_failed",
+                        details = "durationMs=$durationMs, err=${result.logs.takeLast(120).replace('\n', ' ')}"
+                    )
+                }
                 parseSilenceRanges(result.logs, durationSec)
             } else {
                 emptyList<TimeRangeSec>() to emptyList()
@@ -257,6 +288,14 @@ object AiVideoAnalyzer {
             coroutineContext.ensureActive()
 
             val maxSec = min(MAX_CLOUD_AUDIO_SECONDS, max(1, ceil(durationSec).toInt()))
+            val cloudAudioTruncated = ceil(durationSec).toInt() > MAX_CLOUD_AUDIO_SECONDS
+            if (cloudAudioTruncated) {
+                KrypticDiagnostics.log(
+                    category = "ai_analyzer",
+                    action = "audio_capped",
+                    details = "durationMs=$durationMs, cappedMaxSec=$maxSec, limit=$MAX_CLOUD_AUDIO_SECONDS"
+                )
+            }
 
             // 2. Beat detection via mono 16kHz PCM audio extraction + energy flux peak picking
             val beatSourcePath = musicPath?.takeIf { File(it).exists() }
@@ -293,6 +332,11 @@ object AiVideoAnalyzer {
                     runCatching { pcmFile.delete() }
                     detectBeatsFromPcm(bytes, sampleRateHz = PCM_SAMPLE_RATE)
                 } else {
+                    KrypticDiagnostics.log(
+                        category = "ai_analyzer",
+                        action = "beat_pcm_extract_failed",
+                        details = "durationMs=$durationMs, maxSec=$maxSec, isMusic=${beatSourcePath == musicPath}"
+                    )
                     emptyList()
                 }
             } else {
@@ -329,6 +373,12 @@ object AiVideoAnalyzer {
                         if (provider == AiProvider.GEMINI) {
                             audioMp3Base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                         }
+                    } else {
+                        KrypticDiagnostics.log(
+                            category = "ai_analyzer",
+                            action = "mp3_extract_failed",
+                            details = "provider=${provider.id}, durationMs=$durationMs, maxSec=$maxSec, ok=${mp3Run.succeeded}, bytes=${mp3File.length()}"
+                        )
                     }
                     runCatching { mp3File.delete() }
                 } else if (speechRanges.isNotEmpty()) {
@@ -378,6 +428,19 @@ object AiVideoAnalyzer {
             }
 
             val maxVisibleFaces = faceSamples.maxOfOrNull { it.faces.size }?.coerceAtLeast(1) ?: 1
+            val rmsDbfs = videoPcmBytes?.takeIf { it.isNotEmpty() }?.let {
+                round2(WhisperAudioFrontend.computeRmsDbfsFromPcm(it))
+            }
+            val isNonDialogue = hasAudio && speechRanges.isEmpty() && fineSpeechWindows.isEmpty() && (rmsDbfs == null || rmsDbfs < -48.0)
+
+            KrypticDiagnostics.log(
+                category = "ai_analyzer",
+                action = "analyze_complete",
+                details = "durationMs=$durationMs, maxSec=$maxSec, truncated=$cloudAudioTruncated, " +
+                    "audioStartOffsetSec=${round2(audioOffsetSec)}, silences=${silenceRanges.size}, " +
+                    "speech=${speechRanges.size}, fineSpeech=${fineSpeechWindows.size}, beats=${beats.size}, " +
+                    "faces=${faceSamples.size}, detectedSpeakerCount=$maxVisibleFaces, rmsDbfs=$rmsDbfs, isNonDialogue=$isNonDialogue"
+            )
 
             AiMediaAnalysis(
                 durationSec = durationSec,
@@ -420,13 +483,47 @@ object AiVideoAnalyzer {
     }
 
     /**
-     * Scans all clips on the timeline (reusing cached SRT, loudness, and face data) so the AI
-     * Director sees the whole multi-clip project (A-roll vs B-roll, RMS loudness, late dialogue,
-     * face counts, and transcript snippets) in a single compact digest.
+     * Derives silence gaps (>= [minSilenceSec]) across [0.0, durationSec] from active speech windows
+     * so per-clip multi-clip analysis gets accurate pause timestamps with zero extra FFmpeg passes.
+     */
+    fun deriveSilenceRangesFromSpeechWindows(
+        speechWindows: List<TimeRangeSec>,
+        durationSec: Double,
+        minSilenceSec: Double = 0.35
+    ): List<TimeRangeSec> {
+        val safeDur = durationSec.coerceAtLeast(0.0)
+        if (safeDur <= 0.0) return emptyList()
+        if (speechWindows.isEmpty()) {
+            return if (safeDur >= minSilenceSec) listOf(TimeRangeSec(0.0, round2(safeDur))) else emptyList()
+        }
+        val sorted = speechWindows
+            .filter { it.endSec > it.startSec }
+            .sortedBy { it.startSec }
+        val silences = mutableListOf<TimeRangeSec>()
+        var cursor = 0.0
+        for (w in sorted) {
+            val ws = w.startSec.coerceIn(0.0, safeDur)
+            val we = w.endSec.coerceIn(ws, safeDur)
+            if (ws - cursor >= minSilenceSec) {
+                silences += TimeRangeSec(round2(cursor), round2(ws))
+            }
+            cursor = max(cursor, we)
+        }
+        if (safeDur - cursor >= minSilenceSec) {
+            silences += TimeRangeSec(round2(cursor), round2(safeDur))
+        }
+        return silences
+    }
+
+    /**
+     * Scans ALL clips on the timeline (reusing cached SRT, silences, speech windows, beats,
+     * loudness, audio offset, and face data) so the AI Director sees accurate per-clip
+     * editing metadata for every clip on a multi-clip project.
      */
     suspend fun buildProjectMediaDigest(
         context: Context,
         clips: List<EditorClip>,
+        existingProjectSubtitles: List<EditorTextOverlay> = emptyList(),
         onSessionCreated: (Long) -> Unit = {},
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): List<AiMediaClipDigest> = withContext(Dispatchers.IO) {
@@ -447,37 +544,74 @@ object AiVideoAnalyzer {
                     durationSec = round2(clip.effectiveDurationMs / 1000.0),
                     hasAudio = false,
                     isMuted = true,
-                    shotSummary = "Still image"
+                    shotSummary = "Still image",
+                    sourceUriString = clip.sourceUriString,
+                    trimStartSec = round2(clip.trimStartMs / 1000.0),
+                    trimEndSec = round2(clip.trimEndMs / 1000.0)
                 )
             }
+            val srcDurSec = (clip.sourceDurationMs.coerceAtLeast(300L) / 1000.0)
             val sig = AiTranscriptCache.computeMediaSignature(clip.effectivePlaybackPath, clip.sourceDurationMs)
             val cachedSrt = AiTranscriptCache.loadCachedSrtBySignature(context, sig)
             var features = AiTranscriptCache.loadCachedMediaFeatures(context, sig)
             var computedShotSummary = features?.shotSummary.orEmpty()
             var sampledFaces: List<FaceSample> = features?.faceSamples.orEmpty()
-            if (features == null && clip.hasAudio) {
-                val pcm = extractMonoPcmForClip(context, clip.effectivePlaybackPath, clip.sourceDurationMs.coerceAtMost(180_000L), onSessionCreated)
+            var clipAudioOffset = features?.audioStartOffsetSec ?: 0.0
+            val needsAudioScan = clip.hasAudio && (
+                features == null ||
+                    (features.speechRanges.isEmpty() && features.fineSpeechWindows.isEmpty() && features.isNonDialogue != true) ||
+                    (features.silenceRanges.isEmpty() && features.beatTimestampsSec.isEmpty() && features.isNonDialogue != true)
+                )
+            if (needsAudioScan) {
+                val digestMaxMs = clip.sourceDurationMs.coerceAtMost(180_000L)
+                if (clip.sourceDurationMs > 180_000L) {
+                    KrypticDiagnostics.log(
+                        category = "ai_analyzer",
+                        action = "digest_audio_capped",
+                        details = "clipIdx=$idx, durationMs=${clip.sourceDurationMs}, cappedMaxSec=180"
+                    )
+                }
+                val pcm = extractMonoPcmForClip(
+                    context = context,
+                    videoPath = clip.effectivePlaybackPath,
+                    durationMs = digestMaxMs,
+                    onSessionCreated = onSessionCreated
+                )
                 if (pcm != null && pcm.isNotEmpty()) {
                     val rmsDb = WhisperAudioFrontend.computeRmsDbfsFromPcm(pcm)
                     val fineSpeech = extractFineSpeechWindows(pcm, PCM_SAMPLE_RATE)
-                    val digestFaces = detectFaceCenters(
-                        videoPath = clip.effectivePlaybackPath,
-                        durationMs = clip.sourceDurationMs,
-                        maxSamples = 8,
-                        onProgress = {}
-                    )
+                    val derivedSilences = features?.silenceRanges?.takeIf { it.isNotEmpty() }
+                        ?: deriveSilenceRangesFromSpeechWindows(fineSpeech, srcDurSec)
+                    val derivedBeats = features?.beatTimestampsSec?.takeIf { it.isNotEmpty() }
+                        ?: detectBeatsFromPcm(pcm, sampleRateHz = PCM_SAMPLE_RATE)
+                    val digestFaces = if (sampledFaces.isEmpty()) {
+                        detectFaceCenters(
+                            videoPath = clip.effectivePlaybackPath,
+                            durationMs = clip.sourceDurationMs,
+                            maxSamples = 12,
+                            onProgress = {}
+                        )
+                    } else {
+                        sampledFaces
+                    }
                     sampledFaces = digestFaces
-                    computedShotSummary = summarizeClipVisuals(clip, digestFaces)
+                    if (computedShotSummary.isBlank()) {
+                        computedShotSummary = summarizeClipVisuals(clip, digestFaces)
+                    }
+                    if (kotlin.math.abs(clipAudioOffset) < 0.001) {
+                        clipAudioOffset = probeAudioStartOffsetSec(clip.effectivePlaybackPath)
+                    }
                     val tmpAnalysis = AiMediaAnalysis(
-                        durationSec = clip.sourceDurationMs / 1000.0,
+                        durationSec = srcDurSec,
                         width = clip.width.coerceAtLeast(240),
                         height = clip.height.coerceAtLeast(240),
                         hasAudio = clip.hasAudio,
-                        silenceRanges = emptyList(),
-                        speechRanges = fineSpeech,
-                        beatTimestampsSec = emptyList(),
+                        silenceRanges = derivedSilences,
+                        speechRanges = features?.speechRanges?.takeIf { it.isNotEmpty() } ?: fineSpeech,
+                        beatTimestampsSec = derivedBeats,
                         faceSamples = digestFaces,
-                        fineSpeechWindows = fineSpeech
+                        fineSpeechWindows = fineSpeech,
+                        audioStartOffsetSec = clipAudioOffset
                     )
                     AiTranscriptCache.saveCachedMediaFeatures(
                         context = context,
@@ -494,7 +628,7 @@ object AiVideoAnalyzer {
                     detectFaceCenters(
                         videoPath = clip.effectivePlaybackPath,
                         durationMs = clip.sourceDurationMs,
-                        maxSamples = 6,
+                        maxSamples = 8,
                         onProgress = {}
                     )
                 } else sampledFaces
@@ -504,10 +638,62 @@ object AiVideoAnalyzer {
                 }
             }
             val speechRanges = features?.speechRanges?.ifEmpty { features.fineSpeechWindows } ?: emptyList()
+            val silenceRanges = features?.silenceRanges?.takeIf { it.isNotEmpty() }
+                ?: if (clip.hasAudio && speechRanges.isNotEmpty()) {
+                    deriveSilenceRangesFromSpeechWindows(speechRanges, srcDurSec)
+                } else {
+                    emptyList()
+                }
+            val beatTimestamps = features?.beatTimestampsSec.orEmpty()
             val primaryFaceSample = sampledFaces.maxByOrNull { it.faces.size }
-            val hasSpeechFromSrt = (cachedSrt?.cues?.isNotEmpty() == true)
+
+            // Per-clip subtitle cues: prefer cached SRT (source seconds); else map overlapping existing timeline subtitles into source seconds
+            val clipSubtitleCues: List<AiCaptionPlan> = if (cachedSrt != null && cachedSrt.cues.isNotEmpty()) {
+                cachedSrt.cues.take(40).map { cue ->
+                    AiCaptionPlan(
+                        startSec = round2(cue.startMs / 1000.0),
+                        endSec = round2(cue.endMs / 1000.0),
+                        text = cue.text,
+                        speaker = cue.speakerId.coerceIn(1, 6)
+                    )
+                }
+            } else if (existingProjectSubtitles.isNotEmpty()) {
+                val spd = clip.speed.coerceIn(0.25f, 4f)
+                existingProjectSubtitles
+                    .filter { it.isSubtitle && it.text.isNotBlank() && it.endMs > clip.timelineStartMs && it.startMs < clip.timelineEndMs }
+                    .sortedBy { it.startMs }
+                    .take(40)
+                    .mapNotNull { ov ->
+                        val ovStart = maxOf(ov.startMs, clip.timelineStartMs)
+                        val ovEnd = minOf(ov.endMs, clip.timelineEndMs)
+                        if (ovEnd - ovStart < 100L) return@mapNotNull null
+                        val srcStartSec = (clip.trimStartMs + ((ovStart - clip.timelineStartMs) * spd)) / 1000.0
+                        val srcEndSec = (clip.trimStartMs + ((ovEnd - clip.timelineStartMs) * spd)) / 1000.0
+                        AiCaptionPlan(
+                            startSec = round2(srcStartSec.coerceIn(0.0, srcDurSec)),
+                            endSec = round2(srcEndSec.coerceIn(srcStartSec + 0.08, srcDurSec)),
+                            text = ov.text.replace('\n', ' ').trim(),
+                            speaker = ov.speakerId.coerceIn(1, 6)
+                        )
+                    }
+            } else {
+                emptyList()
+            }
+
+            val hasSpeechFromSrt = clipSubtitleCues.isNotEmpty()
             val isLikelyDialogue = hasSpeechFromSrt ||
                 (features?.isNonDialogue != true && clip.hasAudio && !clip.muted && speechRanges.isNotEmpty() && (features?.rmsDbfs ?: -20.0) > -42.0)
+
+            KrypticDiagnostics.log(
+                category = "ai_analyzer",
+                action = "digest_clip_stats",
+                details = "clipIdx=$idx, durationMs=${clip.sourceDurationMs}, " +
+                    "audioStartOffsetSec=${round2(clipAudioOffset)}, silences=${silenceRanges.size}, " +
+                    "speech=${speechRanges.size}, fineSpeech=${features?.fineSpeechWindows?.size ?: 0}, " +
+                    "beats=${beatTimestamps.size}, faces=${sampledFaces.size}, " +
+                    "detectedSpeakerCount=${primaryFaceSample?.faces?.size?.coerceAtLeast(1) ?: 1}, " +
+                    "rmsDbfs=${features?.rmsDbfs?.let { round2(it) }}, isNonDialogue=${features?.isNonDialogue == true}, cachedSrt=${cachedSrt != null}"
+            )
 
             AiMediaClipDigest(
                 clipId = clip.id,
@@ -520,13 +706,21 @@ object AiVideoAnalyzer {
                 rmsDbfs = features?.rmsDbfs?.let { round2(it) },
                 speechRangeCount = speechRanges.size,
                 firstSpeechSec = speechRanges.minByOrNull { it.startSec }?.startSec?.let { round2(it) },
-                transcriptSnippet = cachedSrt?.cues?.take(3)?.joinToString(" ") { it.text }?.take(140).orEmpty(),
+                transcriptSnippet = clipSubtitleCues.take(3).joinToString(" ") { it.text }.take(140),
                 faceCount = primaryFaceSample?.faces?.size ?: 0,
                 primaryFaceX = primaryFaceSample?.centerX ?: 0.5f,
                 primaryFaceY = primaryFaceSample?.centerY ?: 0.5f,
-                faceSamples = sampledFaces.take(12),
+                faceSamples = sampledFaces.take(16),
                 shotSummary = computedShotSummary,
-                isDialogueClip = isLikelyDialogue
+                isDialogueClip = isLikelyDialogue,
+                sourceUriString = clip.sourceUriString,
+                trimStartSec = round2(clip.trimStartMs / 1000.0),
+                trimEndSec = round2(clip.trimEndMs / 1000.0),
+                silenceRanges = silenceRanges.take(24),
+                speechRanges = speechRanges.take(24),
+                beatTimestampsSec = beatTimestamps.take(32),
+                subtitleCues = clipSubtitleCues,
+                audioStartOffsetSec = clipAudioOffset
             )
         }
     }
@@ -558,6 +752,11 @@ object AiVideoAnalyzer {
         return if (run.succeeded && pcmFile.exists() && pcmFile.length() > 0L) {
             pcmFile.readBytes().also { runCatching { pcmFile.delete() } }
         } else {
+            KrypticDiagnostics.log(
+                category = "ai_analyzer",
+                action = "pcm_extract_failed",
+                details = "maxSec=$maxSec, ok=${run.succeeded}, bytes=${pcmFile.length()}"
+            )
             null
         }
     }
@@ -573,6 +772,9 @@ object AiVideoAnalyzer {
         speechRanges: List<TimeRangeSec> = emptyList()
     ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || pcmBytes.isEmpty()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                KrypticDiagnostics.log("ai_analyzer", "speech_recognizer_unsupported", "sdk=${Build.VERSION.SDK_INT}")
+            }
             return null
         }
         val (slicedPcm, _) = WhisperAudioFrontend.slicePcmForSpeechRanges(
@@ -583,7 +785,7 @@ object AiVideoAnalyzer {
         )
         if (slicedPcm.isEmpty()) return null
 
-        return withTimeoutOrNull(12_000L) {
+        val result = withTimeoutOrNull(12_000L) {
             withContext(Dispatchers.Main) {
                 val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
                     ?: return@withContext null
@@ -601,6 +803,7 @@ object AiVideoAnalyzer {
                 }.getOrNull()
 
                 if (recognizer == null) {
+                    KrypticDiagnostics.log("ai_analyzer", "speech_recognizer_unavailable", "sdk=${Build.VERSION.SDK_INT}")
                     runCatching { readEnd.close() }
                     runCatching { writeEnd.close() }
                     return@withContext null
@@ -626,6 +829,7 @@ object AiVideoAnalyzer {
                             override fun onPartialResults(partialResults: Bundle?) {}
                             override fun onEvent(eventType: Int, params: Bundle?) {}
                             override fun onError(error: Int) {
+                                KrypticDiagnostics.log("ai_analyzer", "speech_recognizer_error", "code=$error")
                                 if (cont.isActive) cont.resume(null)
                             }
                             override fun onResults(results: Bundle?) {
@@ -653,7 +857,8 @@ object AiVideoAnalyzer {
                             runCatching { recognizer.cancel() }
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    KrypticDiagnostics.logError("ai_analyzer", "speech_recognizer_exception", t)
                     null
                 } finally {
                     writerJob.cancel()
@@ -663,6 +868,10 @@ object AiVideoAnalyzer {
                 }
             }
         }
+        if (result == null) {
+            KrypticDiagnostics.log("ai_analyzer", "speech_recognizer_empty_or_timeout", "bytes=${slicedPcm.size}")
+        }
+        return result
     }
 
     /**
@@ -847,6 +1056,7 @@ object AiVideoAnalyzer {
         val retriever = MediaMetadataRetriever()
         val samples = mutableListOf<FaceSample>()
 
+        var failedFrames = 0
         try {
             retriever.setDataSource(videoPath)
             sampleTimesSec.forEachIndexed { idx, timeSec ->
@@ -867,12 +1077,21 @@ object AiVideoAnalyzer {
                         faces = detectedFaces
                     )
                 } else {
+                    failedFrames++
                     samples += FaceSample(timeSec = timeSec, centerX = 0.5f, centerY = 0.5f)
                 }
                 onProgress((idx + 1).toFloat() / sampleTimesSec.size.toFloat())
             }
+            if (failedFrames > 0) {
+                KrypticDiagnostics.log(
+                    category = "ai_analyzer",
+                    action = "frame_extract_partial_failure",
+                    details = "failed=$failedFrames/${sampleTimesSec.size}, durationMs=$durationMs"
+                )
+            }
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
+            KrypticDiagnostics.logError("ai_analyzer", "face_scan_failed", t, "durationMs=$durationMs")
             if (samples.isEmpty()) {
                 samples += FaceSample(timeSec = 0.0, centerX = 0.5f, centerY = 0.5f)
             }
@@ -988,12 +1207,18 @@ object AiVideoAnalyzer {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             retriever.getScaledFrameAtTime(
                 timeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST,
+                maxWidth,
+                maxWidth
+            ) ?: retriever.getScaledFrameAtTime(
+                timeUs,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                 maxWidth,
                 maxWidth
             )
         } else {
-            val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: return@runCatching null
             if (raw.width <= maxWidth) return@runCatching raw
             val ratio = maxWidth.toFloat() / raw.width.toFloat()
@@ -1136,7 +1361,7 @@ object AiVideoAnalyzer {
             FloatArray(sampleCount) { i -> sb.get(i) / 32768f }
         } else null
 
-        val singleFaces = faceSamples.filter { it.faces.size <= 1 }
+        val singleFaces = faceSamples.filter { it.faces.size == 1 }
         val faceXs = singleFaces.map { it.centerX }
         val hasClearFaceFlip = singleFaces.size >= 2 &&
             ((faceXs.maxOrNull() ?: 0.5f) - (faceXs.minOrNull() ?: 0.5f)) >= 0.24f
@@ -1163,8 +1388,10 @@ object AiVideoAnalyzer {
 
             val sIdx = (cue.startSec * sampleRateHz).toInt().coerceIn(0, (samples.size - 1).coerceAtLeast(0))
             val eIdx = (cue.endSec * sampleRateHz).toInt().coerceIn(sIdx, samples.size)
-            val frameLen = (sampleRateHz * 0.025).toInt().coerceAtLeast(200)
-            val hopLen = (frameLen / 2).coerceAtLeast(100)
+            // Use a 40ms analysis frame so after subtracting maxLag (~13.3ms at 75Hz),
+            // acLen stays >= 26.7ms for reliable F0 autocorrelation across low voices.
+            val frameLen = (sampleRateHz * 0.040).toInt().coerceAtLeast(320)
+            val hopLen = (frameLen / 2).coerceAtLeast(160)
             if (eIdx - sIdx < frameLen) {
                 return@mapIndexed CueAcousticFeatures(idx, 0.5, 0.5, 0.0, nearFace, false)
             }

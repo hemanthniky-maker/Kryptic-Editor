@@ -1,8 +1,43 @@
 package com.example.model
 
 import android.net.Uri
+import kotlinx.serialization.Serializable
 import java.util.UUID
 import kotlin.math.abs
+
+@Serializable
+enum class MediaAssetType {
+    VIDEO,
+    IMAGE,
+    AUDIO
+}
+
+@Serializable
+enum class AssetStatus {
+    READY,
+    MISSING,
+    UNSUPPORTED,
+    OPTIMIZING
+}
+
+@Serializable
+data class MediaAsset(
+    val assetId: String = UUID.randomUUID().toString(),
+    val sourceUriString: String,
+    val cachePath: String,
+    val displayName: String,
+    val mediaType: MediaAssetType,
+    val durationMs: Long,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Float = 0f,
+    val rotationDeg: Int = 0,
+    val hasAudio: Boolean = false,
+    val rmsDbfs: Double? = null,
+    val thumbnailPath: String? = null,
+    val isAvailable: Boolean = true,
+    val processingStatus: AssetStatus = AssetStatus.READY
+)
 
 enum class AspectRatioPreset(val label: String, val ratio: Float?) {
     ORIGINAL("Original", null),
@@ -244,6 +279,7 @@ data class CoverAndPanBounds(
 
 data class EditorClip(
     val id: String = UUID.randomUUID().toString(),
+    val assetId: String? = null,
     val trackId: String = DEFAULT_VIDEO_TRACK_ID,
     val timelineStartMs: Long = 0L,
     val sourceUriString: String,
@@ -503,6 +539,7 @@ data class EditorTextOverlay(
 
 data class EditorAudioTrack(
     val id: String = UUID.randomUUID().toString(),
+    val assetId: String? = null,
     val trackId: String = DEFAULT_AUDIO_TRACK_ID,
     val sourceUriString: String,
     val cachePath: String,
@@ -557,8 +594,140 @@ data class EditorProject(
     val tracks: List<EditorTrack> = defaultTracks(),
     val clips: List<EditorClip> = emptyList(),
     val textOverlays: List<EditorTextOverlay> = emptyList(),
-    val audioTracks: List<EditorAudioTrack> = emptyList()
+    val audioTracks: List<EditorAudioTrack> = emptyList(),
+    val mediaAssets: List<MediaAsset> = emptyList(),
+    val revision: Long = 0L
 ) {
+    fun findMediaAsset(assetId: String?): MediaAsset? =
+        if (assetId.isNullOrBlank()) null else mediaAssets.firstOrNull { it.assetId == assetId }
+
+    fun findMediaAssetBySource(
+        sourceUriString: String,
+        cachePath: String = "",
+        mediaType: MediaAssetType? = null
+    ): MediaAsset? {
+        val cleanUri = sourceUriString.trim()
+        val cleanPath = cachePath.trim()
+        if (cleanUri.isEmpty() && cleanPath.isEmpty()) return null
+        return mediaAssets.firstOrNull { existing ->
+            val typeOk = mediaType == null || existing.mediaType == mediaType
+            val uriMatch = cleanUri.isNotEmpty() && existing.sourceUriString.trim() == cleanUri
+            val pathMatch = cleanPath.isNotEmpty() && existing.cachePath.trim() == cleanPath
+            typeOk && (uriMatch || pathMatch)
+        }
+    }
+
+    /**
+     * Registers [asset] in [mediaAssets] or reuses an existing matching asset (deduplicated by
+     * `sourceUriString` or `cachePath`) without mutating existing assets or clips.
+     */
+    fun registerOrReuseAsset(asset: MediaAsset): Pair<EditorProject, MediaAsset> {
+        val existing = findMediaAsset(asset.assetId)
+            ?: findMediaAssetBySource(asset.sourceUriString, asset.cachePath)
+        if (existing != null) return this to existing
+        return copy(mediaAssets = mediaAssets + asset) to asset
+    }
+
+    /**
+     * Creates a new timeline [EditorClip] instance referencing [assetId] without duplicating
+     * the underlying [MediaAsset] or mutating any existing clips.
+     */
+    fun createClipFromAsset(
+        assetId: String,
+        trackId: String = EditorClip.DEFAULT_VIDEO_TRACK_ID,
+        timelineStartMs: Long = 0L,
+        trimStartMs: Long = 0L,
+        trimEndMs: Long? = null,
+        speed: Float = 1f,
+        volume: Float = 1f,
+        muted: Boolean = false,
+        fadeInMs: Long = 0L,
+        fadeOutMs: Long = 0L,
+        linkGroupId: String? = null,
+        hasDetachedAudio: Boolean = false
+    ): EditorClip? {
+        val asset = findMediaAsset(assetId) ?: return null
+        if (asset.mediaType == MediaAssetType.AUDIO) return null
+        val isImg = asset.mediaType == MediaAssetType.IMAGE
+        val maxDur = if (isImg) {
+            EditorClip.MAX_IMAGE_DURATION_MS
+        } else {
+            asset.durationMs.coerceAtLeast(250L)
+        }
+        val defaultDur = if (isImg) {
+            (asset.durationMs.takeIf { it > 0L } ?: 4_000L).coerceIn(250L, maxDur)
+        } else maxDur
+        val safeTrimStart = if (isImg) 0L else trimStartMs.coerceIn(0L, (maxDur - 250L).coerceAtLeast(0L))
+        val safeTrimEnd = (trimEndMs ?: defaultDur).coerceIn(safeTrimStart + 250L, maxDur)
+        return EditorClip(
+            assetId = asset.assetId,
+            trackId = trackId,
+            timelineStartMs = timelineStartMs.coerceAtLeast(0L),
+            sourceUriString = asset.sourceUriString,
+            cachePath = asset.cachePath,
+            displayName = asset.displayName,
+            isImage = isImg,
+            sourceDurationMs = if (isImg) safeTrimEnd else maxDur,
+            trimStartMs = safeTrimStart,
+            trimEndMs = safeTrimEnd,
+            width = asset.width.takeIf { it > 0 } ?: 1920,
+            height = asset.height.takeIf { it > 0 } ?: 1080,
+            fps = asset.fps.takeIf { it > 0f } ?: 30f,
+            hasAudio = !isImg && asset.hasAudio,
+            speed = speed.coerceIn(0.25f, 4f),
+            volume = volume.coerceIn(0f, 2f),
+            muted = muted,
+            rotationDeg = asset.rotationDeg,
+            fadeInMs = fadeInMs.coerceAtLeast(0L),
+            fadeOutMs = fadeOutMs.coerceAtLeast(0L),
+            linkGroupId = linkGroupId,
+            hasDetachedAudio = hasDetachedAudio
+        )
+    }
+
+    /**
+     * Creates a new timeline [EditorAudioTrack] instance referencing [assetId] without duplicating
+     * the underlying [MediaAsset] or mutating any existing tracks.
+     */
+    fun createAudioFromAsset(
+        assetId: String,
+        trackId: String = EditorAudioTrack.DEFAULT_AUDIO_TRACK_ID,
+        startOffsetMs: Long = 0L,
+        trimStartMs: Long = 0L,
+        trimEndMs: Long? = null,
+        speed: Float = 1f,
+        volume: Float = 1f,
+        muted: Boolean = false,
+        duckUnderSpeech: Boolean = false,
+        fadeInMs: Long = 0L,
+        fadeOutMs: Long = 0L,
+        linkGroupId: String? = null
+    ): EditorAudioTrack? {
+        val asset = findMediaAsset(assetId) ?: return null
+        if (asset.mediaType == MediaAssetType.IMAGE) return null
+        if (asset.mediaType == MediaAssetType.VIDEO && !asset.hasAudio) return null
+        val maxDur = asset.durationMs.coerceAtLeast(250L)
+        val safeTrimStart = trimStartMs.coerceIn(0L, (maxDur - 250L).coerceAtLeast(0L))
+        val safeTrimEnd = (trimEndMs ?: maxDur).coerceIn(safeTrimStart + 250L, maxDur)
+        return EditorAudioTrack(
+            assetId = asset.assetId,
+            trackId = trackId,
+            sourceUriString = asset.sourceUriString,
+            cachePath = asset.cachePath,
+            displayName = asset.displayName,
+            durationMs = maxDur,
+            trimStartMs = safeTrimStart,
+            trimEndMs = safeTrimEnd,
+            startOffsetMs = startOffsetMs.coerceAtLeast(0L),
+            volume = volume.coerceIn(0f, 2f),
+            muted = muted,
+            fadeInMs = fadeInMs.coerceAtLeast(0L),
+            fadeOutMs = fadeOutMs.coerceAtLeast(0L),
+            linkGroupId = linkGroupId,
+            speed = speed.coerceIn(0.25f, 4f),
+            duckUnderSpeech = duckUnderSpeech
+        )
+    }
     val videoTracks: List<EditorTrack>
         get() = tracks.filter { it.type == EditorTrackType.VIDEO }.sortedBy { it.orderIndex }
 
@@ -850,11 +1019,77 @@ data class EditorProject(
             )
         }
 
+        val ensuredAssets = mediaAssets.toMutableList()
+        val knownAssetIds = ensuredAssets.map { it.assetId }.toMutableSet()
+
+        fun resolveOrRegisterAssetForClip(c: EditorClip): String {
+            val currentId = c.assetId
+            if (!currentId.isNullOrBlank() && currentId in knownAssetIds) return currentId
+            val existing = ensuredAssets.firstOrNull { a ->
+                (c.sourceUriString.isNotBlank() && a.sourceUriString == c.sourceUriString) ||
+                    (c.cachePath.isNotBlank() && a.cachePath == c.cachePath)
+            }
+            if (existing != null) return existing.assetId
+            val newId = currentId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+            val mediaType = if (c.isImage) MediaAssetType.IMAGE else MediaAssetType.VIDEO
+            ensuredAssets += MediaAsset(
+                assetId = newId,
+                sourceUriString = c.sourceUriString,
+                cachePath = c.cachePath,
+                displayName = c.displayName,
+                mediaType = mediaType,
+                durationMs = if (c.isImage) c.sourceDurationMs.coerceAtLeast(250L) else c.sourceDurationMs.coerceAtLeast(250L),
+                width = c.width,
+                height = c.height,
+                fps = c.fps,
+                rotationDeg = c.rotationDeg,
+                hasAudio = !c.isImage && c.hasAudio,
+                isAvailable = true,
+                processingStatus = AssetStatus.READY
+            )
+            knownAssetIds += newId
+            return newId
+        }
+
+        fun resolveOrRegisterAssetForAudio(a: EditorAudioTrack): String {
+            val currentId = a.assetId
+            if (!currentId.isNullOrBlank() && currentId in knownAssetIds) return currentId
+            val existing = ensuredAssets.firstOrNull { asset ->
+                (a.sourceUriString.isNotBlank() && asset.sourceUriString == a.sourceUriString) ||
+                    (a.cachePath.isNotBlank() && asset.cachePath == a.cachePath)
+            }
+            if (existing != null) return existing.assetId
+            val newId = currentId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+            ensuredAssets += MediaAsset(
+                assetId = newId,
+                sourceUriString = a.sourceUriString,
+                cachePath = a.cachePath,
+                displayName = a.displayName,
+                mediaType = MediaAssetType.AUDIO,
+                durationMs = a.durationMs.coerceAtLeast(250L),
+                hasAudio = true,
+                isAvailable = true,
+                processingStatus = AssetStatus.READY
+            )
+            knownAssetIds += newId
+            return newId
+        }
+
+        val linkedClips = clampedClips.map { c ->
+            val resolvedAssetId = resolveOrRegisterAssetForClip(c)
+            if (c.assetId == resolvedAssetId) c else c.copy(assetId = resolvedAssetId)
+        }
+        val linkedAudios = clampedAudio.map { a ->
+            val resolvedAssetId = resolveOrRegisterAssetForAudio(a)
+            if (a.assetId == resolvedAssetId) a else a.copy(assetId = resolvedAssetId)
+        }
+
         return copy(
             tracks = ensured,
-            clips = clampedClips,
+            clips = linkedClips,
             textOverlays = clampedTexts,
-            audioTracks = clampedAudio
+            audioTracks = linkedAudios,
+            mediaAssets = ensuredAssets
         )
     }
 

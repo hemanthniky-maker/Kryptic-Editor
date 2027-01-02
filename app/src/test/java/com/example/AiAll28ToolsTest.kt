@@ -489,10 +489,21 @@ class AiAll28ToolsTest {
             buildProject(clips = listOf(clipWithOldPos)),
             listOf(AiEditOperation(op = "apply_motion_preset", clipId = "c2", motionPreset = "impact_shake", shakeIntensity = 0.8))
         )
-        val posKfs = res.project.clips.first().keyframes[AnimatableProperty.POSITION_X].orEmpty()
+        val posXKfs = res.project.clips.first().keyframes[AnimatableProperty.POSITION_X].orEmpty()
+        val posYKfs = res.project.clips.first().keyframes[AnimatableProperty.POSITION_Y].orEmpty()
+        val rotKfs = res.project.clips.first().keyframes[AnimatableProperty.ROTATION].orEmpty()
+        assertEquals(
+            "impact_shake must preserve existing POSITION_X face-pan keyframes",
+            1,
+            posXKfs.size
+        )
         assertTrue(
-            "impact_shake must replace stale POSITION_X keyframes to produce multi-point shake (got size=${posKfs.size})",
-            posKfs.size >= 4
+            "impact_shake must still add multi-point POSITION_Y shake keyframes (got size=${posYKfs.size})",
+            posYKfs.size >= 4
+        )
+        assertTrue(
+            "impact_shake must still add multi-point ROTATION shake keyframes (got size=${rotKfs.size})",
+            rotKfs.size >= 4
         )
     }
 
@@ -610,8 +621,8 @@ class AiAll28ToolsTest {
         val lockRes = AiToolExecutor.applyOperationsToProject(
             proj,
             listOf(
-                AiEditOperation(op = "update_text", textIndex = 0, text = "Hacked"),
-                AiEditOperation(op = "delete_text", textIndex = 0)
+                AiEditOperation(op = "update_text", textId = "txt1", text = "Hacked"),
+                AiEditOperation(op = "delete_text", textId = "txt1")
             )
         )
         assertEquals(
@@ -913,7 +924,7 @@ class AiAll28ToolsTest {
         val res = AiToolExecutor.applyOperationsToProject(
             proj,
             listOf(
-                AiEditOperation(op = "split_clip", clipIndex = 0, atTimelineSec = 4.0),
+                AiEditOperation(op = "split_clip", clipId = "c0", atTimelineSec = 4.0),
                 AiEditOperation(op = "set_color", clipIndex = 1, colorPreset = "noir")
             )
         )
@@ -946,8 +957,8 @@ class AiAll28ToolsTest {
             AiEditOperation(op = "set_transition", clipId = "c1", transitionIn = "crossfade"),
             AiEditOperation(op = "set_fades", clipId = "c1", fadeInSec = 0.5),
             AiEditOperation(op = "set_color", clipId = "c1", colorPreset = "noir"),
-            AiEditOperation(op = "update_text", textIndex = 0, text = "Edited"),
-            AiEditOperation(op = "delete_text", textIndex = 0),
+            AiEditOperation(op = "update_text", textId = "txt1", text = "Edited"),
+            AiEditOperation(op = "delete_text", textId = "txt1"),
             AiEditOperation(op = "style_subtitles", fontKey = "bungee"),
             AiEditOperation(op = "edit_subtitle", cueIndex = 0, text = "Edited Sub")
         )

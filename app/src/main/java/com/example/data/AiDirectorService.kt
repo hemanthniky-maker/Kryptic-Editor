@@ -11,6 +11,7 @@ import com.example.model.AnimatableProperty
 import com.example.model.EditorProject
 import com.example.model.FaceSample
 import com.example.model.SafeZonePreset
+import com.example.util.KrypticDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -50,8 +51,8 @@ object AiDirectorService {
 
     private val FALLBACK_GEMINI_MODELS = listOf(
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash"
+        "gemini-2.5-pro",
+        "gemini-2.5-flash-lite"
     )
     private val FALLBACK_GROQ_CHAT_MODELS = listOf(
         "openai/gpt-oss-120b",
@@ -166,6 +167,45 @@ object AiDirectorService {
         kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
     )
 
+    private fun extractTokenUsageSummary(responseBody: String): String {
+        val root = runCatching { jsonCodec.parseToJsonElement(responseBody).jsonObject }.getOrNull() ?: return "tokens=na"
+        val usageObj = root["usage"]?.jsonObject ?: root["usageMetadata"]?.jsonObject ?: return "tokens=na"
+        val promptTok = usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["promptTokenCount"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["input_tokens"]?.jsonPrimitive?.intOrNull
+        val completionTok = usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["candidatesTokenCount"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["output_tokens"]?.jsonPrimitive?.intOrNull
+        val totalTok = usageObj["total_tokens"]?.jsonPrimitive?.intOrNull
+            ?: usageObj["totalTokenCount"]?.jsonPrimitive?.intOrNull
+            ?: if (promptTok != null && completionTok != null) promptTok + completionTok else null
+        return "in=${promptTok ?: -1}, out=${completionTok ?: -1}, total=${totalTok ?: -1}"
+    }
+
+    private fun logHttpAttempt(
+        provider: AiProvider,
+        modelId: String,
+        httpCode: Int,
+        latencyMs: Long,
+        finishReason: String? = null,
+        usageSummary: String = "tokens=na",
+        errorCode: String? = null,
+        errorDetail: String? = null,
+        tag: String = "llm_http"
+    ) {
+        val safeErr = errorDetail?.let { sanitizeUiErrorDetail(it).replace('\n', ' ').take(140) }
+        val details = buildString {
+            append("provider=").append(provider.id)
+            append(", model=").append(modelId)
+            append(", http=").append(httpCode)
+            if (!finishReason.isNullOrBlank()) append(", finish=").append(finishReason)
+            append(", ").append(usageSummary)
+            if (!errorCode.isNullOrBlank()) append(", errCode=").append(errorCode)
+            if (!safeErr.isNullOrBlank()) append(", err=").append(safeErr)
+        }
+        KrypticDiagnostics.log(category = "ai_director", action = tag, details = details, durationMs = latencyMs)
+    }
+
     private fun trackResponseUsage(
         provider: AiProvider,
         headers: okhttp3.Headers,
@@ -190,7 +230,7 @@ object AiDirectorService {
     private const val FALLBACK_EDITOR_MANUAL = """You are the AI Video Editor Director for Kryptic Editor.
 Return ONLY a valid JSON object matching the schema.
 Rules:
-1. Two modes: When CURRENT TIMELINE SNAPSHOT is present and the user wants targeted edits/multi-track B-roll/titles/lower-thirds/color/subtitle tweaks/audio leveling without losing existing cuts, set "mode":"patch", "clips":[], and put tool actions in "operations":[] (split_clip, trim_clip, delete_clip, reorder_clip, duplicate_clip, close_gaps, place_broll, move_to_track, reverse_clip, detach_audio, place_audio_sfx, freeze_frame, set_clip_speed, set_transform, apply_face_pan, add_keyframe, apply_motion_preset, set_transition, set_fades, set_color, add_text, update_text, delete_text, style_subtitles, edit_subtitle, set_aspect_ratio, set_audio, normalize_audio). For a full rough cut from scratch, use "mode":"rebuild" with "clips":[].
+1. Two modes: When CURRENT TIMELINE SNAPSHOT has clips > 1, you MUST ALWAYS set "mode":"patch", "clips":[], and emit per-clip tool actions in "operations":[] referencing clipId/clipIndex (NEVER use "mode":"rebuild" on multi-clip projects). For clips = 1 and targeted edits/titles/lower-thirds/color/subtitle tweaks/audio leveling without losing existing cuts, also use "mode":"patch", "clips":[], "operations":[]. Supported ops: split_clip, trim_clip, delete_clip, reorder_clip, duplicate_clip, close_gaps, place_broll, move_to_track, reverse_clip, detach_audio, place_audio_sfx, freeze_frame, set_clip_speed, set_transform, apply_face_pan, add_keyframe, apply_motion_preset, set_transition, set_fades, set_color, add_text, update_text, delete_text, style_subtitles, edit_subtitle, set_aspect_ratio, set_audio, normalize_audio. Only for a brand-new rough cut from scratch on a single raw clip (clips = 1), use "mode":"rebuild" with "clips":[...].
 2. Source-second boundaries: In rebuild mode, clips[] and captions[] timestamps MUST be in ORIGINAL SOURCE SECONDS [0.0, durationSec]. Keep cohesive clips >= 2.0s and speed=1.0 during speech.
 3. Aspect ratios: 9:16, 16:9, 1:1, 4:5, 4:3.
 4. Transitions: none, crossfade, dip_black, dip_white, slide_left, slide_right, wipe_left, zoom.
@@ -530,7 +570,7 @@ Rules:
             .header("Content-Type", "application/json")
             .header("Authorization", "Bearer $apiKey")
             .apply {
-                if (provider == AiProvider.OPENROUTER) {
+                if (provider == AiProvider.OPENROUTER || provider == AiProvider.REQUESTY) {
                     header("HTTP-Referer", "https://krypticeditor.app")
                     header("X-Title", "Kryptic Editor")
                 }
@@ -699,7 +739,7 @@ Rules:
             ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
 
         val candidates = buildList {
-            if (explicitOverride != null && explicitOverride != "gemini-3.1-flash-lite") {
+            if (explicitOverride != null) {
                 add(explicitOverride)
             }
             if (liveRanked.isNotEmpty()) {
@@ -740,7 +780,8 @@ Rules:
             userPrompt = userPrompt,
             analysis = workingAnalysis,
             hasBackgroundMusic = hasBackgroundMusic,
-            manualText = manualText
+            manualText = manualText,
+            modelId = candidates.firstOrNull()
         ).toString()
 
         fun tryParseGeminiPlan(raw: String): AiEditPlan? = runCatching {
@@ -768,22 +809,40 @@ Rules:
                 continue
             }
             triedModels += modelId
-            var attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
+            var useThinkingZero = supportsThinkingBudgetConfig(modelId) && modelId.contains("flash", ignoreCase = true)
+            val perModelPayload = buildRequestJson(
+                userPrompt = userPrompt,
+                analysis = workingAnalysis,
+                hasBackgroundMusic = hasBackgroundMusic,
+                manualText = manualText,
+                modelId = if (useThinkingZero) modelId else null
+            ).toString()
+            var attempt = callGeminiGenerateContent(modelId, apiKey, perModelPayload)
+            if (!attempt.succeeded && attempt.httpCode == 400 && useThinkingZero &&
+                attempt.errorMessage.orEmpty().contains("thinking", ignoreCase = true)
+            ) {
+                useThinkingZero = false
+                attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
+            }
             if (attempt.succeeded) {
                 var plan = tryParseGeminiPlan(attempt.candidateText!!)
                 if (plan != null) {
                     val repairFeedback = computeRepairPromptIfNeeded(plan, baseProject, safeZonePreset)
                     if (repairFeedback != null && baseProject != null) {
+                        KrypticDiagnostics.log("ai_director", "repair_triggered", "provider=gemini, model=$modelId")
                         val repairPayload = buildRequestJson(
                             userPrompt = "${userPrompt.trim()}\n\n$repairFeedback",
                             analysis = workingAnalysis,
                             hasBackgroundMusic = hasBackgroundMusic,
-                            manualText = manualText
+                            manualText = manualText,
+                            modelId = if (useThinkingZero) modelId else null
                         ).toString()
                         val repairAttempt = callGeminiGenerateContent(modelId, apiKey, repairPayload)
                         val repairedPlan = if (repairAttempt.succeeded) tryParseGeminiPlan(repairAttempt.candidateText!!) else null
                         if (repairedPlan != null) {
                             plan = selectBetterValidatedPlan(plan, repairedPlan, baseProject, safeZonePreset)
+                        } else {
+                            KrypticDiagnostics.log("ai_director", "repair_winner", "provider=gemini, winner=original, reason=repair_failed")
                         }
                     }
                     if (capturedStage1Cues.isEmpty() && analysis.spokenTranscript.isNullOrBlank() && plan.captions.isNotEmpty()) {
@@ -793,17 +852,20 @@ Rules:
                     return@runCatching plan
                 }
                 lastErrorMessage = "Google Gemini returned an incomplete edit plan. Retrying with another engine failed — please try again."
+                KrypticDiagnostics.log("ai_director", "model_fallback", "provider=gemini, model=$modelId, reason=incomplete_json")
                 delay(650L)
                 continue
             }
             if (attempt.isTimeout) {
                 timeoutCount++
                 lastErrorMessage = attempt.errorMessage
+                KrypticDiagnostics.log("ai_director", "model_fallback", "provider=gemini, model=$modelId, reason=timeout")
                 continue
             }
             // Retry transient 429 once on the top candidate before rotating models
             if (attempt.httpCode == 429 && !attempt.isQuotaExhausted && !sawTransientRateLimit) {
                 sawTransientRateLimit = true
+                KrypticDiagnostics.log("ai_director", "retry_429", "provider=gemini, model=$modelId")
                 delay(computeRetryDelayMs(attempt.retryAfterSec, attemptIndex = 0))
                 attempt = callGeminiGenerateContent(modelId, apiKey, requestPayload)
                 if (attempt.succeeded) {
@@ -823,6 +885,7 @@ Rules:
                 throw IOException(attempt.errorMessage ?: "Gemini API error (HTTP ${attempt.httpCode}).")
             }
             lastErrorMessage = attempt.errorMessage
+            KrypticDiagnostics.log("ai_director", "model_fallback", "provider=gemini, model=$modelId, http=${attempt.httpCode}")
         }
 
         // Refresh discovery cache in case cached list became stale
@@ -870,10 +933,10 @@ Rules:
             ?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
         val nonHelium = candidates
             .filterNot { it.contains("helium", ignoreCase = true) }
-            .sortedByDescending { scoreGeminiCandidate(it) }
+            .sortedByDescending { scoreGeminiAudioCandidate(it) }
         val heliumOnly = candidates
             .filter { it.contains("helium", ignoreCase = true) }
-            .sortedByDescending { scoreGeminiCandidate(it) }
+            .sortedByDescending { scoreGeminiAudioCandidate(it) }
         return buildList {
             if (cleanedOverride != null) add(cleanedOverride)
             nonHelium.forEach { if (it !in this) add(it) }
@@ -982,22 +1045,23 @@ Rules:
                     val ctx = lastAppContext
                     val videoPath = analysis.videoPath
                     var hop = 0
+                    var breakReason = "complete"
                     while (hop < 30 &&
                         ctx != null &&
                         !videoPath.isNullOrBlank() &&
                         needsGeminiContinuation(combinedCues, analysis, finishReason)
                     ) {
-                        val lastEnd = combinedCues.maxOfOrNull { it.endSec } ?: break
+                        val lastEnd = combinedCues.maxOfOrNull { it.endSec } ?: run { breakReason = "no_last_end"; break }
                         val resumeSec = (lastEnd - 0.5).coerceAtLeast(0.0)
                         val remainingSec = (analysis.durationSec - resumeSec).coerceAtLeast(0.0)
-                        if (remainingSec < 2.0) break
+                        if (remainingSec < 2.0) { breakReason = "remaining_lt_2s"; break }
                         val windowSec = minOf(90.0, remainingSec + 0.5)
                         val sliceB64 = AiVideoAnalyzer.extractMp3SliceBase64(
                             context = ctx,
                             videoPath = videoPath,
                             startSec = resumeSec,
                             durationSec = windowSec
-                        ) ?: break
+                        ) ?: run { breakReason = "slice_extract_failed"; break }
 
                         delay(650L)
                         val chunkAnalysis = analysis.copy(
@@ -1020,19 +1084,29 @@ Rules:
                             chunkStartOffsetSec = resumeSec
                         ).toString()
                         val chunkAttempt = callGeminiGenerateContent(modelId, apiKey, chunkPayload)
-                        if (!chunkAttempt.succeeded || chunkAttempt.candidateText.isNullOrBlank()) break
-                        val chunkParsed = parseGeminiTranscriptJson(chunkAttempt.candidateText, windowSec) ?: break
-                        if (chunkParsed.first.isEmpty()) break
+                        if (!chunkAttempt.succeeded || chunkAttempt.candidateText.isNullOrBlank()) {
+                            breakReason = "chunk_http_${chunkAttempt.httpCode}"
+                            break
+                        }
+                        val chunkParsed = parseGeminiTranscriptJson(chunkAttempt.candidateText, windowSec)
+                            ?: run { breakReason = "chunk_parse_failed"; break }
+                        if (chunkParsed.first.isEmpty()) { breakReason = "chunk_empty"; break }
 
                         val beforeSize = combinedCues.size
                         combinedCues = mergeContinuationCues(combinedCues, chunkParsed.first, resumeSec)
                         maxSpeakers = maxOf(maxSpeakers, chunkParsed.second)
                         finishReason = chunkAttempt.finishReason
-                        if (combinedCues.size <= beforeSize) break
+                        if (combinedCues.size <= beforeSize) { breakReason = "chunk_no_progress"; break }
                         hop++
                     }
 
                     val coveredSec = combinedCues.maxOfOrNull { it.endSec } ?: 0.0
+                    KrypticDiagnostics.log(
+                        category = "ai_director",
+                        action = "stage1_coverage",
+                        details = "provider=gemini, model=$modelId, cues=${combinedCues.size}, coveredSec=${fmt2(coveredSec)}, " +
+                            "speechEndTarget=${fmt2(speechEndTarget)}, continuationHops=$hop, breakReason=$breakReason, finish=${finishReason ?: "unknown"}"
+                    )
                     if (coveredSec > bestCoveredSec) {
                         bestCoveredSec = coveredSec
                         bestPartial = combinedCues to maxSpeakers
@@ -1043,6 +1117,7 @@ Rules:
                         return combinedCues to maxSpeakers
                     }
                     lastErrorMessage = "Gemini stopped early at ${fmt2(coveredSec)}s of ${fmt2(speechEndTarget)}s speech."
+                    KrypticDiagnostics.log("ai_director", "model_fallback", "provider=gemini, model=$modelId, reason=stage1_low_coverage")
                     continue
                 }
             }
@@ -1130,13 +1205,14 @@ Rules:
             AiProvider.CLOUDFLARE -> {
                 when {
                     lower.contains("llama-3.3-70b-instruct") -> score += 5500
-                    lower.contains("llama-3.1-8b-instruct-fast") -> score += 5000
-                    lower.contains("llama-3.1-8b-instruct") -> score += 4700
-                    lower.contains("llama-4-scout") -> score += 4600
-                    lower.contains("qwen2.5-14b-instruct") || lower.contains("qwen2.5-7b-instruct") -> score += 4200
+                    lower.contains("llama-4-scout") -> score += 5200
+                    lower.contains("qwen2.5-14b-instruct") -> score += 4900
+                    lower.contains("llama-3.1-8b-instruct-fast") -> score += 4600
+                    lower.contains("llama-3.1-8b-instruct") -> score += 4500
+                    lower.contains("qwen2.5-7b-instruct") -> score += 4200
                 }
                 if (lower.contains("instruct")) score += 1000
-                if (lower.contains("fp8-fast") || lower.contains("-fast")) score += 200
+                if (lower.contains("fp8-fast") || lower.contains("-fast")) score += 100
             }
             AiProvider.HUGGINGFACE -> {
                 if (lower.contains("llama-3.3-70b-instruct")) score += 5000
@@ -1286,11 +1362,12 @@ Rules:
                     // Pace slightly before /chat/completions so low-RPM accounts don't trip consecutive-request bursts
                     delay(550L)
                 } else if (whisperOutcome.httpCode == 401 || whisperOutcome.httpCode == 403 ||
-                    (whisperOutcome.httpCode == 429 && whisperOutcome.isQuotaExhausted)
+                    (whisperOutcome.httpCode == 429 && whisperOutcome.isQuotaExhausted) ||
+                    (!whisperOutcome.succeeded && whisperOutcome.httpCode != 200 && whisperOutcome.httpCode != 429)
                 ) {
                     throw IOException(
                         whisperOutcome.errorMessage
-                            ?: "${provider.displayName} rejected request (HTTP ${whisperOutcome.httpCode})."
+                            ?: "${provider.displayName} audio transcription failed (HTTP ${whisperOutcome.httpCode})."
                     )
                 } else if (whisperOutcome.httpCode == 429) {
                     // Transient rate limit during Whisper; cool down briefly before Chat Completions
@@ -1377,6 +1454,7 @@ Rules:
                     }
                     val repairFeedback = computeRepairPromptIfNeeded(finalPlan, baseProject, safeZonePreset)
                     if (repairFeedback != null && baseProject != null) {
+                        KrypticDiagnostics.log("ai_director", "repair_triggered", "provider=${provider.id}, model=$candidateModel")
                         val repairAttempt = callOpenAiCompatibleChatWithRetry(
                             provider = provider,
                             baseUrl = baseUrl,
@@ -1403,6 +1481,8 @@ Rules:
                                 repairedPlan.copy(captions = capturedWhisperCues)
                             } else repairedPlan
                             finalPlan = selectBetterValidatedPlan(finalPlan, withCues, baseProject, safeZonePreset)
+                        } else {
+                            KrypticDiagnostics.log("ai_director", "repair_winner", "provider=${provider.id}, winner=original, reason=repair_failed")
                         }
                     }
                     return@runCatching finalPlan
@@ -1416,6 +1496,7 @@ Rules:
                         "${provider.displayName} returned an incomplete edit plan. Try retrying or switch to Groq / Google Gemini."
                     }
                 )
+                KrypticDiagnostics.log("ai_director", "model_fallback", "provider=${provider.id}, model=$candidateModel, reason=incomplete_json, finish=${attempt.finishReason ?: "unknown"}")
                 if (shouldDiscover) continue else break
             }
             lastAttempt = attempt
@@ -1424,6 +1505,7 @@ Rules:
             }
             // Rotate to the next active model on deprecated/unavailable/transient errors
             if (shouldDiscover && (isModelUnavailableError(attempt) || attempt.isTimeout || attempt.httpCode >= 500 || (attempt.httpCode == 429 && !attempt.isQuotaExhausted))) {
+                KrypticDiagnostics.log("ai_director", "model_fallback", "provider=${provider.id}, model=$candidateModel, http=${attempt.httpCode}, timeout=${attempt.isTimeout}")
                 continue
             }
             break
@@ -1507,14 +1589,25 @@ Rules:
 
         var attemptIndex = 0
         while (true) {
+            val startMs = System.nanoTime() / 1_000_000L
             val result: GenerateAttempt = try {
                 httpClient.newCall(req).execute().use { response ->
+                    val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
                     val bodyString = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         val parsed = parseApiError(bodyString, apiKey)
                         val retrySec = parseRetryAfterSec(response.header("Retry-After"))
+                        logHttpAttempt(
+                            provider = AiProvider.CLAUDE,
+                            modelId = modelId,
+                            httpCode = response.code,
+                            latencyMs = elapsedMs,
+                            errorCode = parsed.code,
+                            errorDetail = parsed.detail
+                        )
                         val friendly = when (response.code) {
-                            401, 403 -> "Invalid or unauthorized Anthropic API key. Check AI API Key Settings."
+                            401, 403 -> parsed.detail?.let { "Invalid or unauthorized Anthropic API key: $it" }
+                                ?: "Invalid or unauthorized Anthropic API key. Check AI API Key Settings."
                             404 -> parsed.detail?.let { "Anthropic endpoint unavailable (HTTP 404): $it" }
                                 ?: "Anthropic endpoint unavailable (HTTP 404)."
                             429 -> format429Error(AiProvider.CLAUDE, parsed, retrySec)
@@ -1529,15 +1622,28 @@ Rules:
                             retryAfterSec = retrySec
                         )
                     } else {
+                        trackResponseUsage(AiProvider.CLAUDE, response.headers, bodyString)
+                        val stopReason = runCatching {
+                            jsonCodec.parseToJsonElement(bodyString).jsonObject["stop_reason"]?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        logHttpAttempt(
+                            provider = AiProvider.CLAUDE,
+                            modelId = modelId,
+                            httpCode = response.code,
+                            latencyMs = elapsedMs,
+                            finishReason = stopReason,
+                            usageSummary = extractTokenUsageSummary(bodyString)
+                        )
                         val text = extractClaudeContentText(bodyString)
                         if (text == null) {
-                            GenerateAttempt(false, 200, errorMessage = "Claude returned an empty edit plan.")
+                            GenerateAttempt(false, 200, errorMessage = "Claude returned an empty edit plan.", finishReason = stopReason)
                         } else {
-                            GenerateAttempt(true, 200, candidateText = text)
+                            GenerateAttempt(true, 200, candidateText = text, finishReason = stopReason)
                         }
                     }
                 }
             } catch (_: SocketTimeoutException) {
+                logHttpAttempt(AiProvider.CLAUDE, modelId, 408, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "timeout")
                 GenerateAttempt(
                     succeeded = false,
                     httpCode = 408,
@@ -1545,6 +1651,7 @@ Rules:
                     errorMessage = "Anthropic (Claude) timed out waiting for a response. Please check your connection and try again."
                 )
             } catch (_: UnknownHostException) {
+                logHttpAttempt(AiProvider.CLAUDE, modelId, -1, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "unknown_host")
                 GenerateAttempt(
                     succeeded = false,
                     httpCode = -1,
@@ -1564,6 +1671,7 @@ Rules:
                     var best = parsed
                     val repairFeedback = computeRepairPromptIfNeeded(best, baseProject, safeZonePreset)
                     if (repairFeedback != null && baseProject != null) {
+                        KrypticDiagnostics.log("ai_director", "repair_triggered", "provider=claude, model=$modelId")
                         val repairPayload = buildClaudeRequestJson(
                             modelId = modelId,
                             userPrompt = "${userPrompt.trim()}\n\n$repairFeedback",
@@ -1580,7 +1688,11 @@ Rules:
                             .build()
                         val repairedText = runCatching {
                             httpClient.newCall(repairReq).execute().use { resp ->
-                                if (resp.isSuccessful) extractClaudeContentText(resp.body?.string().orEmpty()) else null
+                                val repairBody = resp.body?.string().orEmpty()
+                                if (resp.isSuccessful) {
+                                    trackResponseUsage(AiProvider.CLAUDE, resp.headers, repairBody)
+                                    extractClaudeContentText(repairBody)
+                                } else null
                             }
                         }.getOrNull()
                         val repaired = repairedText?.let { txt ->
@@ -1595,6 +1707,8 @@ Rules:
                         }
                         if (repaired != null) {
                             best = selectBetterValidatedPlan(best, repaired, baseProject, safeZonePreset)
+                        } else {
+                            KrypticDiagnostics.log("ai_director", "repair_winner", "provider=claude, winner=original, reason=repair_failed")
                         }
                     }
                     return@runCatching best
@@ -1666,6 +1780,7 @@ Rules:
                     var best = parsed
                     val repairFeedback = computeRepairPromptIfNeeded(best, baseProject, safeZonePreset)
                     if (repairFeedback != null && baseProject != null) {
+                        KrypticDiagnostics.log("ai_director", "repair_triggered", "provider=opencode, model=$modelId")
                         val repAttempt = callOpenAiCompatibleChatWithRetry(
                             provider = AiProvider.OPENCODE,
                             baseUrl = baseUrl,
@@ -1689,17 +1804,21 @@ Rules:
                         } else null
                         if (repaired != null) {
                             best = selectBetterValidatedPlan(best, repaired, baseProject, safeZonePreset)
+                        } else {
+                            KrypticDiagnostics.log("ai_director", "repair_winner", "provider=opencode, winner=original, reason=repair_failed")
                         }
                     }
                     return@runCatching best
                 }
                 lastError = "OpenCode returned an incomplete edit plan. Please try again."
+                KrypticDiagnostics.log("ai_director", "model_fallback", "provider=opencode, model=$modelId, reason=incomplete_json")
                 continue
             }
             if (attempt.httpCode != 404 && attempt.httpCode != 400) {
                 throw IOException(attempt.errorMessage ?: "OpenCode API error (HTTP ${attempt.httpCode}).")
             }
             lastError = attempt.errorMessage
+            KrypticDiagnostics.log("ai_director", "model_fallback", "provider=opencode, model=$modelId, http=${attempt.httpCode}")
         }
 
         val discovered = discoverAvailableOpenCodeModel(baseUrl, apiKey, exclude = triedModels)
@@ -1751,10 +1870,6 @@ Rules:
             .addFormDataPart("model", whisperModel)
             .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
-            .addFormDataPart(
-                "prompt",
-                "Transcribe verbatim every spoken word including fast speech, short words, fillers, and contractions."
-            )
         if (includeWordTimestamps) {
             builder.addFormDataPart("timestamp_granularities[]", "word")
             builder.addFormDataPart("timestamp_granularities[]", "segment")
@@ -1800,7 +1915,7 @@ Rules:
         val payload = buildJsonObject {
             put("inputs", b64)
             putJsonObject("parameters") {
-                put("return_timestamps", true)
+                put("return_timestamps", "word")
             }
         }.toString()
         return Request.Builder()
@@ -1911,24 +2026,45 @@ Rules:
         mp3Bytes: ByteArray,
         useJsonByteArray: Boolean
     ): WhisperOutcome = runCatching {
+        val startMs = System.nanoTime() / 1_000_000L
         val req = buildCloudflareWhisperRequest(accountId, apiKey, modelId, mp3Bytes, useJsonByteArray)
         httpClient.newCall(req).execute().use { resp ->
+            val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val parsed = parseApiError(body, apiKey)
                 val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                logHttpAttempt(
+                    provider = AiProvider.CLOUDFLARE,
+                    modelId = modelId,
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    errorCode = parsed.code,
+                    errorDetail = parsed.detail,
+                    tag = "whisper_http"
+                )
                 return@use WhisperOutcome(
                     succeeded = false,
                     httpCode = resp.code,
                     isQuotaExhausted = parsed.isQuotaExhausted,
                     retryAfterSec = retrySec,
                     errorMessage = when (resp.code) {
-                        401, 403 -> "Invalid or unauthorized Cloudflare Workers AI token. Check AI API Key Settings."
+                        401, 403 -> parsed.detail?.let { "Invalid or unauthorized Cloudflare Workers AI token: $it" }
+                            ?: "Invalid or unauthorized Cloudflare Workers AI token. Check AI API Key Settings."
                         429 -> format429Error(AiProvider.CLOUDFLARE, parsed, retrySec)
                         else -> parsed.detail ?: "Cloudflare Workers AI transcription failed (HTTP ${resp.code})."
                     }
                 )
             }
+            trackResponseUsage(AiProvider.CLOUDFLARE, resp.headers, body)
+            logHttpAttempt(
+                provider = AiProvider.CLOUDFLARE,
+                modelId = modelId,
+                httpCode = resp.code,
+                latencyMs = elapsedMs,
+                usageSummary = extractTokenUsageSummary(body),
+                tag = "whisper_http"
+            )
             val cues = parseCloudflareWhisperCues(body)
             val transcript = if (cues.isNotEmpty()) {
                 cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
@@ -1947,6 +2083,7 @@ Rules:
             )
         }
     }.getOrElse { err ->
+        KrypticDiagnostics.logError("ai_director", "whisper_http_err", err, "provider=cloudflare, model=$modelId")
         WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
     }
 
@@ -1991,28 +2128,49 @@ Rules:
         apiKey: String,
         mp3Bytes: ByteArray
     ): WhisperOutcome {
-        val models = listOf("openai/whisper-large-v2", "openai/whisper-large-v3-turbo", "openai/whisper-large-v3")
+        val models = listOf("openai/whisper-large-v3-turbo", "openai/whisper-large-v3", "openai/whisper-large-v2")
         var lastOutcome = WhisperOutcome(succeeded = false, httpCode = -1)
         for (modelId in models) {
+            val startMs = System.nanoTime() / 1_000_000L
             val outcome = runCatching {
                 val req = buildHuggingFaceWhisperRequest(apiKey, modelId, mp3Bytes)
                 httpClient.newCall(req).execute().use { resp ->
+                    val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val parsed = parseApiError(body, apiKey)
                         val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                        logHttpAttempt(
+                            provider = AiProvider.HUGGINGFACE,
+                            modelId = modelId,
+                            httpCode = resp.code,
+                            latencyMs = elapsedMs,
+                            errorCode = parsed.code,
+                            errorDetail = parsed.detail,
+                            tag = "whisper_http"
+                        )
                         return@use WhisperOutcome(
                             succeeded = false,
                             httpCode = resp.code,
                             isQuotaExhausted = parsed.isQuotaExhausted,
                             retryAfterSec = retrySec,
                             errorMessage = when (resp.code) {
-                                401, 403 -> "Invalid or unauthorized Hugging Face token. Check AI API Key Settings."
+                                401, 403 -> parsed.detail?.let { "Invalid or unauthorized Hugging Face token: $it" }
+                                    ?: "Invalid or unauthorized Hugging Face token. Check AI API Key Settings."
                                 429 -> format429Error(AiProvider.HUGGINGFACE, parsed, retrySec)
                                 else -> parsed.detail ?: "Hugging Face transcription failed (HTTP ${resp.code})."
                             }
                         )
                     }
+                    trackResponseUsage(AiProvider.HUGGINGFACE, resp.headers, body)
+                    logHttpAttempt(
+                        provider = AiProvider.HUGGINGFACE,
+                        modelId = modelId,
+                        httpCode = resp.code,
+                        latencyMs = elapsedMs,
+                        usageSummary = extractTokenUsageSummary(body),
+                        tag = "whisper_http"
+                    )
                     val cues = parseHuggingFaceWhisperCues(body)
                     val transcript = if (cues.isNotEmpty()) {
                         cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
@@ -2029,6 +2187,7 @@ Rules:
                     )
                 }
             }.getOrElse { err ->
+                KrypticDiagnostics.logError("ai_director", "whisper_http_err", err, "provider=huggingface, model=$modelId")
                 WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
             }
             if (outcome.succeeded || outcome.httpCode == 401 || outcome.httpCode == 403 || outcome.isQuotaExhausted) {
@@ -2059,24 +2218,45 @@ Rules:
         apiKey: String,
         mp3Bytes: ByteArray
     ): WhisperOutcome = runCatching {
+        val startMs = System.nanoTime() / 1_000_000L
         val req = buildVercelWhisperRequest(apiKey, mp3Bytes)
         httpClient.newCall(req).execute().use { resp ->
+            val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val parsed = parseApiError(body, apiKey)
                 val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                logHttpAttempt(
+                    provider = AiProvider.VERCEL_AI,
+                    modelId = "whisper-1",
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    errorCode = parsed.code,
+                    errorDetail = parsed.detail,
+                    tag = "whisper_http"
+                )
                 return@use WhisperOutcome(
                     succeeded = false,
                     httpCode = resp.code,
                     isQuotaExhausted = parsed.isQuotaExhausted,
                     retryAfterSec = retrySec,
                     errorMessage = when (resp.code) {
-                        401, 403 -> "Invalid or unauthorized Vercel AI Gateway key. Check AI API Key Settings."
+                        401, 403 -> parsed.detail?.let { "Invalid or unauthorized Vercel AI Gateway key: $it" }
+                            ?: "Invalid or unauthorized Vercel AI Gateway key. Check AI API Key Settings."
                         429 -> format429Error(AiProvider.VERCEL_AI, parsed, retrySec)
                         else -> parsed.detail ?: "Vercel AI Gateway transcription failed (HTTP ${resp.code})."
                     }
                 )
             }
+            trackResponseUsage(AiProvider.VERCEL_AI, resp.headers, body)
+            logHttpAttempt(
+                provider = AiProvider.VERCEL_AI,
+                modelId = "whisper-1",
+                httpCode = resp.code,
+                latencyMs = elapsedMs,
+                usageSummary = extractTokenUsageSummary(body),
+                tag = "whisper_http"
+            )
             val cues = parseWhisperWordCues(body)
             val transcript = if (cues.isNotEmpty()) {
                 cues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
@@ -2091,6 +2271,7 @@ Rules:
             )
         }
     }.getOrElse { err ->
+        KrypticDiagnostics.logError("ai_director", "whisper_http_err", err, "provider=vercel_ai")
         WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
     }
 
@@ -2126,6 +2307,9 @@ Rules:
         includeWordTimestamps: Boolean = true,
         whisperModelOverride: String? = null
     ): WhisperOutcome = runCatching {
+        val startMs = System.nanoTime() / 1_000_000L
+        val actualModel = whisperModelOverride
+            ?: if (provider == AiProvider.GROQ) "whisper-large-v3-turbo" else "whisper-1"
         val req = buildWhisperMultipartRequest(
             provider = provider,
             baseUrl = baseUrl,
@@ -2135,9 +2319,11 @@ Rules:
             whisperModelOverride = whisperModelOverride
         )
         httpClient.newCall(req).execute().use { resp ->
+            val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 if (resp.code == 400 && includeWordTimestamps) {
+                    KrypticDiagnostics.log("ai_director", "whisper_retry_no_words", "provider=${provider.id}, model=$actualModel")
                     return@use transcribeViaWhisperEndpoint(
                         provider = provider,
                         baseUrl = baseUrl,
@@ -2149,8 +2335,18 @@ Rules:
                 }
                 val parsed = parseApiError(body, apiKey)
                 val retrySec = parseRetryAfterSec(resp.header("Retry-After"))
+                logHttpAttempt(
+                    provider = provider,
+                    modelId = actualModel,
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    errorCode = parsed.code,
+                    errorDetail = parsed.detail,
+                    tag = "whisper_http"
+                )
                 val friendly = when (resp.code) {
-                    401, 403 -> "Invalid or unauthorized ${provider.displayName} API key. Check AI API Key Settings."
+                    401, 403 -> parsed.detail?.let { "Invalid or unauthorized ${provider.displayName} API key: $it" }
+                        ?: "Invalid or unauthorized ${provider.displayName} API key. Check AI API Key Settings."
                     429 -> format429Error(provider, parsed, retrySec)
                     else -> parsed.detail ?: "${provider.displayName} audio transcription failed (HTTP ${resp.code})."
                 }
@@ -2163,6 +2359,14 @@ Rules:
                 )
             }
             trackResponseUsage(provider, resp.headers, body)
+            logHttpAttempt(
+                provider = provider,
+                modelId = actualModel,
+                httpCode = resp.code,
+                latencyMs = elapsedMs,
+                usageSummary = extractTokenUsageSummary(body),
+                tag = "whisper_http"
+            )
             val wordCues = parseWhisperWordCues(body)
             val parsedTranscript = if (wordCues.isNotEmpty()) {
                 wordCues.joinToString("\n") { "[${fmt2(it.startSec)}s - ${fmt2(it.endSec)}s] ${it.text}" }
@@ -2177,6 +2381,7 @@ Rules:
             )
         }
     }.getOrElse { err ->
+        KrypticDiagnostics.logError("ai_director", "whisper_http_err", err, "provider=${provider.id}")
         WhisperOutcome(succeeded = false, httpCode = -1, errorMessage = err.message)
     }
 
@@ -2303,16 +2508,27 @@ Rules:
             .post(requestPayload.toRequestBody(jsonMediaType))
             .build()
 
+        val startMs = System.nanoTime() / 1_000_000L
         return try {
             httpClient.newCall(request).execute().use { response ->
+                val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
                 val bodyString = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val parsed = parseApiError(bodyString, apiKey)
                     val retrySec = parseRetryAfterSec(response.header("Retry-After"))
+                    logHttpAttempt(
+                        provider = AiProvider.GEMINI,
+                        modelId = modelId,
+                        httpCode = response.code,
+                        latencyMs = elapsedMs,
+                        errorCode = parsed.code,
+                        errorDetail = parsed.detail
+                    )
                     val friendly = when (response.code) {
                         400 -> parsed.detail?.let { "Gemini rejected request: $it" }
                             ?: "Gemini rejected the request. Check your prompt or API key."
-                        401, 403 -> "Invalid or unauthorized Gemini API key. Check AI API Key Settings."
+                        401, 403 -> parsed.detail?.let { "Invalid or unauthorized Gemini API key: $it" }
+                            ?: "Invalid or unauthorized Gemini API key. Check AI API Key Settings."
                         404 -> parsed.detail?.let { "Gemini AI endpoint unavailable (HTTP 404): $it" }
                             ?: "Gemini AI endpoint unavailable (HTTP 404)."
                         429 -> format429Error(AiProvider.GEMINI, parsed, retrySec)
@@ -2328,16 +2544,25 @@ Rules:
                     )
                 }
                 trackResponseUsage(AiProvider.GEMINI, response.headers, bodyString)
-                val candidateText = extractCandidateText(bodyString)
-                    ?: return GenerateAttempt(false, 200, errorMessage = "Gemini returned an empty edit plan.")
                 val finishReason = runCatching {
                     jsonCodec.parseToJsonElement(bodyString).jsonObject["candidates"]
                         ?.jsonArray?.firstOrNull()?.jsonObject?.get("finishReason")
                         ?.jsonPrimitive?.contentOrNull
                 }.getOrNull()
+                logHttpAttempt(
+                    provider = AiProvider.GEMINI,
+                    modelId = modelId,
+                    httpCode = response.code,
+                    latencyMs = elapsedMs,
+                    finishReason = finishReason,
+                    usageSummary = extractTokenUsageSummary(bodyString)
+                )
+                val candidateText = extractCandidateText(bodyString)
+                    ?: return GenerateAttempt(false, 200, errorMessage = "Gemini returned an empty edit plan.", finishReason = finishReason)
                 GenerateAttempt(true, 200, candidateText = candidateText, finishReason = finishReason)
             }
         } catch (_: SocketTimeoutException) {
+            logHttpAttempt(AiProvider.GEMINI, modelId, 408, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "timeout")
             GenerateAttempt(
                 succeeded = false,
                 httpCode = 408,
@@ -2345,6 +2570,7 @@ Rules:
                 errorMessage = "Google Gemini timed out while analyzing this clip. Check your internet connection or try a shorter clip."
             )
         } catch (_: UnknownHostException) {
+            logHttpAttempt(AiProvider.GEMINI, modelId, -1, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "unknown_host")
             GenerateAttempt(
                 succeeded = false,
                 httpCode = -1,
@@ -2352,6 +2578,7 @@ Rules:
             )
         } catch (io: IOException) {
             val detail = sanitizeUiErrorDetail(io.message.orEmpty(), apiKey)
+            logHttpAttempt(AiProvider.GEMINI, modelId, -1, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "io_error", errorDetail = detail)
             GenerateAttempt(
                 succeeded = false,
                 httpCode = -1,
@@ -2397,16 +2624,27 @@ Rules:
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
+        val startMs = System.nanoTime() / 1_000_000L
         return try {
             httpClient.newCall(request).execute().use { response ->
+                val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
                 val bodyString = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val parsed = parseApiError(bodyString, apiKey)
                     val retrySec = parseRetryAfterSec(response.header("Retry-After"))
+                    logHttpAttempt(
+                        provider = provider,
+                        modelId = modelId,
+                        httpCode = response.code,
+                        latencyMs = elapsedMs,
+                        errorCode = parsed.code,
+                        errorDetail = parsed.detail
+                    )
                     val friendly = when (response.code) {
                         400 -> parsed.detail?.let { "${provider.displayName} rejected request: $it" }
                             ?: "${provider.displayName} rejected the request. Check your prompt or API key."
-                        401, 403 -> "Invalid or unauthorized ${provider.displayName} API key. Check AI API Key Settings."
+                        401, 403 -> parsed.detail?.let { "Invalid or unauthorized ${provider.displayName} API key: $it" }
+                            ?: "Invalid or unauthorized ${provider.displayName} API key. Check AI API Key Settings."
                         404 -> parsed.detail?.let { "${provider.displayName} endpoint unavailable (HTTP 404): $it" }
                             ?: "${provider.displayName} endpoint unavailable (HTTP 404)."
                         429 -> format429Error(provider, parsed, retrySec)
@@ -2422,16 +2660,25 @@ Rules:
                     )
                 }
                 trackResponseUsage(provider, response.headers, bodyString)
-                val contentText = extractOpenAiContentText(bodyString)
-                    ?: return GenerateAttempt(false, 200, errorMessage = "${provider.displayName} returned an empty edit plan.")
                 val finishReason = runCatching {
                     jsonCodec.parseToJsonElement(bodyString).jsonObject["choices"]
                         ?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason")
                         ?.jsonPrimitive?.contentOrNull
                 }.getOrNull()
+                logHttpAttempt(
+                    provider = provider,
+                    modelId = modelId,
+                    httpCode = response.code,
+                    latencyMs = elapsedMs,
+                    finishReason = finishReason,
+                    usageSummary = extractTokenUsageSummary(bodyString)
+                )
+                val contentText = extractOpenAiContentText(bodyString)
+                    ?: return GenerateAttempt(false, 200, errorMessage = "${provider.displayName} returned an empty edit plan.", finishReason = finishReason)
                 GenerateAttempt(true, 200, candidateText = contentText, finishReason = finishReason)
             }
         } catch (_: SocketTimeoutException) {
+            logHttpAttempt(provider, modelId, 408, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "timeout")
             GenerateAttempt(
                 succeeded = false,
                 httpCode = 408,
@@ -2439,6 +2686,7 @@ Rules:
                 errorMessage = "${provider.displayName} timed out waiting for a response. Please check your connection and try again."
             )
         } catch (_: UnknownHostException) {
+            logHttpAttempt(provider, modelId, -1, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "unknown_host")
             GenerateAttempt(
                 succeeded = false,
                 httpCode = -1,
@@ -2446,6 +2694,7 @@ Rules:
             )
         } catch (io: IOException) {
             val detail = sanitizeUiErrorDetail(io.message.orEmpty(), apiKey)
+            logHttpAttempt(provider, modelId, -1, ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L), errorCode = "io_error", errorDetail = detail)
             GenerateAttempt(
                 succeeded = false,
                 httpCode = -1,
@@ -2534,14 +2783,26 @@ Rules:
         val stabilityBonus = if (!isPreviewOrExp) 2_500_000L else 0L
         val tierBonus = when {
             lower.contains("helium") && lower.contains("flash") -> 4_500L
-            lower.contains("flash-lite") -> 4_000L
-            lower.contains("flash") -> 3_500L
-            lower.contains("pro") -> 2_500L
+            lower.contains("pro") -> 4_000L
+            lower.contains("flash") && !lower.contains("flash-lite") -> 3_500L
+            lower.contains("flash-lite") -> 2_500L
             lower.contains("helium") -> 500L
             else -> 1_000L
         }
         val latestPenalty = if (lower.endsWith("-latest")) -200L else 0L
         return genScore + stabilityBonus + tierBonus + latestPenalty
+    }
+
+    private fun scoreGeminiAudioCandidate(modelId: String): Long {
+        val lower = modelId.lowercase(Locale.US)
+        val base = scoreGeminiCandidate(modelId)
+        val audioTierAdjust = when {
+            lower.contains("flash") && !lower.contains("flash-lite") -> 2_000L
+            lower.contains("pro") -> 0L
+            lower.contains("flash-lite") -> -1_000L
+            else -> 0L
+        }
+        return base + audioTierAdjust
     }
 
     internal fun selectBestAvailableModel(listModelsBody: String, exclude: Set<String> = emptySet()): String? =
@@ -2555,7 +2816,7 @@ Rules:
     )
 
     private val modelIdLeakRegex = Regex(
-        """\b(?:models/|@cf/|openai/|meta-llama/|qwen/|google/|anthropic/)?(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek|qwen|mixtral|gemma|mistral)[a-zA-Z0-9._:/-]*\b""",
+        """(?<![a-zA-Z0-9._/-])(?:(?:models/|@cf/|openai/|meta-llama/|qwen/|google/|anthropic/)[a-zA-Z0-9._:/-]+|(?:gemini|helium|gpt|o\d|claude|whisper|llama|opencode|deepseek|qwen|mixtral|gemma|mistral)-[a-zA-Z0-9._:-]+)(?![a-zA-Z0-9.-]*\.(?:ai|com|io|org|sh|dev|net)\b)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -2571,11 +2832,14 @@ Rules:
     internal fun parseApiError(responseBody: String, redactKey: String = ""): ParsedApiError {
         val root = runCatching { jsonCodec.parseToJsonElement(responseBody).jsonObject }.getOrNull()
         val errObj = root?.get("error") as? JsonObject
+        val cfFirstErr = (root?.get("errors") as? JsonArray)?.firstOrNull() as? JsonObject
         val rawMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
+            ?: cfFirstErr?.get("message")?.jsonPrimitive?.contentOrNull
             ?: (root?.get("error") as? JsonPrimitive)?.contentOrNull
             ?: root?.get("message")?.jsonPrimitive?.contentOrNull
         val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull
             ?: errObj?.get("status")?.jsonPrimitive?.contentOrNull
+            ?: cfFirstErr?.get("code")?.jsonPrimitive?.contentOrNull
             ?: root?.get("code")?.jsonPrimitive?.contentOrNull
         val type = errObj?.get("type")?.jsonPrimitive?.contentOrNull
             ?: root?.get("type")?.jsonPrimitive?.contentOrNull
@@ -2583,6 +2847,10 @@ Rules:
             sanitizeUiErrorDetail(it, redactKey)
         }
         val combined = listOfNotNull(code, type, rawMsg).joinToString(" ").lowercase(Locale.US)
+        val isPerMinuteLimit = combined.contains("per min") ||
+            combined.contains("perminute") ||
+            combined.contains("per_minute") ||
+            combined.contains("rpm")
         val isQuotaExhausted = combined.contains("insufficient_quota") ||
             combined.contains("billing_hard_limit") ||
             combined.contains("billing_not_active") ||
@@ -2590,7 +2858,7 @@ Rules:
             combined.contains("check your plan and billing") ||
             combined.contains("credit balance") ||
             combined.contains("spending limit") ||
-            (combined.contains("limit: 0") && !combined.contains("per min"))
+            (combined.contains("limit: 0") && !isPerMinuteLimit)
         return ParsedApiError(
             detail = sanitized,
             code = code,
@@ -2654,9 +2922,15 @@ Rules:
         manualText: String? = null,
         includeJsonResponseFormat: Boolean = true
     ): JsonObject {
-        val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
-            "Output ONLY raw JSON (no markdown fences). For modifying an existing edited timeline without wiping cuts, set \"mode\":\"patch\",\"clips\":[],\"operations\":[...]; for a brand-new cut from scratch set \"mode\":\"rebuild\",\"clips\":[...],\"operations\":[]:\n" +
-            """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+        val clipCount = analysis.clipDigests.size.coerceAtLeast(1)
+        val modeExample = if (clipCount > 1) {
+            "Output ONLY raw JSON (no markdown fences). MULTI-CLIP PROJECT ($clipCount clips): You MUST set \"mode\":\"patch\", \"clips\":[], and emit per-clip tool actions inside \"operations\":[...] referencing clipId/clipIndex (NEVER use \"mode\":\"rebuild\"):\n" +
+                """{"mode":"patch","clips":[],"captions":[],"operations":[{"op":"set_aspect_ratio","aspectRatio":"9:16"},{"op":"trim_clip","clipIndex":0,"trimStartSec":0.5,"trimEndSec":6.0},{"op":"set_transition","clipIndex":1,"transitionIn":"crossfade","transitionDurationSec":0.4},{"op":"apply_face_pan","clipIndex":0},{"op":"normalize_audio","clipId":"all","targetDbfs":-16.0}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.0,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+        } else {
+            "Output ONLY raw JSON (no markdown fences). For modifying an existing edited timeline without wiping cuts, set \"mode\":\"patch\",\"clips\":[],\"operations\":[...]; for a brand-new cut from scratch on a single raw clip set \"mode\":\"rebuild\",\"clips\":[...],\"operations\":[]:\n" +
+                """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+        }
+        val systemText = buildSystemPrompt(analysis.durationSec, manualText, clipCount) + "\n" + modeExample
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2688,9 +2962,15 @@ Rules:
         hasBackgroundMusic: Boolean,
         manualText: String? = null
     ): JsonObject {
-        val systemText = buildSystemPrompt(analysis.durationSec, manualText) + "\n" +
+        val clipCount = analysis.clipDigests.size.coerceAtLeast(1)
+        val modeExample = if (clipCount > 1) {
+            "Output ONLY raw JSON (no markdown fences). MULTI-CLIP PROJECT ($clipCount clips): You MUST set \"mode\":\"patch\", \"clips\":[], and emit per-clip tool actions inside \"operations\":[...] referencing clipId/clipIndex (NEVER use \"mode\":\"rebuild\"):\n" +
+                """{"mode":"patch","clips":[],"captions":[],"operations":[{"op":"set_aspect_ratio","aspectRatio":"9:16"},{"op":"trim_clip","clipIndex":0,"trimStartSec":0.5,"trimEndSec":6.0},{"op":"set_transition","clipIndex":1,"transitionIn":"crossfade","transitionDurationSec":0.4},{"op":"apply_face_pan","clipIndex":0},{"op":"normalize_audio","clipId":"all","targetDbfs":-16.0}],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.0,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+        } else {
             "Output ONLY raw JSON (no markdown fences) matching this exact structure (use \"mode\":\"patch\",\"clips\":[],\"operations\":[...] when tweaking an existing timeline):\n" +
-            """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+                """{"mode":"rebuild","clips":[{"startSec":0.0,"endSec":2.5,"cropCenterX":0.5,"speed":1.0,"startZoom":1.0,"endZoom":1.12,"fadeInSec":0.2,"fadeOutSec":0.0,"transitionIn":"crossfade","transitionDurationSec":0.4,"motionPreset":"punch_zoom","shakeIntensity":0.0}],"captions":[{"startSec":0.0,"endSec":2.0,"speaker":1,"text":"Real spoken words here","highlightWords":["Real"]}],"operations":[],"aspectRatio":"9:16","colorPreset":"teal_orange","brightness":0.02,"contrast":1.1,"saturation":1.12,"warmth":0.05,"voiceGain":1.05,"musicVolume":0.25,"captionAnimation":"pop","captionFont":"nunito_sans","targetDurationSec":null}"""
+        }
+        val systemText = buildSystemPrompt(analysis.durationSec, manualText, clipCount) + "\n" + modeExample
         val userText = buildUserPrompt(userPrompt, analysis, hasBackgroundMusic, includeSpeechTranscript = true)
 
         return buildJsonObject {
@@ -2904,7 +3184,13 @@ STRICT RULES:
         while (closeStack.isNotEmpty()) {
             sb.append(closeStack.removeLast())
         }
-        return sb.toString()
+        val repaired = sb.toString()
+        KrypticDiagnostics.log(
+            category = "ai_director",
+            action = "repair_truncated_json",
+            details = "rawLen=${raw.length}, repairedLen=${repaired.length}, unclosedInString=$inString"
+        )
+        return repaired
     }
 
     internal fun parseGeminiTranscriptJson(rawJson: String, videoDurationSec: Double): Pair<List<AiCaptionPlan>, Int>? = runCatching {
@@ -2941,9 +3227,10 @@ STRICT RULES:
         userPrompt: String,
         analysis: AiMediaAnalysis,
         hasBackgroundMusic: Boolean,
-        manualText: String? = null
+        manualText: String? = null,
+        modelId: String? = null
     ): JsonObject {
-        val systemText = buildSystemPrompt(analysis.durationSec, manualText)
+        val systemText = buildSystemPrompt(analysis.durationSec, manualText, analysis.clipDigests.size.coerceAtLeast(1))
         val hasAudioPart = !analysis.audioMp3Base64.isNullOrBlank()
         val userDataText = buildUserPrompt(
             userPrompt = userPrompt,
@@ -2951,6 +3238,9 @@ STRICT RULES:
             hasBackgroundMusic = hasBackgroundMusic,
             includeSpeechTranscript = !hasAudioPart
         )
+        val disableThinking = modelId != null &&
+            supportsThinkingBudgetConfig(modelId) &&
+            modelId.contains("flash", ignoreCase = true)
 
         return buildJsonObject {
             putJsonObject("systemInstruction") {
@@ -2977,18 +3267,29 @@ STRICT RULES:
             putJsonObject("generationConfig") {
                 put("temperature", 0.3)
                 put("maxOutputTokens", 8192)
+                if (disableThinking) {
+                    putJsonObject("thinkingConfig") {
+                        put("thinkingBudget", 0)
+                    }
+                }
                 put("responseMimeType", "application/json")
                 put("responseSchema", buildResponseSchema())
             }
         }
     }
 
-    private fun buildSystemPrompt(durationSec: Double, manualText: String?): String = buildString {
+    private fun buildSystemPrompt(durationSec: Double, manualText: String?, clipCount: Int = 1): String = buildString {
         appendLine((manualText?.takeIf { it.isNotBlank() } ?: FALLBACK_EDITOR_MANUAL))
         appendLine()
-        appendLine(
-            "SOURCE DURATION BOUNDARY: Keep all clip AND caption startSec/endSec timestamps strictly in ORIGINAL SOURCE SECONDS within [0.0, ${fmt2(durationSec)}], with cohesive clips >= 2.0s when source duration permits. When modifying a multi-clip timeline in \"mode\":\"patch\", reference clipId/clipIndex and timelineSec directly without rebuilding."
-        )
+        if (clipCount > 1) {
+            appendLine(
+                "MULTI-CLIP SAFETY RULE ($clipCount clips on timeline): You MUST ALWAYS return \"mode\":\"patch\" with \"clips\":[] and emit per-clip operations inside \"operations\":[] referencing clipId/clipIndex. NEVER return \"mode\":\"rebuild\" — it would discard existing clips. Use each clip's own silenceRanges, speechRanges, beatTimestampsSec, face data, and cached subtitles from PROJECT MEDIA DIGEST (source seconds for trim_clip; timeline seconds for split_clip/place_broll)."
+            )
+        } else {
+            appendLine(
+                "SOURCE DURATION BOUNDARY: Keep all clip AND caption startSec/endSec timestamps strictly in ORIGINAL SOURCE SECONDS within [0.0, ${fmt2(durationSec)}], with cohesive clips >= 2.0s when source duration permits. When modifying a multi-clip timeline in \"mode\":\"patch\", reference clipId/clipIndex and timelineSec directly without rebuilding."
+            )
+        }
     }
 
     private fun formatFacesTimeline(analysis: AiMediaAnalysis): String =
@@ -3006,7 +3307,13 @@ STRICT RULES:
         baseProject: EditorProject?,
         safeZonePreset: SafeZonePreset
     ): String? {
-        if (baseProject == null || plan.operations.isEmpty()) return null
+        if (baseProject == null) return null
+        if (baseProject.clips.size > 1 &&
+            (plan.mode.equals("rebuild", ignoreCase = true) || (plan.clips.isNotEmpty() && plan.operations.isEmpty()))
+        ) {
+            return "MULTI-CLIP REPAIR REQUIRED: This project has ${baseProject.clips.size} clips. You returned mode=\"${plan.mode}\" which would wipe existing clips. Output ONLY \"mode\":\"patch\" with \"clips\":[] and put per-clip actions (trim_clip, split_clip, place_broll, set_transition, apply_face_pan, set_color, normalize_audio, close_gaps, etc.) inside \"operations\":[] referencing clipId/clipIndex."
+        }
+        if (plan.operations.isEmpty()) return null
         if (!plan.mode.equals("patch", ignoreCase = true) && plan.clips.isNotEmpty()) return null
         val validation = AiPlanValidator.validate(baseProject, plan.operations, safeZonePreset)
         return AiPlanValidator.formatIssuesForRepairPrompt(validation.issues).takeIf { it.isNotBlank() }
@@ -3018,15 +3325,29 @@ STRICT RULES:
         baseProject: EditorProject,
         safeZonePreset: SafeZonePreset
     ): AiEditPlan {
+        if (baseProject.clips.size > 1) {
+            val origIsRebuild = original.mode.equals("rebuild", ignoreCase = true) ||
+                (original.clips.isNotEmpty() && original.operations.isEmpty())
+            val repIsPatch = repaired.mode.equals("patch", ignoreCase = true) && repaired.operations.isNotEmpty()
+            if (origIsRebuild && repIsPatch) {
+                val repVal = AiPlanValidator.validate(baseProject, repaired.operations, safeZonePreset)
+                if (repVal.validOps.isNotEmpty()) {
+                    KrypticDiagnostics.log("ai_director", "repair_winner", "winner=repaired, reason=multi_clip_patch_recovered")
+                    return repaired
+                }
+            }
+        }
         val origVal = AiPlanValidator.validate(baseProject, original.operations, safeZonePreset)
         val repVal = AiPlanValidator.validate(baseProject, repaired.operations, safeZonePreset)
         val origErrors = origVal.issues.count { it.wasSkipped }
         val repErrors = repVal.issues.count { it.wasSkipped }
-        return if (repVal.validOps.isNotEmpty() && (repErrors < origErrors || origVal.validOps.isEmpty())) {
-            repaired
-        } else {
-            original
-        }
+        val pickRepaired = repVal.validOps.isNotEmpty() && (repErrors < origErrors || origVal.validOps.isEmpty())
+        KrypticDiagnostics.log(
+            category = "ai_director",
+            action = "repair_winner",
+            details = "winner=${if (pickRepaired) "repaired" else "original"}, origValid=${origVal.validOps.size}, origErr=$origErrors, repValid=${repVal.validOps.size}, repErr=$repErrors"
+        )
+        return if (pickRepaired) repaired else original
     }
 
     internal fun buildUserPrompt(
@@ -3071,16 +3392,59 @@ STRICT RULES:
                 }
                 appendLine("HIGH-RES SPEECH WINDOWS (sec — anchor caption onset/offset cleanly to these active voice windows): [$fineJson]")
             }
+            val snapshot = analysis.timelineSnapshotSummary?.trim().orEmpty()
+            val hasJsonSnapshot = snapshot.startsWith("{")
             if (analysis.clipDigests.isNotEmpty()) {
                 appendLine()
-                appendLine("PROJECT MEDIA DIGEST (all clips scanned):")
-                analysis.clipDigests.take(30).forEachIndexed { idx, d ->
-                    val role = if (d.isDialogueClip) "DIALOGUE" else "B-ROLL/AMBIENT"
-                    val rms = d.rmsDbfs?.let { "${fmt2(it)}dBFS" } ?: "n/a"
-                    val sp = d.firstSpeechSec?.let { "firstSpeech=${fmt2(it)}s" } ?: "noSpeech"
-                    val snip = d.transcriptSnippet.takeIf { it.isNotBlank() }?.let { " | \"\"\"${it.take(120)}\"\"\"" }.orEmpty()
-                    val visual = d.shotSummary.takeIf { it.isNotBlank() }?.let { " | visual=[$it]" }.orEmpty()
-                    appendLine("  [$idx] id=${d.clipId} | ${d.displayName} | ${role} | dur=${fmt2(d.durationSec)}s | rms=$rms | $sp | faces=${d.faceCount} (x=${fmt2(d.primaryFaceX.toDouble())},y=${fmt2(d.primaryFaceY.toDouble())})$visual$snip")
+                if (hasJsonSnapshot) {
+                    // Delta-only per-clip signals (assets/clips/tracks already live inside TIMELINE_JSON)
+                    appendLine("PER-CLIP SIGNALS (source sec):")
+                    analysis.clipDigests.take(30).forEach { d ->
+                        val parts = mutableListOf<String>()
+                        d.silenceRanges.take(10).takeIf { it.isNotEmpty() }?.let { list ->
+                            parts += "sil=[${list.joinToString(",") { "${fmt2(it.startSec)}-${fmt2(it.endSec)}" }}]"
+                        }
+                        d.speechRanges.take(10).takeIf { it.isNotEmpty() }?.let { list ->
+                            parts += "sp=[${list.joinToString(",") { "${fmt2(it.startSec)}-${fmt2(it.endSec)}" }}]"
+                        }
+                        d.beatTimestampsSec.take(12).takeIf { it.isNotEmpty() }?.let { list ->
+                            parts += "beats=[${list.joinToString(",") { fmt2(it) }}]"
+                        }
+                        if (d.faceCount > 0) {
+                            parts += "faces=${d.faceCount}@(${fmt2(d.primaryFaceX.toDouble())},${fmt2(d.primaryFaceY.toDouble())})"
+                        }
+                        if (d.shotSummary.isNotBlank()) parts += "vis=${d.shotSummary.take(40)}"
+                        if (parts.isNotEmpty()) {
+                            appendLine("${d.clipId}: ${parts.joinToString(" ")}")
+                        }
+                    }
+                } else {
+                    appendLine("PROJECT MEDIA DIGEST (all clips scanned — timestamps inside silences/speech/beats/subtitles are per-clip SOURCE seconds):")
+                    analysis.clipDigests.take(30).forEachIndexed { idx, d ->
+                        val role = if (d.isDialogueClip) "DIALOGUE" else "B-ROLL/AMBIENT"
+                        val rms = d.rmsDbfs?.let { "${fmt2(it)}dBFS" } ?: "n/a"
+                        val sp = d.firstSpeechSec?.let { "firstSpeech=${fmt2(it)}s" } ?: "noSpeech"
+                        val visual = d.shotSummary.takeIf { it.isNotBlank() }?.let { " | visual=[$it]" }.orEmpty()
+                        val trimTag = if (d.trimEndSec > d.trimStartSec) " | srcTrim=[${fmt2(d.trimStartSec)},${fmt2(d.trimEndSec)}]" else ""
+                        val silTag = d.silenceRanges.take(12).takeIf { it.isNotEmpty() }?.let { list ->
+                            " | silences=[${list.joinToString(", ") { "[${fmt2(it.startSec)},${fmt2(it.endSec)}]" }}]"
+                        }.orEmpty()
+                        val speechTag = d.speechRanges.take(12).takeIf { it.isNotEmpty() }?.let { list ->
+                            " | speech=[${list.joinToString(", ") { "[${fmt2(it.startSec)},${fmt2(it.endSec)}]" }}]"
+                        }.orEmpty()
+                        val beatTag = d.beatTimestampsSec.take(12).takeIf { it.isNotEmpty() }?.let { list ->
+                            " | beats=[${list.joinToString(", ") { fmt2(it) }}]"
+                        }.orEmpty()
+                        appendLine("  [$idx] id=${d.clipId} | ${d.displayName} | $role | tl=[${fmt2(d.timelineStartSec)}-${fmt2(d.timelineEndSec)}s] | dur=${fmt2(d.durationSec)}s$trimTag | rms=$rms | $sp | faces=${d.faceCount} (x=${fmt2(d.primaryFaceX.toDouble())},y=${fmt2(d.primaryFaceY.toDouble())})$visual$silTag$speechTag$beatTag")
+                        if (d.subtitleCues.isNotEmpty()) {
+                            val cuesLine = d.subtitleCues.take(10).joinToString(" | ") { c ->
+                                "${fmt2(c.startSec)}-${fmt2(c.endSec)}s: ${c.text.replace('\n', ' ').take(48)}"
+                            }
+                            appendLine("      cues: \"\"\"$cuesLine\"\"\"")
+                        } else if (d.transcriptSnippet.isNotBlank()) {
+                            appendLine("      snippet: \"\"\"${d.transcriptSnippet.take(120)}\"\"\"")
+                        }
+                    }
                 }
             }
             if (analysis.copilotHistory.isNotEmpty()) {
@@ -3090,11 +3454,17 @@ STRICT RULES:
                     appendLine("  Turn ${idx + 1}: ${entry.trim().take(240)}")
                 }
             }
-            analysis.timelineSnapshotSummary?.takeIf { it.isNotBlank() }?.let { snapshot ->
+            if (snapshot.isNotEmpty()) {
                 appendLine()
-                appendLine(snapshot)
-                if (analysis.isTimelineEdited) {
-                    appendLine("TIMELINE MODE HINT: This project already has cuts/layers. Unless the user explicitly asks to start over from scratch, prefer \"mode\":\"patch\" with \"clips\":[] and targeted actions in \"operations\":[]!")
+                if (hasJsonSnapshot) {
+                    appendLine("TIMELINE_JSON:$snapshot")
+                } else {
+                    appendLine(snapshot)
+                }
+                if (analysis.clipDigests.size > 1) {
+                    appendLine("MULTI-CLIP TIMELINE RULE (${analysis.clipDigests.size} clips): You MUST return \"mode\":\"patch\" with \"clips\":[] and emit per-clip actions inside \"operations\":[] using stable clipId/audioId/textId/assetId (or tempId for newly split/created clips). NEVER return \"mode\":\"rebuild\" — rebuilding would delete existing clips.")
+                } else if (analysis.isTimelineEdited) {
+                    appendLine("TIMELINE MODE HINT: This project already has cuts/layers. Unless the user explicitly asks to start over from scratch, prefer \"mode\":\"patch\" with \"clips\":[] and targeted actions in \"operations\":[] using stable IDs!")
                 }
             }
             if (!analysis.audioMp3Base64.isNullOrBlank()) {
@@ -3102,7 +3472,10 @@ STRICT RULES:
                     "ATTACHED AUDIO: Timestamp-normalized 16kHz mono MP3 audio of this video is attached. Listen carefully, transcribe EVERY spoken word verbatim (even during rapid speech) into 2-4 word captions[] with \"speaker\": 1/2... aligned strictly to word onset/offset. If no speech is audible, return captions: []."
                 )
             } else if (includeSpeechTranscript) {
-                val transcript = analysis.spokenTranscript?.trim().orEmpty()
+                val rawTranscript = analysis.spokenTranscript?.trim().orEmpty()
+                val transcript = if (rawTranscript.isNotEmpty()) {
+                    AiTimelineInspector.buildCompactTranscriptFromText(rawTranscript, maxTokenBudget = 1500)
+                } else ""
                 if (transcript.isNotEmpty()) {
                     val header = if (analysis.usedCachedSrt) {
                         "CACHED SRT TRANSCRIPT (reference ONLY — subtitles are ALREADY saved on the timeline! Return \"captions\": [] unless specifically asked to rewrite/clear captions; do NOT echo all cues back):"
@@ -3369,12 +3742,13 @@ STRICT RULES:
         val candidates = root["candidates"]?.jsonArray ?: return@runCatching null
         val first = candidates.firstOrNull()?.jsonObject ?: return@runCatching null
         val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return@runCatching null
-        val raw = parts.firstNotNullOfOrNull { elem ->
+        val nonThoughtParts = parts.mapNotNull { elem ->
             val obj = elem.jsonObject
             val isThought = obj["thought"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
             if (isThought) null else obj["text"]?.jsonPrimitive?.contentOrNull
-        } ?: parts.firstNotNullOfOrNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
-            ?: return@runCatching null
+        }
+        val raw = nonThoughtParts.joinToString("")
+        if (raw.isBlank()) return@runCatching null
         raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
             .takeIf { it.isNotEmpty() }
     }.getOrNull()
@@ -3394,15 +3768,22 @@ STRICT RULES:
     internal fun extractClaudeContentText(responseBody: String): String? = runCatching {
         val root = jsonCodec.parseToJsonElement(responseBody).jsonObject
         val content = root["content"]?.jsonArray ?: return@runCatching null
-        val raw = content.firstNotNullOfOrNull { elem ->
+        val raw = content.mapNotNull { elem ->
             val obj = elem.jsonObject
-            if (obj["type"]?.jsonPrimitive?.contentOrNull == "text" || obj.containsKey("text")) {
+            val type = obj["type"]?.jsonPrimitive?.contentOrNull
+            if (type == "thinking" || type == "redacted_thinking") {
+                null
+            } else if (type == "text" || obj.containsKey("text")) {
                 obj["text"]?.jsonPrimitive?.contentOrNull
             } else null
-        } ?: return@runCatching null
+        }.joinToString("")
+        if (raw.isBlank()) return@runCatching null
         raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
             .takeIf { it.isNotEmpty() }
     }.getOrNull()
+
+    private fun Double.coerceInFinite(min: Double, max: Double, fallback: Double = min): Double =
+        if (isFinite()) coerceIn(min, max) else fallback
 
     fun parseAndSanitizePlan(
         rawPlanJson: String,
@@ -3426,6 +3807,7 @@ STRICT RULES:
             .takeIf { it in setOf("auto", "patch", "rebuild") } ?: "auto"
         val sanitizedOps = decoded.operations
             .filter { it.op.isNotBlank() }
+            .map { it.sanitizeNonFinite() }
             .take(80)
         val preferPatch = sanitizedMode == "patch" || (sanitizedMode == "auto" && sanitizedOps.isNotEmpty() && decoded.clips.isEmpty())
 
@@ -3434,25 +3816,27 @@ STRICT RULES:
         } else {
             decoded.clips
                 .mapNotNull { clip ->
+                    if (!clip.startSec.isFinite() || !clip.endSec.isFinite()) return@mapNotNull null
                     if (clip.endSec <= clip.startSec) return@mapNotNull null
-                    val start = clip.startSec.coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
-                    val end = clip.endSec.coerceIn(start + 0.25, safeDur)
+                    val start = clip.startSec.coerceInFinite(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
+                    val end = clip.endSec.coerceInFinite(start + 0.25, safeDur)
                     if (end - start < 0.25) return@mapNotNull null
-                    val speed = round2(clip.speed.coerceIn(0.5, 2.0))
+                    val speed = round2(clip.speed.coerceInFinite(0.5, 2.0, fallback = 1.0))
                     val maxEffSec = ((end - start) / speed).coerceAtLeast(0.25)
                     val maxFadeSec = maxEffSec * 0.45
                     val sanitizedTransition = clip.transitionIn.trim().lowercase(Locale.US)
                         .takeIf { it in validTransitions } ?: "none"
                     val sanitizedTransitionDur = if (sanitizedTransition == "none") 0.0
-                    else round2(clip.transitionDurationSec.coerceIn(0.15, minOf(1.5, maxEffSec * 0.4)))
+                    else round2(clip.transitionDurationSec.coerceInFinite(0.15, minOf(1.5, maxEffSec * 0.4), fallback = 0.25))
                     val sanitizedMotion = clip.motionPreset.trim().lowercase(Locale.US)
                         .takeIf { it in validMotionPresets } ?: "none"
                     val sanitizedShake = if (sanitizedMotion == "impact_shake") {
-                        round2(clip.shakeIntensity.takeIf { it > 0.0 }?.coerceIn(0.0, 1.0) ?: 0.55)
+                        round2(clip.shakeIntensity.takeIf { it.isFinite() && it > 0.0 }?.coerceIn(0.0, 1.0) ?: 0.55)
                     } else {
-                        round2(clip.shakeIntensity.coerceIn(0.0, 1.0))
+                        round2(clip.shakeIntensity.coerceInFinite(0.0, 1.0, fallback = 0.0))
                     }
                     val sanitizedKeyframes = clip.keyframes.mapNotNull { kf ->
+                        if (!kf.timeOffsetSec.isFinite() || !kf.value.isFinite()) return@mapNotNull null
                         val animProp = AnimatableProperty.fromId(kf.property.trim())
                             ?: return@mapNotNull null
                         val clampedVal = animProp.clamp(kf.value.toFloat()).toDouble()
@@ -3461,7 +3845,7 @@ STRICT RULES:
                             ?: "ease_in_out"
                         AiKeyframePlan(
                             property = animProp.id,
-                            timeOffsetSec = round2(kf.timeOffsetSec.coerceIn(0.0, maxEffSec)),
+                            timeOffsetSec = round2(kf.timeOffsetSec.coerceInFinite(0.0, maxEffSec)),
                             value = round2(clampedVal),
                             easing = easingKey
                         )
@@ -3469,12 +3853,12 @@ STRICT RULES:
                     AiClipPlan(
                         startSec = round2(start),
                         endSec = round2(end),
-                        cropCenterX = round2(clip.cropCenterX.coerceIn(0.0, 1.0)),
+                        cropCenterX = round2(clip.cropCenterX.coerceInFinite(0.0, 1.0, fallback = 0.5)),
                         speed = speed,
-                        startZoom = round2(clip.startZoom.coerceIn(1.0, 1.3)),
-                        endZoom = round2(clip.endZoom.coerceIn(1.0, 1.3)),
-                        fadeInSec = round2(clip.fadeInSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
-                        fadeOutSec = round2(clip.fadeOutSec.coerceIn(0.0, minOf(1.0, maxFadeSec))),
+                        startZoom = round2(clip.startZoom.coerceInFinite(1.0, 1.3, fallback = 1.0)),
+                        endZoom = round2(clip.endZoom.coerceInFinite(1.0, 1.3, fallback = 1.0)),
+                        fadeInSec = round2(clip.fadeInSec.coerceInFinite(0.0, minOf(1.0, maxFadeSec), fallback = 0.0)),
+                        fadeOutSec = round2(clip.fadeOutSec.coerceInFinite(0.0, minOf(1.0, maxFadeSec), fallback = 0.0)),
                         transitionIn = sanitizedTransition,
                         transitionDurationSec = sanitizedTransitionDur,
                         motionPreset = sanitizedMotion,
@@ -3502,12 +3886,13 @@ STRICT RULES:
         } else {
             decoded.captions
                 .mapNotNull { cap ->
+                    if (!cap.startSec.isFinite() || !cap.endSec.isFinite()) return@mapNotNull null
                     val (parsedSpeaker, cleanText) = SrtParser.extractSpeakerAndCleanText(
                         cap.text.replace('\r', ' ').replace('\n', ' ').trim()
                     )
                     if (cleanText.isEmpty()) return@mapNotNull null
-                    val start = cap.startSec.coerceIn(0.0, (safeDur - 0.12).coerceAtLeast(0.0))
-                    val end = cap.endSec.coerceIn(start + 0.12, safeDur)
+                    val start = cap.startSec.coerceInFinite(0.0, (safeDur - 0.12).coerceAtLeast(0.0))
+                    val end = cap.endSec.coerceInFinite(start + 0.12, safeDur)
                     if (end <= start) return@mapNotNull null
                     val resolvedSpeaker = if (cap.speaker > 1) cap.speaker.coerceIn(1, 6) else parsedSpeaker
                     val cleanHighlights = cap.highlightWords
@@ -3529,18 +3914,18 @@ STRICT RULES:
         val aspect = decoded.aspectRatio.trim().takeIf { it in validAspectRatios } ?: "9:16"
         val preset = decoded.colorPreset.trim().lowercase(Locale.US)
             .takeIf { it in validColorPresets } ?: "none"
-        val brightness = round2(decoded.brightness.coerceIn(-0.2, 0.2))
-        val contrast = round2(decoded.contrast.coerceIn(0.8, 1.3))
-        val saturation = round2(decoded.saturation.coerceIn(0.0, 1.5))
-        val warmth = round2(decoded.warmth.coerceIn(-0.3, 0.3))
-        val tint = round2(decoded.tint.coerceIn(-1.0, 1.0))
-        val highlights = round2(decoded.highlights.coerceIn(-1.0, 1.0))
-        val shadows = round2(decoded.shadows.coerceIn(-1.0, 1.0))
-        val sharpen = round2(decoded.sharpen.coerceIn(0.0, 1.0))
-        val vignette = round2(decoded.vignette.coerceIn(0.0, 1.0))
-        val voiceGain = round2(decoded.voiceGain.coerceIn(0.5, 1.5))
+        val brightness = round2(decoded.brightness.coerceInFinite(-0.2, 0.2, fallback = 0.0))
+        val contrast = round2(decoded.contrast.coerceInFinite(0.8, 1.3, fallback = 1.0))
+        val saturation = round2(decoded.saturation.coerceInFinite(0.0, 1.5, fallback = 1.0))
+        val warmth = round2(decoded.warmth.coerceInFinite(-0.3, 0.3, fallback = 0.0))
+        val tint = round2(decoded.tint.coerceInFinite(-1.0, 1.0, fallback = 0.0))
+        val highlights = round2(decoded.highlights.coerceInFinite(-1.0, 1.0, fallback = 0.0))
+        val shadows = round2(decoded.shadows.coerceInFinite(-1.0, 1.0, fallback = 0.0))
+        val sharpen = round2(decoded.sharpen.coerceInFinite(0.0, 1.0, fallback = 0.0))
+        val vignette = round2(decoded.vignette.coerceInFinite(0.0, 1.0, fallback = 0.0))
+        val voiceGain = round2(decoded.voiceGain.coerceInFinite(0.5, 1.5, fallback = 1.0))
         val musicVol = if (hasBackgroundMusic) {
-            round2(decoded.musicVolume.coerceIn(0.0, 0.5))
+            round2(decoded.musicVolume.coerceInFinite(0.0, 0.5, fallback = 0.2))
         } else {
             0.0
         }
@@ -3733,15 +4118,23 @@ STRICT RULES:
     internal fun buildDiarizationUserPrompt(
         cues: List<AiCaptionPlan>,
         analysis: AiMediaAnalysis,
-        indexOffset: Int = 0
+        indexOffset: Int = 0,
+        previousEndSec: Double = 0.0,
+        previousSpeakerContext: List<Pair<Int, AiCaptionPlan>> = emptyList()
     ): String = buildString {
         appendLine("SOURCE: duration=${fmt2(analysis.durationSec)}s, detectedFacesMax=${analysis.faceSamples.maxOfOrNull { it.faces.size } ?: 1}")
         val facesTimeline = formatFacesTimeline(analysis).take(600)
         if (facesTimeline.isNotBlank()) {
             appendLine("FACES TIMELINE: [$facesTimeline]")
         }
+        if (previousSpeakerContext.isNotEmpty()) {
+            appendLine("PREVIOUS CHUNK SPEAKER CONTEXT (keep these exact speaker IDs consistent):")
+            previousSpeakerContext.forEach { (prevIdx, prevCue) ->
+                appendLine("$prevIdx | ${fmt2(prevCue.startSec)}-${fmt2(prevCue.endSec)} | S${prevCue.speaker.coerceIn(1, 6)} | ${prevCue.text}")
+            }
+        }
         appendLine("CUES (index | start-end | gapBefore | text):")
-        var prevEnd = 0.0
+        var prevEnd = previousEndSec
         cues.forEachIndexed { localIdx, cue ->
             val gap = (cue.startSec - prevEnd).coerceAtLeast(0.0)
             val gapFlag = if (gap >= 0.40) "PAUSE ${fmt2(gap)}s" else "${fmt2(gap)}s"
@@ -3834,8 +4227,17 @@ STRICT RULES:
         val chunks = cues.chunked(120)
         val merged = mutableListOf<AiCaptionPlan>()
         var offset = 0
+        var lastChunkEndSec = 0.0
+        var prevSpeakerContext: List<Pair<Int, AiCaptionPlan>> = emptyList()
+        var failedChunks = 0
         for (chunk in chunks) {
-            val userText = buildDiarizationUserPrompt(chunk, analysis, indexOffset = offset)
+            val userText = buildDiarizationUserPrompt(
+                cues = chunk,
+                analysis = analysis,
+                indexOffset = offset,
+                previousEndSec = lastChunkEndSec,
+                previousSpeakerContext = prevSpeakerContext
+            )
             var chunkResult: List<AiCaptionPlan>? = null
             for (candidateModel in candidates.take(4)) {
                 chunkResult = executeDiarizationRequest(
@@ -3862,14 +4264,23 @@ STRICT RULES:
                 if (chunkResult != null) break
                 delay(350L)
             }
-            if (chunkResult == null) {
-                merged.addAll(chunk)
-            } else {
-                merged.addAll(chunkResult)
+            if (chunkResult == null) failedChunks++
+            val resolvedChunk = chunkResult ?: chunk
+            merged.addAll(resolvedChunk)
+            lastChunkEndSec = resolvedChunk.lastOrNull()?.endSec ?: lastChunkEndSec
+            val tailStart = (resolvedChunk.size - 4).coerceAtLeast(0)
+            prevSpeakerContext = (tailStart until resolvedChunk.size).map { localIdx ->
+                (offset + localIdx) to resolvedChunk[localIdx]
             }
             offset += chunk.size
         }
-        return merged.takeIf { it.map { c -> c.speaker }.distinct().size > 1 }
+        val speakersDetected = merged.map { c -> c.speaker }.distinct().size
+        KrypticDiagnostics.log(
+            category = "ai_director",
+            action = "diarization_complete",
+            details = "provider=${provider.id}, chunks=${chunks.size}, failedChunks=$failedChunks, speakers=$speakersDetected, cues=${cues.size}"
+        )
+        return merged.takeIf { speakersDetected > 1 }
     }
 
     private fun executeDiarizationRequest(
@@ -3907,7 +4318,7 @@ STRICT RULES:
             .header("Content-Type", "application/json")
             .header("Authorization", "Bearer $apiKey")
             .apply {
-                if (provider == AiProvider.OPENROUTER) {
+                if (provider == AiProvider.OPENROUTER || provider == AiProvider.REQUESTY) {
                     header("HTTP-Referer", "https://krypticeditor.app")
                     header("X-Title", "Kryptic Editor")
                 }
@@ -3915,14 +4326,38 @@ STRICT RULES:
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
+        val startMs = System.nanoTime() / 1_000_000L
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
+                val elapsedMs = ((System.nanoTime() / 1_000_000L) - startMs).coerceAtLeast(0L)
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) return@use null
+                if (!resp.isSuccessful) {
+                    val parsed = parseApiError(body, apiKey)
+                    logHttpAttempt(
+                        provider = provider,
+                        modelId = candidateModel,
+                        httpCode = resp.code,
+                        latencyMs = elapsedMs,
+                        errorCode = parsed.code,
+                        errorDetail = parsed.detail,
+                        tag = "diarization_http"
+                    )
+                    return@use null
+                }
                 trackResponseUsage(provider, resp.headers, body)
+                logHttpAttempt(
+                    provider = provider,
+                    modelId = candidateModel,
+                    httpCode = resp.code,
+                    latencyMs = elapsedMs,
+                    usageSummary = extractTokenUsageSummary(body),
+                    tag = "diarization_http"
+                )
                 val content = extractOpenAiContentText(body) ?: return@use null
                 parseSpeakerAssignmentsJson(content, cues, indexOffset = indexOffset)
             }
+        }.onFailure { err ->
+            KrypticDiagnostics.logError("ai_director", "diarization_http_err", err, "provider=${provider.id}, model=$candidateModel")
         }.getOrNull()
     }
 
@@ -3935,17 +4370,34 @@ STRICT RULES:
         cues: List<AiCaptionPlan>,
         analysis: AiMediaAnalysis
     ): List<AiCaptionPlan> {
-        if (cues.size < 2 || analysis.faceSamples.size < 2) return cues
-        val singleFaceSamples = analysis.faceSamples.filter { it.faces.size <= 1 }
-        if (singleFaceSamples.size < 2) return cues
+        if (cues.size < 2 || analysis.faceSamples.size < 4) return cues
+        val singleFaceSamples = analysis.faceSamples
+            .filter { it.faces.size == 1 }
+            .sortedBy { it.timeSec }
+        if (singleFaceSamples.size < 4) return cues
 
         val xs = singleFaceSamples.map { it.centerX }
         val minX = xs.minOrNull() ?: return cues
         val maxX = xs.maxOrNull() ?: return cues
-        // Only trigger when the camera clearly switches between left and right subjects
+        // Only trigger when the camera clearly cuts between left and right subjects
         if (maxX - minX < 0.24f) return cues
 
+        // Guard against a single subject walking smoothly across the frame:
+        // require at least one sharp camera-cut jump (>= 0.24 horizontal shift within <= 1.2s).
+        val hasAbruptCut = (1 until singleFaceSamples.size).any { i ->
+            val prev = singleFaceSamples[i - 1]
+            val cur = singleFaceSamples[i]
+            val dt = cur.timeSec - prev.timeSec
+            val dx = kotlin.math.abs(cur.centerX - prev.centerX)
+            dt <= 1.2 && dx >= 0.24f
+        }
+        if (!hasAbruptCut) return cues
+
         val midpoint = (minX + maxX) / 2f
+        val leftCount = singleFaceSamples.count { it.centerX < midpoint }
+        val rightCount = singleFaceSamples.size - leftCount
+        if (leftCount < 2 || rightCount < 2) return cues
+
         val firstCueX = nearestFaceX(singleFaceSamples, (cues.first().startSec + cues.first().endSec) / 2.0)
         val firstSideIsLeft = firstCueX < midpoint
 

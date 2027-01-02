@@ -29,7 +29,8 @@ data class CachedMediaFeatures(
     val faceSamples: List<FaceSample> = emptyList(),
     val rmsDbfs: Double? = null,
     val isNonDialogue: Boolean? = null,
-    val shotSummary: String? = null
+    val shotSummary: String? = null,
+    val audioStartOffsetSec: Double = 0.0
 )
 
 data class CachedTranscriptData(
@@ -197,7 +198,12 @@ object AiTranscriptCache {
             faceSamples = analysis.faceSamples,
             rmsDbfs = rmsDbfs ?: existing?.rmsDbfs,
             isNonDialogue = isNonDialogue ?: existing?.isNonDialogue,
-            shotSummary = shotSummary ?: existing?.shotSummary
+            shotSummary = shotSummary ?: existing?.shotSummary,
+            audioStartOffsetSec = if (kotlin.math.abs(analysis.audioStartOffsetSec) > 0.001) {
+                analysis.audioStartOffsetSec
+            } else {
+                existing?.audioStartOffsetSec ?: 0.0
+            }
         )
         runCatching {
             featuresFileFor(context, signature).writeText(

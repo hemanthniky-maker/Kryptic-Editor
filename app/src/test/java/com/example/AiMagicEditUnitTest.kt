@@ -326,10 +326,10 @@ class AiMagicEditUnitTest {
               ]
             }
         """.trimIndent()
-        assertEquals("gemini-3.1-flash-lite", AiDirectorService.selectBestAvailableModel(listModels))
+        assertEquals("gemini-3.1-pro", AiDirectorService.selectBestAvailableModel(listModels))
         assertEquals(
-            "gemini-3.1-pro",
-            AiDirectorService.selectBestAvailableModel(listModels, exclude = setOf("gemini-3.1-flash-lite"))
+            "gemini-3.1-flash-lite",
+            AiDirectorService.selectBestAvailableModel(listModels, exclude = setOf("gemini-3.1-pro"))
         )
 
         val errBody = """{ "error": { "code": 404, "message": "Model not found for key SECRET123" } }"""
@@ -1218,13 +1218,13 @@ class AiMagicEditUnitTest {
         val addedTitle = exec.project.textOverlays.first { !it.isSubtitle }
         assertEquals("bungee", addedTitle.fontKey)
         assertEquals(TextAnimationStyle.POP, addedTitle.animationStyle)
-        // Clamped inside REELS safe zone (<= 0.72f instead of 0.95f)
-        assertTrue(addedTitle.normalizedY <= 0.72f)
+        // Clamped inside REELS safe zone (<= 0.76f from SafeZoneGeometry bottomFrac=0.24f)
+        assertTrue(addedTitle.normalizedY <= 0.76f)
 
         val styledSub = exec.project.textOverlays.first { it.isSubtitle }
         assertEquals("archivo_black", styledSub.fontKey)
         assertEquals(TextAnimationStyle.SLIDE_UP, styledSub.animationStyle)
-        assertTrue(styledSub.normalizedY <= 0.72f)
+        assertTrue(styledSub.normalizedY <= 0.76f)
 
         // Check aligned AI JSON parsing for patch mode + newly aligned enums/fonts
         val patchJson = """

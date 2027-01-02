@@ -29,10 +29,30 @@ object AiTimelineBuilder {
     const val MERGE_GAP_SEC = 0.35
     const val MIN_AUDIO_CUT_FADE_MS = 80L
 
+    val KNOWN_MOTION_PRESETS: Set<String> = setOf(
+        "none", "ken_burns", "punch_zoom", "whip_zoom", "impact_shake"
+    )
+
+    val KNOWN_COLOR_PRESETS: Set<String> = setOf(
+        "none", "original", "warm_vintage", "teal_orange", "bw_contrast",
+        "crisp", "noir", "amber", "slate", "vivid", "film"
+    )
+
+    fun isKnownMotionPreset(raw: String?): Boolean {
+        val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return cleaned.isNotEmpty() && cleaned in KNOWN_MOTION_PRESETS
+    }
+
+    fun isKnownColorPreset(raw: String?): Boolean {
+        val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return cleaned.isNotEmpty() && cleaned in KNOWN_COLOR_PRESETS
+    }
+
     /**
      * Applies optional beat snapping, adds 0.15s natural breath padding to cut edges
      * (clamped to [0.0, videoDurationSec]), and merges adjacent cuts within 0.35s
-     * to prevent choppy mid-word or micro-pause jump cuts.
+     * to prevent choppy mid-word or micro-pause jump cuts while preserving intentional
+     * hook ordering and distinct framing/motion edits.
      */
     fun smoothAndPadCuts(
         clips: List<AiClipPlan>,
@@ -48,24 +68,31 @@ object AiTimelineBuilder {
             listOf(AiClipPlan(0.0, safeDur, 0.5, 1.0))
         }
 
-        val paddedSorted = raw
-            .map { cut ->
-                val pStart = (cut.startSec - BREATH_PAD_SEC).coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
-                val pEnd = (cut.endSec + BREATH_PAD_SEC).coerceIn(pStart + 0.25, safeDur)
-                cut.copy(startSec = round3(pStart), endSec = round3(pEnd))
-            }
-            .sortedBy { it.startSec }
+        // Preserve caller/AI ordering so an intentional hook clip placed first stays first.
+        val padded = raw.map { cut ->
+            val pStart = (cut.startSec - BREATH_PAD_SEC).coerceIn(0.0, (safeDur - 0.25).coerceAtLeast(0.0))
+            val pEnd = (cut.endSec + BREATH_PAD_SEC).coerceIn(pStart + 0.25, safeDur)
+            cut.copy(startSec = round3(pStart), endSec = round3(pEnd))
+        }
 
         val merged = mutableListOf<AiClipPlan>()
-        for (cut in paddedSorted) {
+        for (cut in padded) {
             val prev = merged.lastOrNull()
-            if (prev == null) {
-                merged += cut
-            } else if (cut.startSec <= prev.endSec + MERGE_GAP_SEC &&
+            val canMergeChronologically = prev != null &&
+                cut.startSec >= prev.startSec &&
+                cut.startSec <= prev.endSec + MERGE_GAP_SEC
+            val sameVisualStyle = prev != null &&
                 abs(prev.cropCenterX - cut.cropCenterX) <= 0.15 &&
                 abs(prev.speed - cut.speed) <= 0.15 &&
+                abs(prev.startZoom - cut.startZoom) <= 0.01 &&
+                abs(prev.endZoom - cut.endZoom) <= 0.01 &&
+                prev.motionPreset.trim().equals(cut.motionPreset.trim(), ignoreCase = true) &&
+                abs(prev.shakeIntensity - cut.shakeIntensity) <= 0.01 &&
+                prev.keyframes.isEmpty() && cut.keyframes.isEmpty() &&
+                cut.fadeInSec <= 0.01 &&
                 (cut.transitionIn.isBlank() || cut.transitionIn.equals("none", ignoreCase = true))
-            ) {
+
+            if (prev != null && canMergeChronologically && sameVisualStyle) {
                 val combinedEnd = maxOf(prev.endSec, cut.endSec)
                 merged[merged.lastIndex] = prev.copy(
                     endSec = round3(combinedEnd),
@@ -114,7 +141,8 @@ object AiTimelineBuilder {
                         startSec = round3(outStart),
                         endSec = round3(outEnd),
                         text = txt,
-                        speaker = cap.speaker.coerceIn(1, 6)
+                        speaker = cap.speaker.coerceIn(1, 6),
+                        highlightWords = cap.highlightWords
                     )
                 }
             }
@@ -264,6 +292,20 @@ object AiTimelineBuilder {
         musicDisplayName: String? = null,
         musicDurationMs: Long = 0L
     ): EditorProject {
+        if (baseProject.clips.size > 1) {
+            val safeOps = AiToolExecutor.resolveEffectiveOperationsForMultiClip(plan, baseProject)
+            return AiToolExecutor.applyOperationsToProject(
+                baseProject = baseProject,
+                operations = safeOps,
+                captionsFallback = plan.captions,
+                musicCachePath = musicCachePath,
+                musicUriString = musicUriString,
+                musicDisplayName = musicDisplayName,
+                musicDurationMs = musicDurationMs,
+                targetClipId = sourceClip.id,
+                targetClipSourceUri = sourceClip.sourceUriString
+            ).project
+        }
         val srcDurationSec = (sourceClip.sourceDurationMs.coerceAtLeast(300L) / 1000.0)
         val smoothedClips = smoothAndPadCuts(
             clips = plan.clips,
@@ -317,7 +359,10 @@ object AiTimelineBuilder {
             "4:3" -> AspectRatioPreset.R_4_3
             else -> baseProject.aspectRatio
         }
-        val stageRatio = aspectPreset.ratio ?: (sourceClip.width.coerceAtLeast(1).toFloat() / sourceClip.height.coerceAtLeast(1).toFloat())
+        val quarterTurn = sourceClip.rotationDeg % 180 != 0
+        val effSrcW = (if (quarterTurn) sourceClip.height else sourceClip.width).coerceAtLeast(1).toFloat()
+        val effSrcH = (if (quarterTurn) sourceClip.width else sourceClip.height).coerceAtLeast(1).toFloat()
+        val stageRatio = aspectPreset.ratio ?: (effSrcW / effSrcH)
         val stageRefW = stageRatio * 1080f
         val stageRefH = 1080f
         val voiceVol = plan.voiceGain.toFloat().coerceIn(0.5f, 1.5f)
@@ -405,9 +450,8 @@ object AiTimelineBuilder {
                     )
                 )
             }
-            if (!kfMap.containsKey(AnimatableProperty.SCALE) &&
-                abs(endZoomVal - startScale) > 0.005f
-            ) {
+            val hasExplicitScaleKfs = kfMap.containsKey(AnimatableProperty.SCALE)
+            if (!hasExplicitScaleKfs && abs(endZoomVal - startScale) > 0.005f) {
                 kfMap[AnimatableProperty.SCALE] = mutableListOf(
                     Keyframe(timeOffsetSec = 0.0, value = startScale, easing = EasingType.EASE_IN_OUT),
                     Keyframe(timeOffsetSec = effDurSec, value = endZoomVal, easing = EasingType.EASE_IN_OUT)
@@ -422,7 +466,10 @@ object AiTimelineBuilder {
                 baseOffsetX = safeOffsetX,
                 maxPanX = bounds.maxOffsetX.coerceAtLeast(0.08f),
                 maxPanY = bounds.maxOffsetY.coerceAtLeast(0.08f),
-                kfMap = kfMap
+                kfMap = kfMap,
+                baseOffsetY = sourceClip.offsetYFraction,
+                baseRotationDeg = sourceClip.freeRotationDeg,
+                allowOverrideAutoZoom = !hasExplicitScaleKfs
             )
 
             val clipKeyframes = kfMap.mapValues { (_, list) ->
@@ -433,7 +480,9 @@ object AiTimelineBuilder {
                 trackId = videoTrackId,
                 timelineStartMs = cursorMs,
                 sourceUriString = sourceClip.sourceUriString,
-                cachePath = sourceClip.effectivePlaybackPath,
+                cachePath = sourceClip.cachePath,
+                isReversed = sourceClip.isReversed,
+                reversedCachePath = sourceClip.reversedCachePath,
                 displayName = "${sourceClip.displayName.substringBeforeLast('.')} #${idx + 1}",
                 isImage = false,
                 sourceDurationMs = sourceClip.sourceDurationMs,
@@ -446,9 +495,13 @@ object AiTimelineBuilder {
                 speed = speed,
                 volume = voiceVol,
                 offsetXFraction = safeOffsetX,
-                offsetYFraction = 0f,
+                offsetYFraction = sourceClip.offsetYFraction.coerceIn(-bounds.maxOffsetY, bounds.maxOffsetY),
                 scale = startScale,
                 endScale = resolvedEndScale,
+                rotationDeg = sourceClip.rotationDeg,
+                freeRotationDeg = sourceClip.freeRotationDeg,
+                flipH = sourceClip.flipH,
+                flipV = sourceClip.flipV,
                 fillAspectFrame = true,
                 fadeInMs = visualFadeInMs,
                 fadeOutMs = visualFadeOutMs,
@@ -466,7 +519,9 @@ object AiTimelineBuilder {
                 newAudios += EditorAudioTrack(
                     trackId = primaryAudioTrackId,
                     sourceUriString = sourceClip.sourceUriString,
-                    cachePath = sourceClip.effectivePlaybackPath,
+                    cachePath = sourceClip.cachePath,
+                    isReversed = sourceClip.isReversed,
+                    reversedCachePath = sourceClip.reversedCachePath,
                     displayName = cutClip.displayName,
                     durationMs = sourceClip.sourceDurationMs,
                     trimStartMs = trimStartMs,
@@ -519,23 +574,33 @@ object AiTimelineBuilder {
             }
 
             val safeMusicDur = musicDurationMs.coerceAtLeast(400L)
-            val musicTrimEnd = safeMusicDur.coerceAtMost(totalTimelineMs).coerceAtLeast(250L)
-            val musicFadeOut = if (musicTrimEnd >= 2_000L) 700L else 0L
-            newAudios += EditorAudioTrack(
-                trackId = musicTrackId,
-                sourceUriString = musicUriString,
-                cachePath = musicCachePath,
-                displayName = musicDisplayName ?: "AI Music",
-                durationMs = safeMusicDur,
-                trimStartMs = 0L,
-                trimEndMs = musicTrimEnd,
-                startOffsetMs = 0L,
-                volume = plan.musicVolume.toFloat().coerceIn(0.05f, 0.5f),
-                muted = false,
-                fadeInMs = if (musicTrimEnd >= 1_500L) 400L else 0L,
-                fadeOutMs = musicFadeOut,
-                duckUnderSpeech = sourceClip.hasAudio
-            )
+            val resolvedMusicVol = plan.musicVolume.toFloat().coerceIn(0.0f, 0.5f)
+            if (resolvedMusicVol > 0.0f) {
+                var musicCursorMs = 0L
+                while (musicCursorMs < totalTimelineMs) {
+                    val remainingMs = (totalTimelineMs - musicCursorMs).coerceAtLeast(0L)
+                    if (remainingMs < 250L && musicCursorMs > 0L) break
+                    val segEndMs = safeMusicDur.coerceAtMost(remainingMs).coerceAtLeast(250L)
+                    val isFirstSeg = musicCursorMs == 0L
+                    val isLastSeg = musicCursorMs + segEndMs >= totalTimelineMs - 250L
+                    newAudios += EditorAudioTrack(
+                        trackId = musicTrackId,
+                        sourceUriString = musicUriString,
+                        cachePath = musicCachePath,
+                        displayName = musicDisplayName ?: "AI Music",
+                        durationMs = safeMusicDur,
+                        trimStartMs = 0L,
+                        trimEndMs = segEndMs,
+                        startOffsetMs = musicCursorMs,
+                        volume = resolvedMusicVol,
+                        muted = false,
+                        fadeInMs = if (isFirstSeg && segEndMs >= 1_500L) 400L else 0L,
+                        fadeOutMs = if (isLastSeg && segEndMs >= 2_000L) 700L else 0L,
+                        duckUnderSpeech = sourceClip.hasAudio
+                    )
+                    musicCursorMs += segEndMs
+                }
+            }
         }
 
         return baseProject.copy(
@@ -548,17 +613,20 @@ object AiTimelineBuilder {
         ).ensureTracksAndClamp()
     }
 
-    fun buildColorGradeFromPlan(plan: AiEditPlan): EditorColorGrade {
+    fun buildColorGradeFromPlan(
+        plan: AiEditPlan,
+        overrideToNeutralFields: Set<String> = emptySet()
+    ): EditorColorGrade {
         val base = mapColorPresetToGrade(plan.colorPreset)
-        val hasCustomBrightness = abs(plan.brightness) > 0.005
-        val hasCustomContrast = abs(plan.contrast - 1.0) > 0.005
-        val hasCustomSat = abs(plan.saturation - 1.0) > 0.005
-        val hasCustomWarmth = abs(plan.warmth) > 0.005
-        val hasCustomTint = abs(plan.tint) > 0.005
-        val hasCustomHighlights = abs(plan.highlights) > 0.005
-        val hasCustomShadows = abs(plan.shadows) > 0.005
-        val hasCustomSharpen = abs(plan.sharpen) > 0.005
-        val hasCustomVignette = abs(plan.vignette) > 0.005
+        val hasCustomBrightness = "brightness" in overrideToNeutralFields || abs(plan.brightness) > 0.005
+        val hasCustomContrast = "contrast" in overrideToNeutralFields || abs(plan.contrast - 1.0) > 0.005
+        val hasCustomSat = "saturation" in overrideToNeutralFields || abs(plan.saturation - 1.0) > 0.005
+        val hasCustomWarmth = "warmth" in overrideToNeutralFields || abs(plan.warmth) > 0.005
+        val hasCustomTint = "tint" in overrideToNeutralFields || abs(plan.tint) > 0.005
+        val hasCustomHighlights = "highlights" in overrideToNeutralFields || abs(plan.highlights) > 0.005
+        val hasCustomShadows = "shadows" in overrideToNeutralFields || abs(plan.shadows) > 0.005
+        val hasCustomSharpen = "sharpen" in overrideToNeutralFields || abs(plan.sharpen) > 0.005
+        val hasCustomVignette = "vignette" in overrideToNeutralFields || abs(plan.vignette) > 0.005
 
         return base.copy(
             brightness = if (hasCustomBrightness) plan.brightness.toFloat().coerceIn(-0.5f, 0.5f) else base.brightness,
@@ -643,11 +711,15 @@ object AiTimelineBuilder {
         baseOffsetX: Float,
         maxPanX: Float,
         maxPanY: Float,
-        kfMap: MutableMap<AnimatableProperty, MutableList<Keyframe>>
+        kfMap: MutableMap<AnimatableProperty, MutableList<Keyframe>>,
+        baseOffsetY: Float = 0f,
+        baseRotationDeg: Float = 0f,
+        allowOverrideAutoZoom: Boolean = false
     ) {
+        val canWriteScale = !kfMap.containsKey(AnimatableProperty.SCALE) || allowOverrideAutoZoom
         when (preset.trim().lowercase(Locale.US)) {
             "ken_burns" -> {
-                if (!kfMap.containsKey(AnimatableProperty.SCALE)) {
+                if (canWriteScale) {
                     kfMap[AnimatableProperty.SCALE] = mutableListOf(
                         Keyframe(timeOffsetSec = 0.0, value = baseScale.coerceIn(0.8f, 1.4f), easing = EasingType.LINEAR),
                         Keyframe(timeOffsetSec = effDurSec, value = (baseScale + 0.10f).coerceIn(1.0f, 1.4f), easing = EasingType.LINEAR)
@@ -655,7 +727,7 @@ object AiTimelineBuilder {
                 }
             }
             "punch_zoom" -> {
-                if (!kfMap.containsKey(AnimatableProperty.SCALE)) {
+                if (canWriteScale) {
                     val punchEnd = minOf(0.28, effDurSec)
                     kfMap[AnimatableProperty.SCALE] = mutableListOf(
                         Keyframe(timeOffsetSec = 0.0, value = (baseScale + 0.18f).coerceIn(1.05f, 1.5f), easing = EasingType.EASE_OUT),
@@ -664,7 +736,7 @@ object AiTimelineBuilder {
                 }
             }
             "whip_zoom" -> {
-                if (!kfMap.containsKey(AnimatableProperty.SCALE)) {
+                if (canWriteScale) {
                     val whipStart = (effDurSec - 0.24).coerceAtLeast(0.0)
                     kfMap[AnimatableProperty.SCALE] = mutableListOf(
                         Keyframe(timeOffsetSec = 0.0, value = baseScale.coerceIn(0.8f, 1.3f), easing = EasingType.LINEAR),
@@ -676,6 +748,7 @@ object AiTimelineBuilder {
             "impact_shake" -> {
                 val intensity = shakeIntensity.takeIf { it > 0.05 }?.coerceIn(0.15, 1.0)?.toFloat() ?: 0.55f
                 val shakeWin = minOf(0.45, effDurSec)
+                val ampRot = 3.2f * intensity
                 if (!kfMap.containsKey(AnimatableProperty.POSITION_X)) {
                     val ampX = (0.045f * intensity).coerceAtMost(maxPanX)
                     kfMap[AnimatableProperty.POSITION_X] = mutableListOf(
@@ -689,25 +762,28 @@ object AiTimelineBuilder {
                 if (!kfMap.containsKey(AnimatableProperty.POSITION_Y)) {
                     val ampY = (0.035f * intensity).coerceAtMost(maxPanY)
                     kfMap[AnimatableProperty.POSITION_Y] = mutableListOf(
-                        Keyframe(timeOffsetSec = 0.0, value = ampY.coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin * 0.30, value = (-ampY * 0.75f).coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin * 0.65, value = (ampY * 0.35f).coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin, value = 0f, easing = EasingType.EASE_OUT)
+                        Keyframe(timeOffsetSec = 0.0, value = (baseOffsetY + ampY).coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin * 0.30, value = (baseOffsetY - ampY * 0.75f).coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin * 0.65, value = (baseOffsetY + ampY * 0.35f).coerceIn(-maxPanY, maxPanY), easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin, value = baseOffsetY.coerceIn(-maxPanY, maxPanY), easing = EasingType.EASE_OUT)
                     )
                 }
                 if (!kfMap.containsKey(AnimatableProperty.ROTATION)) {
-                    val ampRot = 3.2f * intensity
                     kfMap[AnimatableProperty.ROTATION] = mutableListOf(
-                        Keyframe(timeOffsetSec = 0.0, value = -ampRot, easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin * 0.32, value = ampRot * 0.75f, easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin * 0.68, value = -ampRot * 0.35f, easing = EasingType.LINEAR),
-                        Keyframe(timeOffsetSec = shakeWin, value = 0f, easing = EasingType.EASE_OUT)
+                        Keyframe(timeOffsetSec = 0.0, value = baseRotationDeg - ampRot, easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin * 0.32, value = baseRotationDeg + ampRot * 0.75f, easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin * 0.68, value = baseRotationDeg - ampRot * 0.35f, easing = EasingType.LINEAR),
+                        Keyframe(timeOffsetSec = shakeWin, value = baseRotationDeg, easing = EasingType.EASE_OUT)
                     )
                 }
-                if (!kfMap.containsKey(AnimatableProperty.SCALE)) {
+                if (canWriteScale) {
+                    // Guarantee enough zoom overhang to prevent rotated corner gaps (above 1.097x at 3.2° on 9:16).
+                    val rotRad = Math.toRadians(abs(ampRot).toDouble())
+                    val rotCoverMin = (kotlin.math.cos(rotRad) + 2.0 * kotlin.math.sin(rotRad)).toFloat() + 0.04f
+                    val peakScale = maxOf(baseScale + 0.14f * intensity, rotCoverMin).coerceIn(1.08f, 1.50f)
                     kfMap[AnimatableProperty.SCALE] = mutableListOf(
-                        Keyframe(timeOffsetSec = 0.0, value = (baseScale + 0.08f * intensity).coerceIn(1.02f, 1.35f), easing = EasingType.EASE_OUT),
-                        Keyframe(timeOffsetSec = shakeWin, value = baseScale.coerceIn(0.8f, 1.3f), easing = EasingType.EASE_OUT)
+                        Keyframe(timeOffsetSec = 0.0, value = peakScale, easing = EasingType.EASE_OUT),
+                        Keyframe(timeOffsetSec = shakeWin, value = baseScale.coerceIn(0.8f, 1.35f), easing = EasingType.EASE_OUT)
                     )
                 }
             }

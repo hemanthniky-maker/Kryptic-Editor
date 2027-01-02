@@ -510,6 +510,24 @@ object OfflineWhisperManager {
                     if (vocab.isEmpty()) {
                         throw IllegalStateException("${resolvedModel.displayName} vocabulary failed to load.")
                     }
+                    val tokenToId = HashMap<String, Int>(vocab.size)
+                    for ((id, tok) in vocab) tokenToId[tok] = id
+                    val baseTokenConfig = WhisperAudioFrontend.WhisperTokenConfig.forModel(resolvedModel)
+                    val addedTokensFile = File(dir, "added_tokens.json")
+                    val tokenConfig = when {
+                        addedTokensFile.exists() && addedTokensFile.length() > 2L -> {
+                            runCatching {
+                                WhisperAudioFrontend.WhisperTokenConfig.fromAddedTokensJson(
+                                    addedTokensFile.readText(Charsets.UTF_8),
+                                    baseTokenConfig
+                                )
+                            }.getOrDefault(baseTokenConfig)
+                        }
+                        tokenToId.containsKey("<|transcribe|>") || tokenToId.containsKey("<|0.00|>") -> {
+                            WhisperAudioFrontend.WhisperTokenConfig.fromTokenMap(tokenToId, baseTokenConfig)
+                        }
+                        else -> baseTokenConfig
+                    }
 
                     val samples = WhisperAudioFrontend.pcm16ToFloatArray(pcmBytes)
                     val totalSec = samples.size.toDouble() / WhisperAudioFrontend.SAMPLE_RATE.toDouble()
@@ -521,105 +539,133 @@ object OfflineWhisperManager {
                     val encoderPath = File(dir, ENCODER_FILE).absolutePath
                     val decoderPath = File(dir, DECODER_FILE).absolutePath
                     val allCues = mutableListOf<AiCaptionPlan>()
-                    val batches = activeWindows.chunked(ENCODE_DECODE_BATCH_CHUNKS)
-                    var processedCount = 0
+                    val encodedChunks = mutableListOf<EncodedChunk>()
+                    var lockedLangToken: Int? = null
 
-                    for (batch in batches) {
-                        coroutineContext.ensureActive()
-
-                        val encodedBatch = mutableListOf<EncodedChunk>()
-                        createSessionOptions().use { opts ->
-                            env.createSession(encoderPath, opts).use { encoder ->
-                                for (win in batch) {
-                                    coroutineContext.ensureActive()
-                                    onProgress(
-                                        ((processedCount + encodedBatch.size).toFloat() / (activeWindows.size * 2f)).coerceIn(0.05f, 0.9f),
-                                        "${resolvedModel.displayName} encoding ${processedCount + encodedBatch.size + 1}/${activeWindows.size}…"
-                                    )
-                                    val slice = samples.copyOfRange(win.startIdx, win.endIdx)
-                                    val hidden = runEncoder(env, encoder, slice, resolvedModel.numMelBins)
-                                    if (hidden != null) {
-                                        encodedBatch += EncodedChunk(win, hidden)
-                                    }
+                    // Pass 1: load encoder session ONCE across all chunks
+                    createSessionOptions().use { opts ->
+                        env.createSession(encoderPath, opts).use { encoder ->
+                            for ((idx, win) in activeWindows.withIndex()) {
+                                coroutineContext.ensureActive()
+                                onProgress(
+                                    (idx.toFloat() / (activeWindows.size * 2f)).coerceIn(0.05f, 0.48f),
+                                    "${resolvedModel.displayName} encoding ${idx + 1}/${activeWindows.size}…"
+                                )
+                                val slice = samples.copyOfRange(win.startIdx, win.endIdx)
+                                val hidden = runEncoder(env, encoder, slice, resolvedModel.numMelBins)
+                                if (hidden != null) {
+                                    encodedChunks += EncodedChunk(win, hidden)
                                 }
                             }
                         }
+                    }
 
-                        if (encodedBatch.isEmpty()) {
-                            processedCount += batch.size
-                            continue
-                        }
+                    if (encodedChunks.isEmpty()) {
+                        return@runCatching emptyList()
+                    }
 
-                        val overflowWindows = mutableListOf<ChunkWindow>()
-                        createSessionOptions().use { opts ->
-                            env.createSession(decoderPath, opts).use { decoder ->
-                                for (item in encodedBatch) {
-                                    coroutineContext.ensureActive()
-                                    val stepIndex = processedCount + 1
-                                    onProgress(
-                                        ((activeWindows.size + processedCount).toFloat() / (activeWindows.size * 2f)).coerceIn(0.1f, 0.96f),
-                                        "${resolvedModel.displayName} transcribing $stepIndex/${activeWindows.size}…"
-                                    )
-                                    val generated = runDecoder(env, decoder, item.hiddenStates, resolvedModel)
-                                    val chunkCues = WhisperAudioFrontend.parseTimestampedSegments(
-                                        generatedTokens = generated,
-                                        idToToken = vocab,
-                                        chunkOffsetSec = item.window.offsetSec,
-                                        chunkDurationSec = item.window.durSec
-                                    )
-                                    allCues += chunkCues
-
-                                    val lastTsSec = WhisperAudioFrontend.findLastTimestampSec(generated, item.window.durSec)
-                                    if (lastTsSec != null && lastTsSec < item.window.durSec - 3.5 && lastTsSec >= 1.5) {
-                                        val remStart = item.window.startIdx +
-                                            (lastTsSec * WhisperAudioFrontend.SAMPLE_RATE).toInt()
-                                        val remEnd = item.window.endIdx
-                                        if (remEnd - remStart >= WhisperAudioFrontend.SAMPLE_RATE) {
-                                            val remPeakDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(samples, remStart, remEnd)
-                                            if (remPeakDb > -48.0) {
-                                                overflowWindows += ChunkWindow(
-                                                    startIdx = remStart,
-                                                    endIdx = remEnd,
-                                                    offsetSec = remStart.toDouble() / WhisperAudioFrontend.SAMPLE_RATE.toDouble(),
-                                                    durSec = (remEnd - remStart).toDouble() / WhisperAudioFrontend.SAMPLE_RATE.toDouble()
-                                                )
-                                            }
-                                        }
-                                    }
-                                    processedCount++
+                    // Pass 2: load decoder session ONCE across all encoded chunks
+                    val overflowWindows = mutableListOf<ChunkWindow>()
+                    createSessionOptions().use { opts ->
+                        env.createSession(decoderPath, opts).use { decoder ->
+                            for ((idx, item) in encodedChunks.withIndex()) {
+                                coroutineContext.ensureActive()
+                                onProgress(
+                                    ((activeWindows.size + idx).toFloat() / (activeWindows.size * 2f)).coerceIn(0.50f, 0.94f),
+                                    "${resolvedModel.displayName} transcribing ${idx + 1}/${encodedChunks.size}…"
+                                )
+                                val chunkPeakDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(
+                                    samples, item.window.startIdx, item.window.endIdx
+                                )
+                                val decoded = runDecoder(
+                                    env = env,
+                                    decoder = decoder,
+                                    encOutVal = item.hiddenStates,
+                                    model = resolvedModel,
+                                    tokenConfig = tokenConfig,
+                                    lockedLangToken = lockedLangToken,
+                                    chunkPeakRmsDbfs = chunkPeakDb
+                                )
+                                if (decoded.skippedAsNoSpeech) continue
+                                if (lockedLangToken == null && decoded.tokens.isNotEmpty()) {
+                                    lockedLangToken = decoded.detectedLangToken
                                 }
-                            }
-                        }
+                                val chunkCues = WhisperAudioFrontend.parseTimestampedSegments(
+                                    generatedTokens = decoded.tokens,
+                                    idToToken = vocab,
+                                    chunkOffsetSec = item.window.offsetSec,
+                                    chunkDurationSec = item.window.durSec,
+                                    tokenConfig = tokenConfig
+                                )
+                                allCues += chunkCues
 
-                        if (overflowWindows.isNotEmpty()) {
-                            val overflowEncoded = mutableListOf<EncodedChunk>()
-                            createSessionOptions().use { opts ->
-                                env.createSession(encoderPath, opts).use { encoder ->
-                                    for (ow in overflowWindows) {
-                                        coroutineContext.ensureActive()
-                                        val hidden = runEncoder(
-                                            env,
-                                            encoder,
-                                            samples.copyOfRange(ow.startIdx, ow.endIdx),
-                                            resolvedModel.numMelBins
-                                        )
-                                        if (hidden != null) overflowEncoded += EncodedChunk(ow, hidden)
-                                    }
-                                }
-                            }
-                            if (overflowEncoded.isNotEmpty()) {
-                                createSessionOptions().use { opts ->
-                                    env.createSession(decoderPath, opts).use { decoder ->
-                                        for (item in overflowEncoded) {
-                                            coroutineContext.ensureActive()
-                                            val generated = runDecoder(env, decoder, item.hiddenStates, resolvedModel)
-                                            allCues += WhisperAudioFrontend.parseTimestampedSegments(
-                                                generatedTokens = generated,
-                                                idToToken = vocab,
-                                                chunkOffsetSec = item.window.offsetSec,
-                                                chunkDurationSec = item.window.durSec
+                                val lastTsSec = WhisperAudioFrontend.findLastTimestampSec(
+                                    decoded.tokens,
+                                    item.window.durSec,
+                                    tokenConfig = tokenConfig
+                                )
+                                if (lastTsSec != null && lastTsSec < item.window.durSec - 3.5 && lastTsSec >= 1.5) {
+                                    val remStart = item.window.startIdx +
+                                        (lastTsSec * WhisperAudioFrontend.SAMPLE_RATE).toInt()
+                                    val remEnd = item.window.endIdx
+                                    if (remEnd - remStart >= WhisperAudioFrontend.SAMPLE_RATE) {
+                                        val remPeakDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(samples, remStart, remEnd)
+                                        if (remPeakDb > -48.0) {
+                                            overflowWindows += ChunkWindow(
+                                                startIdx = remStart,
+                                                endIdx = remEnd,
+                                                offsetSec = remStart.toDouble() / WhisperAudioFrontend.SAMPLE_RATE.toDouble(),
+                                                durSec = (remEnd - remStart).toDouble() / WhisperAudioFrontend.SAMPLE_RATE.toDouble()
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Handle overflow windows in a single encoder + decoder reuse pass
+                    if (overflowWindows.isNotEmpty()) {
+                        val overflowEncoded = mutableListOf<EncodedChunk>()
+                        createSessionOptions().use { opts ->
+                            env.createSession(encoderPath, opts).use { encoder ->
+                                for (ow in overflowWindows) {
+                                    coroutineContext.ensureActive()
+                                    val hidden = runEncoder(
+                                        env,
+                                        encoder,
+                                        samples.copyOfRange(ow.startIdx, ow.endIdx),
+                                        resolvedModel.numMelBins
+                                    )
+                                    if (hidden != null) overflowEncoded += EncodedChunk(ow, hidden)
+                                }
+                            }
+                        }
+                        if (overflowEncoded.isNotEmpty()) {
+                            createSessionOptions().use { opts ->
+                                env.createSession(decoderPath, opts).use { decoder ->
+                                    for (item in overflowEncoded) {
+                                        coroutineContext.ensureActive()
+                                        val chunkPeakDb = WhisperAudioFrontend.computePeakSubWindowRmsDbfs(
+                                            samples, item.window.startIdx, item.window.endIdx
+                                        )
+                                        val decoded = runDecoder(
+                                            env = env,
+                                            decoder = decoder,
+                                            encOutVal = item.hiddenStates,
+                                            model = resolvedModel,
+                                            tokenConfig = tokenConfig,
+                                            lockedLangToken = lockedLangToken,
+                                            chunkPeakRmsDbfs = chunkPeakDb
+                                        )
+                                        if (decoded.skippedAsNoSpeech) continue
+                                        allCues += WhisperAudioFrontend.parseTimestampedSegments(
+                                            generatedTokens = decoded.tokens,
+                                            idToToken = vocab,
+                                            chunkOffsetSec = item.window.offsetSec,
+                                            chunkDurationSec = item.window.durSec,
+                                            tokenConfig = tokenConfig
+                                        )
                                     }
                                 }
                             }
@@ -638,6 +684,12 @@ object OfflineWhisperManager {
             }
         }
     }
+
+    private data class DecoderOutcome(
+        val tokens: List<Int>,
+        val detectedLangToken: Int,
+        val skippedAsNoSpeech: Boolean = false
+    )
 
     private fun runEncoder(
         env: OrtEnvironment,
@@ -659,33 +711,58 @@ object OfflineWhisperManager {
         }
     }
 
+    private fun cloneFloatOnnxTensor(env: OrtEnvironment, source: OnnxTensor): OnnxTensor? {
+        val srcBuf = source.floatBuffer ?: return null
+        val dup = srcBuf.duplicate()
+        dup.rewind()
+        val copy = FloatBuffer.allocate(dup.remaining())
+        copy.put(dup)
+        copy.flip()
+        val shape = source.info.shape
+        return OnnxTensor.createTensor(env, copy, shape)
+    }
+
+    private fun computeTokenSoftmaxProb(logits: FloatArray, targetToken: Int): Float {
+        if (targetToken !in logits.indices || logits.isEmpty()) return 0f
+        var maxLogit = Float.NEGATIVE_INFINITY
+        for (v in logits) {
+            if (v > maxLogit) maxLogit = v
+        }
+        var sumExp = 0.0
+        for (v in logits) {
+            sumExp += kotlin.math.exp((v - maxLogit).toDouble())
+        }
+        if (sumExp <= 0.0) return 0f
+        return (kotlin.math.exp((logits[targetToken] - maxLogit).toDouble()) / sumExp).toFloat()
+    }
+
     private fun runDecoder(
         env: OrtEnvironment,
         decoder: OrtSession,
         encOutVal: Array<Array<FloatArray>>,
-        model: OfflineWhisperModel
-    ): List<Int> {
+        model: OfflineWhisperModel,
+        tokenConfig: WhisperAudioFrontend.WhisperTokenConfig,
+        lockedLangToken: Int? = null,
+        chunkPeakRmsDbfs: Double = -20.0
+    ): DecoderOutcome {
         val encoderHiddenTensor = OnnxTensor.createTensor(env, encOutVal)
         val pastNames = decoder.inputNames.filter { it.startsWith("past_key_values.") }
         val presentCache = mutableMapOf<String, OnnxTensor>()
-        val initialPlaceholders = mutableListOf<OnnxTensor>()
-        val closedPlaceholders = mutableSetOf<OnnxTensor>()
-        val ownedStepResults = mutableListOf<OrtSession.Result>()
 
         try {
             // Initialize empty past_key_values matching the active Whisper model head/dim shape
             val emptyShape = longArrayOf(1L, model.numHeads.toLong(), 0L, model.headDim.toLong())
             for (name in pastNames) {
-                val emptyTensor = OnnxTensor.createTensor(env, FloatBuffer.allocate(0), emptyShape)
-                presentCache[name] = emptyTensor
-                initialPlaceholders += emptyTensor
+                presentCache[name] = OnnxTensor.createTensor(env, FloatBuffer.allocate(0), emptyShape)
             }
 
-            var currentTokens = longArrayOf(WhisperAudioFrontend.TOKEN_SOT.toLong())
-            var detectedLangToken = WhisperAudioFrontend.TOKEN_LANG_EN
+            var currentTokens = longArrayOf(tokenConfig.sot.toLong())
+            var detectedLangToken = lockedLangToken ?: tokenConfig.langEn
             val generated = mutableListOf<Int>()
             var lastTimestampToken: Int? = null
             var hasEmittedTextToken = false
+            var inOpenSegment = false
+            var justClosedSegment = false
             val totalSteps = MAX_DECODE_TOKENS + 2
 
             for (step in 0 until totalSteps) {
@@ -711,79 +788,102 @@ object OfflineWhisperManager {
                     inputs[k] = v
                 }
 
-                val stepResult = try {
-                    decoder.run(inputs)
+                // Close every OrtSession.Result immediately after copying needed KV tensors
+                // so logits (~91 MB cumulative) and stale KV caches are freed each step.
+                val shouldBreak = try {
+                    decoder.run(inputs).use { stepResult ->
+                        @Suppress("UNCHECKED_CAST")
+                        val logitsVal = stepResult[0].value as? Array<Array<FloatArray>> ?: return@use true
+                        val lastLogits = logitsVal[0][logitsVal[0].lastIndex]
+
+                        if (step == 0) {
+                            val noSpeechProb = computeTokenSoftmaxProb(lastLogits, tokenConfig.noSpeech)
+                            if (noSpeechProb > 0.60f && chunkPeakRmsDbfs < -24.0) {
+                                return DecoderOutcome(
+                                    tokens = emptyList(),
+                                    detectedLangToken = detectedLangToken,
+                                    skippedAsNoSpeech = true
+                                )
+                            }
+                        }
+
+                        for (keyName in pastNames) {
+                            if (!useCache || keyName.contains(".decoder.")) {
+                                val presentName = keyName.replaceFirst("past_key_values.", "present.")
+                                val nextTensorVal = stepResult.get(presentName).orElse(null) as? OnnxTensor
+                                if (nextTensorVal != null) {
+                                    val cloned = cloneFloatOnnxTensor(env, nextTensorVal)
+                                    if (cloned != null) {
+                                        val previous = presentCache.put(keyName, cloned)
+                                        if (previous != null) {
+                                            runCatching { previous.close() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        when (step) {
+                            0 -> {
+                                detectedLangToken = lockedLangToken ?: pickLanguageToken(lastLogits, tokenConfig)
+                                currentTokens = longArrayOf(detectedLangToken.toLong())
+                            }
+                            1 -> {
+                                currentTokens = longArrayOf(tokenConfig.transcribe.toLong())
+                            }
+                            else -> {
+                                val nextToken = argmaxWithWhisperGuards(
+                                    logits = lastLogits,
+                                    generated = generated,
+                                    tokenConfig = tokenConfig,
+                                    isFirstGeneratedStep = (step == 2),
+                                    hasEmittedTextToken = hasEmittedTextToken,
+                                    lastTimestampToken = lastTimestampToken,
+                                    inOpenSegment = inOpenSegment,
+                                    justClosedSegment = justClosedSegment
+                                )
+                                if (nextToken == tokenConfig.eot) return@use true
+                                if (nextToken in tokenConfig.timestampBegin..tokenConfig.timestampEnd) {
+                                    lastTimestampToken = nextToken
+                                    if (inOpenSegment) {
+                                        inOpenSegment = false
+                                        justClosedSegment = true
+                                    } else {
+                                        inOpenSegment = true
+                                        justClosedSegment = false
+                                    }
+                                } else if (nextToken < tokenConfig.eot) {
+                                    hasEmittedTextToken = true
+                                    justClosedSegment = false
+                                }
+                                generated += nextToken
+                                currentTokens = longArrayOf(nextToken.toLong())
+                            }
+                        }
+                        false
+                    }
                 } finally {
                     inputIdsTensor.close()
                     useCacheTensor.close()
                 }
-                ownedStepResults += stepResult
-
-                @Suppress("UNCHECKED_CAST")
-                val logitsVal = stepResult[0].value as? Array<Array<FloatArray>> ?: break
-                val lastLogits = logitsVal[0][logitsVal[0].lastIndex]
-
-                for (keyName in pastNames) {
-                    if (!useCache || keyName.contains(".decoder.")) {
-                        val presentName = keyName.replaceFirst("past_key_values.", "present.")
-                        val nextTensorVal = stepResult.get(presentName).orElse(null) as? OnnxTensor
-                        if (nextTensorVal != null) {
-                            if (!useCache) {
-                                presentCache[keyName]?.let { old ->
-                                    if (closedPlaceholders.add(old)) {
-                                        runCatching { old.close() }
-                                    }
-                                }
-                            }
-                            presentCache[keyName] = nextTensorVal
-                        }
-                    }
-                }
-
-                when (step) {
-                    0 -> {
-                        detectedLangToken = pickLanguageToken(lastLogits)
-                        currentTokens = longArrayOf(detectedLangToken.toLong())
-                    }
-                    1 -> {
-                        currentTokens = longArrayOf(WhisperAudioFrontend.TOKEN_TRANSCRIBE.toLong())
-                    }
-                    else -> {
-                        val nextToken = argmaxWithWhisperGuards(
-                            logits = lastLogits,
-                            generated = generated,
-                            isFirstGeneratedStep = (step == 2),
-                            hasEmittedTextToken = hasEmittedTextToken,
-                            lastTimestampToken = lastTimestampToken
-                        )
-                        if (nextToken == WhisperAudioFrontend.TOKEN_EOT) break
-                        if (nextToken in WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN..WhisperAudioFrontend.TOKEN_TIMESTAMP_END) {
-                            lastTimestampToken = nextToken
-                        } else if (nextToken < WhisperAudioFrontend.TOKEN_EOT) {
-                            hasEmittedTextToken = true
-                        }
-                        generated += nextToken
-                        currentTokens = longArrayOf(nextToken.toLong())
-                    }
-                }
+                if (shouldBreak) break
             }
-            return generated
+            return DecoderOutcome(tokens = generated, detectedLangToken = detectedLangToken)
         } finally {
-            initialPlaceholders.forEach { t ->
-                if (closedPlaceholders.add(t)) {
-                    runCatching { t.close() }
-                }
-            }
-            ownedStepResults.forEach { res -> runCatching { res.close() } }
+            presentCache.values.forEach { t -> runCatching { t.close() } }
+            presentCache.clear()
             runCatching { encoderHiddenTensor.close() }
         }
     }
 
-    private fun pickLanguageToken(logits: FloatArray): Int {
-        var bestId = WhisperAudioFrontend.TOKEN_LANG_EN
+    private fun pickLanguageToken(
+        logits: FloatArray,
+        tokenConfig: WhisperAudioFrontend.WhisperTokenConfig
+    ): Int {
+        var bestId = tokenConfig.langEn
         var bestVal = Float.NEGATIVE_INFINITY
-        val end = min(logits.lastIndex, WhisperAudioFrontend.TOKEN_LANG_END)
-        for (id in WhisperAudioFrontend.TOKEN_LANG_BEGIN..end) {
+        val end = min(logits.lastIndex, tokenConfig.langEnd)
+        for (id in tokenConfig.langBegin..end) {
             val v = logits[id]
             if (v > bestVal) {
                 bestVal = v
@@ -796,44 +896,47 @@ object OfflineWhisperManager {
     private fun argmaxWithWhisperGuards(
         logits: FloatArray,
         generated: List<Int>,
+        tokenConfig: WhisperAudioFrontend.WhisperTokenConfig,
         isFirstGeneratedStep: Boolean,
         hasEmittedTextToken: Boolean,
-        lastTimestampToken: Int?
+        lastTimestampToken: Int?,
+        inOpenSegment: Boolean,
+        justClosedSegment: Boolean
     ): Int {
-        var bestIdx = WhisperAudioFrontend.TOKEN_EOT
+        var bestIdx = tokenConfig.eot
         var bestVal = Float.NEGATIVE_INFINITY
         val recentCount = generated.takeLast(8).groupingBy { it }.eachCount()
         val recentTsCount = generated.takeLast(6)
-            .filter { it >= WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN }
+            .filter { it >= tokenConfig.timestampBegin }
             .groupingBy { it }
             .eachCount()
         val lastToken = generated.lastOrNull()
+        val lastWasTimestamp = lastToken != null && lastToken in tokenConfig.timestampBegin..tokenConfig.timestampEnd
 
         for (i in logits.indices) {
-            if (i in WhisperAudioFrontend.TOKEN_SOT..WhisperAudioFrontend.TOKEN_NO_TIMESTAMPS) continue
-            if (isFirstGeneratedStep && (i == WhisperAudioFrontend.TOKEN_SPACE || i == WhisperAudioFrontend.TOKEN_EOT)) {
-                continue
-            }
-            if (!hasEmittedTextToken && i == WhisperAudioFrontend.TOKEN_EOT && generated.size < 4) {
-                continue
-            }
-            if (lastTimestampToken != null &&
-                i in WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN until lastTimestampToken
-            ) {
-                continue
-            }
+            if (i in tokenConfig.sot..tokenConfig.noTimestamps) continue
+            val isTs = i in tokenConfig.timestampBegin..tokenConfig.timestampEnd
+            // Enforce timestamp pairing grammar:
+            // - First generated token must open with a timestamp (never space/EOT/bare text).
+            // - Immediately after a closing timestamp, only a new timestamp >= lastTimestampToken or EOT is valid.
+            // - Immediately after an opening timestamp, force text (or EOT) to prevent empty timestamp pairs.
+            if (isFirstGeneratedStep && !isTs) continue
+            if (justClosedSegment && !isTs && i != tokenConfig.eot) continue
+            if (inOpenSegment && lastWasTimestamp && isTs) continue
+            if (!hasEmittedTextToken && i == tokenConfig.eot && generated.size < 4) continue
+            if (lastTimestampToken != null && i in tokenConfig.timestampBegin until lastTimestampToken) continue
 
             var score = logits[i]
             val seen = recentCount[i] ?: 0
-            if (seen >= 3 && i < WhisperAudioFrontend.TOKEN_EOT) {
+            if (seen >= 3 && i < tokenConfig.eot) {
                 score -= 2.5f * (seen - 2)
             }
-            if (i in WhisperAudioFrontend.TOKEN_TIMESTAMP_BEGIN..WhisperAudioFrontend.TOKEN_TIMESTAMP_END) {
+            if (isTs) {
                 val tsSeen = recentTsCount[i] ?: 0
                 if (tsSeen >= 2) {
                     score -= 4.0f * (tsSeen - 1)
                 }
-                if (lastToken == i) {
+                if (lastToken == i && !justClosedSegment) {
                     score -= 6.0f
                 }
             }

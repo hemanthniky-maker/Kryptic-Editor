@@ -21,7 +21,9 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.example.data.AiDirectorService
 import com.example.data.AiPlanValidator
+import com.example.data.AiPostEditVerifier
 import com.example.data.AiTimelineBuilder
+import com.example.data.AiTimelineInspector
 import com.example.data.AiToolExecutor
 import com.example.data.AiTranscriptCache
 import com.example.data.AiUsageTracker
@@ -36,6 +38,7 @@ import com.example.data.SrtCue
 import com.example.data.SrtParser
 import com.example.model.AiCaptionPlan
 import com.example.model.AiCopilotTurn
+import com.example.model.AiEditOperation
 import com.example.model.AiKeyVerificationState
 import com.example.model.AiMagicEditState
 import com.example.model.AiPendingPlanPreview
@@ -68,8 +71,11 @@ import com.example.model.EditorTransitionType
 import com.example.model.EditorUiState
 import com.example.model.FourKDownscaleOption
 import com.example.model.FourKTranscodeState
+import com.example.model.AssetStatus
 import com.example.model.Keyframe
 import com.example.model.KeyframeInterpolator
+import com.example.model.MediaAsset
+import com.example.model.MediaAssetType
 import com.example.model.NewProjectConfig
 import com.example.model.Pending4kImportPrompt
 import com.example.model.PreviewQuality
@@ -118,7 +124,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private data class UndoSnapshot(
         val project: EditorProject,
-        val copilotHistory: List<AiCopilotTurn>
+        val copilotHistory: List<AiCopilotTurn>,
+        val label: String = ""
     )
 
     private val undoStack = ArrayDeque<UndoSnapshot>()
@@ -323,37 +330,158 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val existingAudioClips = (existing?.audioTracks ?: emptyList()).toMutableList()
+            val workingAssets = (existing?.mediaAssets ?: emptyList()).toMutableList()
             val imported = mutableListOf<EditorClip>()
             val importedAudios = mutableListOf<EditorAudioTrack>()
             var batch4kChoice: FourKDownscaleOption? = null
 
+            fun registerOrReuseWorkingAsset(
+                sourceUriString: String,
+                cachePath: String,
+                displayName: String,
+                mediaType: MediaAssetType,
+                durationMs: Long,
+                width: Int = 0,
+                height: Int = 0,
+                fps: Float = 0f,
+                rotationDeg: Int = 0,
+                hasAudio: Boolean = false
+            ): MediaAsset {
+                val match = workingAssets.firstOrNull { a ->
+                    a.mediaType == mediaType && (
+                        (sourceUriString.isNotBlank() && a.sourceUriString == sourceUriString) ||
+                            (cachePath.isNotBlank() && a.cachePath == cachePath) ||
+                            (a.displayName == displayName &&
+                                a.durationMs == durationMs &&
+                                a.width == width &&
+                                a.height == height)
+                        )
+                }
+                if (match != null) return match
+                val created = MediaAsset(
+                    assetId = UUID.randomUUID().toString(),
+                    sourceUriString = sourceUriString,
+                    cachePath = cachePath,
+                    displayName = displayName,
+                    mediaType = mediaType,
+                    durationMs = durationMs.coerceAtLeast(250L),
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    rotationDeg = rotationDeg,
+                    hasAudio = hasAudio,
+                    isAvailable = true,
+                    processingStatus = AssetStatus.READY
+                )
+                workingAssets += created
+                return created
+            }
+
             for ((uriIndex, uri) in uris.withIndex()) {
                 runCatching {
+                    val uriStr = uri.toString()
                     val displayName = FileHelper.queryDisplayName(app, uri)
                     val fileSize = FileHelper.queryFileSize(app, uri)
-                    var workingFile = FileHelper.copyUriToEditorCache(app, uri, displayName)
-                    val isImg = isImageMedia(app, uri, displayName, workingFile)
+                    val existingByUri = workingAssets.firstOrNull { a ->
+                        a.sourceUriString == uriStr &&
+                            a.mediaType != MediaAssetType.AUDIO &&
+                            a.cachePath.isNotBlank() &&
+                            File(a.cachePath).exists()
+                    }
+                    var workingFile = if (existingByUri != null) {
+                        File(existingByUri.cachePath)
+                    } else {
+                        FileHelper.copyUriToEditorCache(app, uri, displayName)
+                    }
+                    val isImg = if (existingByUri != null) {
+                        existingByUri.mediaType == MediaAssetType.IMAGE
+                    } else {
+                        isImageMedia(app, uri, displayName, workingFile)
+                    }
                     val clip = if (isImg) {
-                        val bounds = readImageBounds(workingFile.absolutePath)
-                            ?: run {
-                                runCatching { workingFile.delete() }
-                                error("Unable to read image from $displayName.")
-                            }
-                        EditorClip(
-                            trackId = resolvedTrackId,
-                            timelineStartMs = cursorMs,
-                            sourceUriString = uri.toString(),
+                        val bounds = if (existingByUri != null && existingByUri.width > 0 && existingByUri.height > 0) {
+                            existingByUri.width to existingByUri.height
+                        } else {
+                            readImageBounds(workingFile.absolutePath)
+                                ?: run {
+                                    if (existingByUri == null) runCatching { workingFile.delete() }
+                                    error("Unable to read image from $displayName.")
+                                }
+                        }
+                        val asset = existingByUri ?: registerOrReuseWorkingAsset(
+                            sourceUriString = uriStr,
                             cachePath = workingFile.absolutePath,
                             displayName = displayName,
-                            isImage = true,
-                            sourceDurationMs = 4_000L,
-                            trimStartMs = 0L,
-                            trimEndMs = 4_000L,
+                            mediaType = MediaAssetType.IMAGE,
+                            durationMs = 4_000L,
                             width = bounds.first.coerceAtLeast(240),
                             height = bounds.second.coerceAtLeast(240),
                             fps = 30f,
                             hasAudio = false
                         )
+                        EditorClip(
+                            assetId = asset.assetId,
+                            trackId = resolvedTrackId,
+                            timelineStartMs = cursorMs,
+                            sourceUriString = asset.sourceUriString,
+                            cachePath = asset.cachePath,
+                            displayName = asset.displayName,
+                            isImage = true,
+                            sourceDurationMs = 4_000L,
+                            trimStartMs = 0L,
+                            trimEndMs = 4_000L,
+                            width = asset.width.coerceAtLeast(240),
+                            height = asset.height.coerceAtLeast(240),
+                            fps = 30f,
+                            hasAudio = false
+                        )
+                    } else if (existingByUri != null) {
+                        val dur = existingByUri.durationMs.coerceAtLeast(300L)
+                        val linkId = if (existingByUri.hasAudio) UUID.randomUUID().toString() else null
+                        val videoClip = EditorClip(
+                            assetId = existingByUri.assetId,
+                            trackId = resolvedTrackId,
+                            timelineStartMs = cursorMs,
+                            sourceUriString = existingByUri.sourceUriString,
+                            cachePath = existingByUri.cachePath,
+                            displayName = existingByUri.displayName,
+                            isImage = false,
+                            sourceDurationMs = dur,
+                            trimStartMs = 0L,
+                            trimEndMs = dur,
+                            width = existingByUri.width.coerceAtLeast(240),
+                            height = existingByUri.height.coerceAtLeast(240),
+                            fps = existingByUri.fps.takeIf { it > 0f } ?: 30f,
+                            hasAudio = existingByUri.hasAudio,
+                            linkGroupId = linkId,
+                            hasDetachedAudio = existingByUri.hasAudio
+                        )
+                        if (existingByUri.hasAudio && linkId != null) {
+                            val clipStart = videoClip.timelineStartMs
+                            val clipEnd = videoClip.timelineEndMs
+                            val targetAudioId = chooseFreeOrCreateAudioTrack(
+                                tracks = workingTracks,
+                                existingAudios = existingAudioClips + importedAudios,
+                                preferredTrackId = defaultPairedAudioTrackId,
+                                startMs = clipStart,
+                                endMs = clipEnd
+                            )
+                            importedAudios += EditorAudioTrack(
+                                assetId = existingByUri.assetId,
+                                trackId = targetAudioId,
+                                sourceUriString = existingByUri.sourceUriString,
+                                cachePath = existingByUri.cachePath,
+                                displayName = existingByUri.displayName,
+                                durationMs = dur,
+                                trimStartMs = 0L,
+                                trimEndMs = dur,
+                                startOffsetMs = clipStart,
+                                volume = 1f,
+                                muted = false,
+                                linkGroupId = linkId
+                            )
+                        }
+                        videoClip
                     } else {
                         val lastError = StringBuilder()
                         var meta = readVideoMetadata(workingFile.absolutePath, lastError)
@@ -451,25 +579,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         val dur = meta.durationMs.coerceAtLeast(300L)
-                        val linkId = if (meta.hasAudio) UUID.randomUUID().toString() else null
-                        val videoClip = EditorClip(
-                            trackId = resolvedTrackId,
-                            timelineStartMs = cursorMs,
-                            sourceUriString = uri.toString(),
+                        val asset = existingByUri ?: registerOrReuseWorkingAsset(
+                            sourceUriString = uriStr,
                             cachePath = workingFile.absolutePath,
                             displayName = displayName,
+                            mediaType = MediaAssetType.VIDEO,
+                            durationMs = dur,
+                            width = meta.width.coerceAtLeast(240),
+                            height = meta.height.coerceAtLeast(240),
+                            fps = meta.fps,
+                            hasAudio = meta.hasAudio
+                        )
+                        val linkId = if (asset.hasAudio) UUID.randomUUID().toString() else null
+                        val videoClip = EditorClip(
+                            assetId = asset.assetId,
+                            trackId = resolvedTrackId,
+                            timelineStartMs = cursorMs,
+                            sourceUriString = asset.sourceUriString,
+                            cachePath = asset.cachePath,
+                            displayName = asset.displayName,
                             isImage = false,
                             sourceDurationMs = dur,
                             trimStartMs = 0L,
                             trimEndMs = dur,
-                            width = meta.width.coerceAtLeast(240),
-                            height = meta.height.coerceAtLeast(240),
-                            fps = meta.fps,
-                            hasAudio = meta.hasAudio,
+                            width = asset.width.coerceAtLeast(240),
+                            height = asset.height.coerceAtLeast(240),
+                            fps = asset.fps,
+                            hasAudio = asset.hasAudio,
                             linkGroupId = linkId,
-                            hasDetachedAudio = meta.hasAudio
+                            hasDetachedAudio = asset.hasAudio
                         )
-                        if (meta.hasAudio && linkId != null) {
+                        if (asset.hasAudio && linkId != null) {
                             val clipStart = videoClip.timelineStartMs
                             val clipEnd = videoClip.timelineEndMs
                             val targetAudioId = chooseFreeOrCreateAudioTrack(
@@ -480,10 +620,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                 endMs = clipEnd
                             )
                             val linkedAudio = EditorAudioTrack(
+                                assetId = asset.assetId,
                                 trackId = targetAudioId,
-                                sourceUriString = uri.toString(),
-                                cachePath = workingFile.absolutePath,
-                                displayName = displayName,
+                                sourceUriString = asset.sourceUriString,
+                                cachePath = asset.cachePath,
+                                displayName = asset.displayName,
                                 durationMs = dur,
                                 trimStartMs = 0L,
                                 trimEndMs = dur,
@@ -534,17 +675,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     aspectRatio = pending?.aspectRatio ?: AspectRatioPreset.ORIGINAL,
                     tracks = workingTracks,
                     clips = imported,
-                    audioTracks = importedAudios
+                    audioTracks = importedAudios,
+                    mediaAssets = workingAssets
                 ).ensureTracksAndClamp()
             } else {
                 flushContinuousEditIfNeeded()
                 pushUndoSnapshot(currentAfterImport)
                 val mergedTracks = (currentAfterImport.tracks + workingTracks).distinctBy { it.id }
+                val mergedAssets = (currentAfterImport.mediaAssets + workingAssets).distinctBy { it.assetId }
                 currentAfterImport.copy(
                     updatedAtMs = System.currentTimeMillis(),
+                    revision = currentAfterImport.revision + 1L,
                     tracks = mergedTracks,
                     clips = currentAfterImport.clips + imported,
-                    audioTracks = currentAfterImport.audioTracks + importedAudios
+                    audioTracks = currentAfterImport.audioTracks + importedAudios,
+                    mediaAssets = mergedAssets
                 ).ensureTracksAndClamp()
             }
 
@@ -580,9 +725,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isLoadingMedia = true) }
             val app = getApplication<Application>()
             runCatching {
+                val uriStr = uri.toString()
                 val name = FileHelper.queryDisplayName(app, uri)
-                val cached = copyAudioToCache(app, uri, name)
-                val durationMs = readAudioDurationMs(cached.absolutePath).coerceAtLeast(400L)
+                val existingAsset = current.mediaAssets.firstOrNull { a ->
+                    a.mediaType == MediaAssetType.AUDIO &&
+                        a.sourceUriString == uriStr &&
+                        a.cachePath.isNotBlank() &&
+                        File(a.cachePath).exists()
+                }
+                val cached = if (existingAsset != null) {
+                    File(existingAsset.cachePath)
+                } else {
+                    copyAudioToCache(app, uri, name)
+                }
+                val durationMs = existingAsset?.durationMs?.coerceAtLeast(400L)
+                    ?: readAudioDurationMs(cached.absolutePath).coerceAtLeast(400L)
                 val preferredTrackId = targetTrackId
                     ?: findBestAudioTrackForRange(current, _uiState.value.playheadMs, durationMs)
                 if (current.isTrackLocked(preferredTrackId)) {
@@ -595,24 +752,38 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     requestedStartMs = _uiState.value.playheadMs.coerceAtLeast(0L),
                     itemDurationMs = durationMs
                 )
-                EditorAudioTrack(
-                    trackId = preferredTrackId,
-                    sourceUriString = uri.toString(),
+                val asset = existingAsset ?: MediaAsset(
+                    assetId = UUID.randomUUID().toString(),
+                    sourceUriString = uriStr,
                     cachePath = cached.absolutePath,
                     displayName = name,
+                    mediaType = MediaAssetType.AUDIO,
+                    durationMs = durationMs,
+                    hasAudio = true,
+                    isAvailable = true,
+                    processingStatus = AssetStatus.READY
+                )
+                asset to EditorAudioTrack(
+                    assetId = asset.assetId,
+                    trackId = preferredTrackId,
+                    sourceUriString = asset.sourceUriString,
+                    cachePath = asset.cachePath,
+                    displayName = asset.displayName,
                     durationMs = durationMs,
                     trimStartMs = 0L,
                     trimEndMs = durationMs,
                     startOffsetMs = startMs
                 )
-            }.onSuccess { track ->
+            }.onSuccess { (asset, track) ->
                 val latestProject = _uiState.value.project ?: current
+                val (withAsset, resolvedAsset) = latestProject.registerOrReuseAsset(asset)
+                val linkedTrack = if (track.assetId == resolvedAsset.assetId) track else track.copy(assetId = resolvedAsset.assetId)
                 commitProject(
-                    latestProject.copy(audioTracks = latestProject.audioTracks + track).ensureTracksAndClamp(),
+                    withAsset.copy(audioTracks = withAsset.audioTracks + linkedTrack).ensureTracksAndClamp(),
                     activeClipId = null,
-                    activeAudioClipId = track.id,
+                    activeAudioClipId = linkedTrack.id,
                     activeTextId = null,
-                    selectedTimelineKeys = setOf(timelineItemKey(EditorTrackType.AUDIO, track.id))
+                    selectedTimelineKeys = setOf(timelineItemKey(EditorTrackType.AUDIO, linkedTrack.id))
                 )
                 _uiState.update {
                     it.copy(
@@ -620,8 +791,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         activeSheet = if (it.isToolSheetExpanded) EditorSheetType.AUDIO else null
                     )
                 }
-                loadAudioWaveform(track.id, track.effectivePlaybackPath, track.durationMs)
-                emit(EditorEvent.ShowMessage("Added audio: ${track.displayName}"))
+                loadAudioWaveform(linkedTrack.id, linkedTrack.effectivePlaybackPath, linkedTrack.durationMs)
+                emit(EditorEvent.ShowMessage("Added audio: ${linkedTrack.displayName}"))
             }.onFailure { err ->
                 emit(EditorEvent.ShowMessage(err.message ?: "Unable to import audio track."))
             }
@@ -910,9 +1081,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.project ?: return
         if (baseline.project != current) {
             pushUndoSnapshot(baseline.project, baseline.copilotHistory)
+            val bumped = current.copy(revision = current.revision + 1L)
             _uiState.update {
                 it.copy(
-                    hasUnsavedChanges = current != lastSavedProject,
+                    project = bumped,
+                    hasUnsavedChanges = bumped != lastSavedProject,
                     canUndo = undoStack.isNotEmpty(),
                     canRedo = redoStack.isNotEmpty()
                 )
@@ -4607,7 +4780,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         continuousEditBaseline = null
         val current = _uiState.value.project
         if (current != null) pushUndoSnapshot(current)
-        val stamped = updated.ensureTracksAndClamp().copy(updatedAtMs = System.currentTimeMillis())
+        val nextRev = (current?.revision ?: updated.revision) + 1L
+        val stamped = updated.ensureTracksAndClamp().copy(
+            updatedAtMs = System.currentTimeMillis(),
+            revision = nextRev
+        )
         _uiState.update {
             val safeActive = if (activeClipId != null) {
                 stamped.clips.firstOrNull { c -> c.id == activeClipId }?.id
@@ -4701,9 +4878,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun pushUndoSnapshot(
         snapshot: EditorProject,
-        copilotHistory: List<AiCopilotTurn> = _uiState.value.aiCopilotHistory
+        copilotHistory: List<AiCopilotTurn> = _uiState.value.aiCopilotHistory,
+        label: String = ""
     ) {
-        undoStack.addLast(UndoSnapshot(snapshot, copilotHistory))
+        undoStack.addLast(UndoSnapshot(snapshot, copilotHistory, label))
         while (undoStack.size > maxHistory) undoStack.removeFirst()
         redoStack.clear()
     }
@@ -5092,8 +5270,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(aiPendingPlanPreview = null, aiMagicState = AiMagicEditState.Idle) }
     }
 
+    fun togglePendingAiOp(index: Int) {
+        _uiState.update { state ->
+            val pending = state.aiPendingPlanPreview ?: return@update state
+            if (index !in pending.operations.indices) return@update state
+            val nextApproved = if (index in pending.approvedOpIndices) {
+                pending.approvedOpIndices - index
+            } else {
+                pending.approvedOpIndices + index
+            }
+            state.copy(aiPendingPlanPreview = pending.copy(approvedOpIndices = nextApproved))
+        }
+    }
+
     fun confirmPendingAiPlan() {
         val pending = _uiState.value.aiPendingPlanPreview ?: return
+        val currentProject = _uiState.value.project ?: return
+        if (currentProject.revision != pending.baseProjectRevision) {
+            val revalidated = AiToolExecutor.revalidatePendingPreview(
+                currentProject = currentProject,
+                pending = pending,
+                safeZonePreset = _uiState.value.safeZonePreset
+            )
+            _uiState.update { it.copy(aiPendingPlanPreview = revalidated) }
+            emit(EditorEvent.ShowMessage(revalidated.conflictMessage ?: "Timeline changed; please review updated AI plan."))
+            return
+        }
+        val approvedOps = if (pending.usePatchMode) pending.approvedOperations() else null
+        if (pending.usePatchMode && pending.operations.isNotEmpty() && approvedOps.isNullOrEmpty()) {
+            emit(EditorEvent.ShowMessage("Select at least one operation to apply."))
+            return
+        }
         _uiState.update { it.copy(aiPendingPlanPreview = null) }
         commitAiPlanToTimeline(
             result = AiServiceJobState.Completed(
@@ -5103,9 +5310,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicCachePath = pending.musicCachePath,
                 musicUriString = pending.musicUriString,
                 musicDisplayName = pending.musicDisplayName,
-                musicDurationMs = pending.musicDurationMs
+                musicDurationMs = pending.musicDurationMs,
+                baseProjectRevision = pending.baseProjectRevision
             ),
-            promptLabel = pending.prompt
+            promptLabel = pending.prompt,
+            approvedOpsOverride = approvedOps,
+            expectedRevision = pending.baseProjectRevision
         )
     }
 
@@ -5604,9 +5814,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 emptyList()
             }
 
-            val timelineSnapshot = AiToolExecutor.buildTimelineSnapshotSummary(
+            val timelineSnapshot = AiTimelineInspector.buildCompactJsonSnapshot(
                 project = project,
-                safeZonePreset = state.safeZonePreset
+                safeZonePreset = state.safeZonePreset,
+                userPrompt = userPrompt
             )
             val isEditedTimeline = project.clips.size > 1 ||
                 project.textOverlays.isNotEmpty() ||
@@ -5644,11 +5855,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 timelineSnapshotSummary = timelineSnapshot,
                 isTimelineEdited = isEditedTimeline || targetClip == null,
                 projectClipsSnapshot = project.clips,
+                preferOfflineWhisper = settings.autoUseOfflineWhisper,
+                selectedWhisperModel = settings.selectedWhisperModel,
                 customEditingRules = settings.customEditingRules,
                 copilotHistory = copilotTurns,
                 baseProject = project,
                 safeZonePreset = state.safeZonePreset,
-                timelineDurationMs = project.totalDurationMs.coerceAtLeast(3_000L)
+                timelineDurationMs = project.totalDurationMs.coerceAtLeast(3_000L),
+                baseProjectRevision = project.revision
             )
             lastAiMagicPrompt = userPrompt
 
@@ -5672,10 +5886,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             baseProject = currentProject,
             analysisEditedFlag = result.analysis.isTimelineEdited
         )
-        val previewEnabled = _uiState.value.aiProviderSettings.previewPlanBeforeApply
+        val hasRevisionConflict = currentProject.revision != result.baseProjectRevision
+        val previewEnabled = _uiState.value.aiProviderSettings.previewPlanBeforeApply || hasRevisionConflict
         if (previewEnabled) {
+            val effectiveOps = if (usePatchMode) {
+                AiToolExecutor.resolveEffectiveOperationsForMultiClip(result.plan, currentProject)
+            } else {
+                emptyList()
+            }
             val validation = if (usePatchMode) {
-                AiPlanValidator.validate(currentProject, result.plan.operations, _uiState.value.safeZonePreset)
+                AiPlanValidator.validate(currentProject, effectiveOps, _uiState.value.safeZonePreset)
             } else null
             val lines = if (validation != null) {
                 validation.actionLines
@@ -5686,6 +5906,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     "Apply ${result.plan.colorPreset} color grade"
                 )
             }
+            val validOps = validation?.validOps.orEmpty()
+            val conflictMsg = if (hasRevisionConflict) {
+                "Timeline changed (rev ${result.baseProjectRevision} → ${currentProject.revision}) while AI was running. " +
+                    if (validation != null) {
+                        val skipped = validation.issues.count { it.wasSkipped }
+                        "Re-validated ${validOps.size} valid" + (if (skipped > 0) ", $skipped skipped." else ".")
+                    } else {
+                        "Review before applying or re-run AI."
+                    }
+            } else null
             _uiState.update {
                 it.copy(
                     aiMagicState = AiMagicEditState.Idle,
@@ -5700,17 +5930,61 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         musicCachePath = result.musicCachePath,
                         musicUriString = result.musicUriString,
                         musicDisplayName = result.musicDisplayName,
-                        musicDurationMs = result.musicDurationMs
+                        musicDurationMs = result.musicDurationMs,
+                        baseProjectRevision = currentProject.revision,
+                        operations = validOps,
+                        approvedOpIndices = validOps.indices.toSet(),
+                        hasRevisionConflict = hasRevisionConflict,
+                        conflictMessage = conflictMsg
                     )
                 )
             }
+            if (conflictMsg != null) emit(EditorEvent.ShowMessage(conflictMsg))
             return
         }
-        commitAiPlanToTimeline(result, promptLabel = lastAiMagicPrompt.ifBlank { "AI Magic Edit" })
+        commitAiPlanToTimeline(
+            result = result,
+            promptLabel = lastAiMagicPrompt.ifBlank { "AI Magic Edit" },
+            approvedOpsOverride = null,
+            expectedRevision = result.baseProjectRevision
+        )
     }
 
-    private fun commitAiPlanToTimeline(result: AiServiceJobState.Completed, promptLabel: String) {
+    private fun commitAiPlanToTimeline(
+        result: AiServiceJobState.Completed,
+        promptLabel: String,
+        approvedOpsOverride: List<AiEditOperation>? = null,
+        expectedRevision: Long? = null
+    ) {
         val currentProject = _uiState.value.project ?: return
+        if (expectedRevision != null && currentProject.revision != expectedRevision) {
+            val usePatch = AiToolExecutor.shouldUsePatchMode(
+                plan = result.plan,
+                baseProject = currentProject,
+                analysisEditedFlag = result.analysis.isTimelineEdited
+            )
+            val revalidated = AiToolExecutor.revalidatePendingPreview(
+                currentProject = currentProject,
+                pending = AiPendingPlanPreview(
+                    prompt = promptLabel,
+                    plan = result.plan,
+                    analysis = result.analysis,
+                    targetClipId = result.targetClipId,
+                    usePatchMode = usePatch,
+                    actionLines = emptyList(),
+                    musicCachePath = result.musicCachePath,
+                    musicUriString = result.musicUriString,
+                    musicDisplayName = result.musicDisplayName,
+                    musicDurationMs = result.musicDurationMs,
+                    baseProjectRevision = expectedRevision,
+                    operations = approvedOpsOverride.orEmpty()
+                ),
+                safeZonePreset = _uiState.value.safeZonePreset
+            )
+            _uiState.update { it.copy(aiPendingPlanPreview = revalidated, aiMagicState = AiMagicEditState.Idle) }
+            emit(EditorEvent.ShowMessage(revalidated.conflictMessage ?: "Timeline changed; AI plan requires review."))
+            return
+        }
         val sourceClip = currentProject.clips.firstOrNull { it.id == result.targetClipId }
             ?: currentProject.clips.firstOrNull { !it.isImage }
 
@@ -5733,9 +6007,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val (patchExec, updatedProject) = withContext(Dispatchers.Default) {
                 val exec = if (usePatchMode) {
+                    val effectiveOps = approvedOpsOverride
+                        ?: AiToolExecutor.resolveEffectiveOperationsForMultiClip(result.plan, currentProject)
                     AiToolExecutor.applyOperationsToProject(
                         baseProject = currentProject,
-                        operations = result.plan.operations,
+                        operations = effectiveOps,
                         captionsFallback = result.plan.captions,
                         safeZonePreset = safeZone,
                         musicCachePath = result.musicCachePath,
@@ -5744,7 +6020,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         musicDurationMs = result.musicDurationMs,
                         clipDigests = result.analysis.clipDigests,
                         faceSamples = result.analysis.faceSamples,
-                        freezeFrameDir = freezeDir
+                        freezeFrameDir = freezeDir,
+                        targetClipId = result.targetClipId.takeIf { it.isNotBlank() },
+                        targetClipSourceUri = sourceClip?.sourceUriString
                     )
                 } else {
                     null
@@ -5763,21 +6041,56 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 exec to rebuilt
             }
 
-            pushUndoSnapshot(currentProject, prevHistorySnapshot)
+            if (patchExec?.transaction?.rolledBack == true) {
+                val reason = patchExec.transaction.rollbackReason ?: "Timeline invariant check failed"
+                val failTurn = AiCopilotTurn(
+                    id = UUID.randomUUID().toString(),
+                    prompt = promptLabel.take(120),
+                    summary = "Rolled back AI session: $reason",
+                    appliedCount = 0,
+                    skippedCount = patchExec.skippedCount,
+                    isError = true
+                )
+                _uiState.update {
+                    it.copy(
+                        aiMagicState = AiMagicEditState.Idle,
+                        aiCopilotHistory = (it.aiCopilotHistory + failTurn).takeLast(20)
+                    )
+                }
+                emit(EditorEvent.ShowMessage("AI edit rolled back safely: $reason"))
+                return@launch
+            }
+
+            val qcReport = withContext(Dispatchers.Default) {
+                AiPostEditVerifier.verifyAndAutoFix(
+                    beforeProject = currentProject,
+                    afterProject = updatedProject,
+                    safeZonePreset = safeZone,
+                    clipDigests = result.analysis.clipDigests,
+                    targetDurationSec = result.plan.targetDurationSec,
+                    autoFix = true
+                )
+            }
+
+            val stampedProject = qcReport.repairedProject.copy(
+                updatedAtMs = System.currentTimeMillis(),
+                revision = currentProject.revision + 1L
+            )
+            pushUndoSnapshot(currentProject, prevHistorySnapshot, label = "Undo AI Session")
 
             val firstCutId = if (usePatchMode) {
-                _uiState.value.activeClipId?.takeIf { id -> updatedProject.clips.any { it.id == id } }
-                    ?: updatedProject.clips.firstOrNull()?.id
+                _uiState.value.activeClipId?.takeIf { id -> stampedProject.clips.any { it.id == id } }
+                    ?: stampedProject.clips.firstOrNull()?.id
             } else {
-                updatedProject.clips.firstOrNull()?.id
+                stampedProject.clips.firstOrNull()?.id
             }
             val nextPlayheadMs = if (usePatchMode) {
-                _uiState.value.playheadMs.coerceIn(0L, updatedProject.totalDurationMs.coerceAtLeast(0L))
+                _uiState.value.playheadMs.coerceIn(0L, stampedProject.totalDurationMs.coerceAtLeast(0L))
             } else {
                 0L
             }
 
-            val message = if (patchExec != null) {
+            val baseMessage = if (patchExec != null) {
                 val detail = patchExec.summaryNotes.take(3).joinToString(" · ")
                 val skipTag = if (patchExec.skippedCount > 0) " (${patchExec.skippedCount} skipped)" else ""
                 if (detail.isNotBlank()) {
@@ -5786,24 +6099,34 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     "Applied ${patchExec.appliedCount} AI tool edits$skipTag."
                 }
             } else {
-                val cutCount = updatedProject.clips.size
-                val subCount = updatedProject.textOverlays.size
-                val gradeName = updatedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
+                val cutCount = stampedProject.clips.size
+                val subCount = stampedProject.textOverlays.size
+                val gradeName = stampedProject.clips.firstOrNull()?.colorGrade?.presetName ?: "Custom"
                 val cacheNote = if (result.analysis.usedCachedSrt) " · Reused saved SRT" else " · Saved SRT"
                 "Applied $cutCount cuts, $subCount captions & $gradeName color (${result.plan.aspectRatio})$cacheNote."
+            }
+            val autoFixNote = if (qcReport.autoFixedCount > 0) {
+                " Auto-fixed ${qcReport.autoFixedCount}: ${qcReport.autoFixedNotes.take(2).joinToString(", ")}."
+            } else ""
+            val message = if (qcReport.hasCritical) {
+                val critSummary = qcReport.criticalIssues.take(2).joinToString("; ") { it.message }
+                "QC warning (${qcReport.criticalIssues.size} critical): $critSummary.$autoFixNote"
+            } else {
+                baseMessage + autoFixNote
             }
 
             val turn = AiCopilotTurn(
                 id = UUID.randomUUID().toString(),
                 prompt = promptLabel.take(120),
                 summary = message,
-                appliedCount = patchExec?.appliedCount ?: updatedProject.clips.size,
-                skippedCount = patchExec?.skippedCount ?: 0
+                appliedCount = patchExec?.appliedCount ?: stampedProject.clips.size,
+                skippedCount = patchExec?.skippedCount ?: 0,
+                isError = qcReport.hasCritical
             )
 
             _uiState.update {
                 it.copy(
-                    project = updatedProject,
+                    project = stampedProject,
                     activeClipId = firstCutId,
                     activeAudioClipId = null,
                     activeTextId = null,
@@ -5833,26 +6156,114 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 !c.isImage && c.isReversed && (c.reversedCachePath.isNullOrBlank() || !File(c.reversedCachePath).exists())
             }
             if (pendingReverseClips.isNotEmpty()) {
+                val origClipsById = currentProject.clips.associateBy { it.id }
+                val origAudiosById = currentProject.audioTracks.associateBy { it.id }
                 launch {
                     pendingReverseClips.forEach { revClip ->
                         val outPath = revClip.reversedCachePath?.takeIf { it.isNotBlank() } ?: return@forEach
+                        val origClip = origClipsById[revClip.id]
+                        val srcPath = origClip?.cachePath ?: revClip.cachePath
+                        val srcTrimStart = origClip?.trimStartMs ?: revClip.trimStartMs
+                        val srcTrimDur = (origClip?.trimmedSourceMs ?: revClip.trimmedSourceMs).coerceAtLeast(250L)
+                        val srcHasAudio = origClip?.hasAudio ?: revClip.hasAudio
                         val outFile = File(outPath).apply { parentFile?.mkdirs() }
                         val ok = withContext(Dispatchers.IO) {
                             runCatching {
                                 MediaProcessor.ensureEngineInitialized()
                                 reverseSegmentToFile(
-                                    srcPath = revClip.cachePath,
-                                    startMs = revClip.trimStartMs,
-                                    durationMs = revClip.trimmedSourceMs,
-                                    hasAudio = revClip.hasAudio,
+                                    srcPath = srcPath,
+                                    startMs = srcTrimStart,
+                                    durationMs = srcTrimDur,
+                                    hasAudio = srcHasAudio,
                                     outFile = outFile
                                 )
                                 true
                             }.getOrDefault(false)
                         }
+                        val latestProj = _uiState.value.project ?: return@forEach
                         if (ok && outFile.exists() && outFile.length() > 0L) {
-                            _filmstrips.update { it - revClip.id }
-                            loadClipVisuals(revClip)
+                            val linkId = revClip.linkGroupId
+                            val patched = latestProj.copy(
+                                clips = latestProj.clips.map { c ->
+                                    if (c.id == revClip.id) {
+                                        c.copy(
+                                            isReversed = true,
+                                            reversedCachePath = outFile.absolutePath,
+                                            sourceDurationMs = srcTrimDur,
+                                            trimStartMs = 0L,
+                                            trimEndMs = srcTrimDur
+                                        )
+                                    } else c
+                                },
+                                audioTracks = if (linkId != null) {
+                                    latestProj.audioTracks.map { a ->
+                                        if (a.linkGroupId == linkId && !latestProj.isTrackLocked(a.trackId)) {
+                                            val audDur = (origAudiosById[a.id]?.trimmedSourceMs ?: a.trimmedSourceMs).coerceAtLeast(250L)
+                                            a.copy(
+                                                isReversed = true,
+                                                reversedCachePath = outFile.absolutePath,
+                                                durationMs = audDur,
+                                                trimStartMs = 0L,
+                                                trimEndMs = audDur
+                                            )
+                                        } else a
+                                    }
+                                } else latestProj.audioTracks
+                            ).ensureTracksAndClamp()
+                            _uiState.update { it.copy(project = patched, hasUnsavedChanges = true) }
+                            patched.clips.firstOrNull { it.id == revClip.id }?.let { updatedClip ->
+                                _filmstrips.update { it - revClip.id }
+                                loadClipVisuals(updatedClip)
+                            }
+                            if (linkId != null) {
+                                patched.audioTracks.firstOrNull { it.linkGroupId == linkId }?.let { updatedAud ->
+                                    loadAudioWaveform(updatedAud.id, updatedAud.effectivePlaybackPath, updatedAud.durationMs)
+                                }
+                            }
+                        } else {
+                            runCatching { outFile.delete() }
+                            val linkId = revClip.linkGroupId
+                            val durSec = (revClip.effectiveDurationMs / 1000.0).coerceAtLeast(0.25)
+                            val reverted = latestProj.copy(
+                                clips = latestProj.clips.map { c ->
+                                    if (c.id == revClip.id) {
+                                        val restoredKfs = origClip?.keyframes ?: c.keyframes.mapValues { (_, list) ->
+                                            list.map { kf -> kf.copy(timeOffsetSec = (durSec - kf.timeOffsetSec).coerceIn(0.0, durSec)) }
+                                                .sortedBy { it.timeOffsetSec }
+                                        }
+                                        c.copy(
+                                            isReversed = false,
+                                            reversedCachePath = origClip?.reversedCachePath,
+                                            sourceDurationMs = origClip?.sourceDurationMs ?: c.sourceDurationMs,
+                                            trimStartMs = origClip?.trimStartMs ?: c.trimStartMs,
+                                            trimEndMs = origClip?.trimEndMs ?: c.trimEndMs,
+                                            keyframes = restoredKfs
+                                        )
+                                    } else c
+                                },
+                                audioTracks = if (linkId != null) {
+                                    latestProj.audioTracks.map { a ->
+                                        if (a.linkGroupId == linkId && !latestProj.isTrackLocked(a.trackId)) {
+                                            val origAud = origAudiosById[a.id]
+                                            val audDurSec = (a.trimmedDurationMs / 1000.0).coerceAtLeast(0.25)
+                                            val restoredAudKfs = origAud?.keyframes ?: a.keyframes.mapValues { (_, list) ->
+                                                list.map { kf -> kf.copy(timeOffsetSec = (audDurSec - kf.timeOffsetSec).coerceIn(0.0, audDurSec)) }
+                                                    .sortedBy { it.timeOffsetSec }
+                                            }
+                                            a.copy(
+                                                isReversed = false,
+                                                reversedCachePath = origAud?.reversedCachePath,
+                                                durationMs = origAud?.durationMs ?: a.durationMs,
+                                                trimStartMs = origAud?.trimStartMs ?: a.trimStartMs,
+                                                trimEndMs = origAud?.trimEndMs ?: a.trimEndMs,
+                                                keyframes = restoredAudKfs
+                                            )
+                                        } else a
+                                    }
+                                } else latestProj.audioTracks
+                            ).ensureTracksAndClamp()
+                            _uiState.update { it.copy(project = reverted) }
+                            emit(EditorEvent.ShowMessage("Couldn't reverse '${revClip.displayName}'. Kept clip forward."))
                         }
                     }
                 }
@@ -6010,7 +6421,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 musicDurationMs = 0L,
                 forceRetranscribe = state.aiForceRetranscribe,
                 mode = AiServiceMode.SUBTITLES_ONLY,
-                detectMultiSpeaker = false,
+                detectMultiSpeaker = state.aiSubtitlesMultiSpeaker,
                 safeZonePresetLabel = state.safeZonePreset.label,
                 subtitleTargets = targets,
                 preferOfflineWhisper = useOfflineWhisper,
@@ -6043,11 +6454,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val subtitleTrackId = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
         val matchingSourceClips = if (sourceClip != null) {
             currentProject.clips.filter { c ->
-                !c.isImage && (
-                    c.effectivePlaybackPath == sourceClip.effectivePlaybackPath ||
-                        c.cachePath == sourceClip.cachePath ||
-                        (sourceClip.sourceUriString.isNotBlank() && c.sourceUriString == sourceClip.sourceUriString)
-                    )
+                !c.isImage && (c.id == sourceClip.id || (
+                    !c.isReversed && !c.muted && (
+                        c.effectivePlaybackPath == sourceClip.effectivePlaybackPath ||
+                            c.cachePath == sourceClip.cachePath ||
+                            (sourceClip.sourceUriString.isNotBlank() && c.sourceUriString == sourceClip.sourceUriString)
+                        )
+                    ))
             }.ifEmpty { listOf(sourceClip) }
         } else emptyList()
         val overlays = if (matchingSourceClips.isNotEmpty()) {
@@ -6079,14 +6492,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nonTargetOverlays = if (matchingSourceClips.isNotEmpty()) {
             currentProject.textOverlays.filterNot { ov ->
-                ov.isSubtitle && matchingSourceClips.any { mc ->
+                ov.isSubtitle && ov.trackId == subtitleTrackId && matchingSourceClips.any { mc ->
                     ov.startMs < mc.timelineEndMs && ov.endMs > mc.timelineStartMs
                 }
             }
         } else {
             val aud = sourceAudio!!
             currentProject.textOverlays.filterNot { ov ->
-                ov.isSubtitle && ov.startMs < aud.timelineEndMs && ov.endMs > aud.startOffsetMs
+                ov.isSubtitle && ov.trackId == subtitleTrackId &&
+                    ov.startMs < aud.timelineEndMs && ov.endMs > aud.startOffsetMs
             }
         }
         val updatedProject = currentProject.copy(
@@ -6121,23 +6535,48 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val subtitleTrackId = EditorTextOverlay.DEFAULT_SUBTITLE_TRACK_ID
         val newOverlays = mutableListOf<EditorTextOverlay>()
-        val coveredClips = mutableListOf<EditorClip>()
+        val coveredRanges = mutableListOf<LongRange>()
 
         for (clipRes in result.clipResults) {
-            val clip = currentProject.clips.firstOrNull { it.id == clipRes.clipId } ?: continue
-            coveredClips += clip
-            val mapped = AiTimelineBuilder.remapSourceCaptionsToTimeline(
-                captions = clipRes.captions,
-                timelineClips = listOf(clip),
-                subtitleTrackId = subtitleTrackId,
-                speechWindows = clipRes.speechWindows
-            )
-            newOverlays += mapped
+            val clip = currentProject.clips.firstOrNull { it.id == clipRes.clipId }
+            if (clip != null) {
+                coveredRanges += clip.timelineStartMs..clip.timelineEndMs
+                val mapped = AiTimelineBuilder.remapSourceCaptionsToTimeline(
+                    captions = clipRes.captions,
+                    timelineClips = listOf(clip),
+                    subtitleTrackId = subtitleTrackId,
+                    speechWindows = clipRes.speechWindows
+                )
+                newOverlays += mapped
+                continue
+            }
+            val aud = currentProject.audioTracks.firstOrNull { it.id == clipRes.clipId } ?: continue
+            coveredRanges += aud.startOffsetMs..aud.timelineEndMs
+            val safeSpeed = aud.speed.coerceAtLeast(0.1f)
+            val mappedAudio = clipRes.captions.mapNotNull { cue ->
+                val srcStartMs = (cue.startSec * 1000.0).toLong().coerceIn(aud.trimStartMs, aud.trimEndMs)
+                val srcEndMs = (cue.endSec * 1000.0).toLong().coerceIn(srcStartMs, aud.trimEndMs)
+                if (srcEndMs - srcStartMs < 100L) return@mapNotNull null
+                val tlStart = aud.startOffsetMs + ((srcStartMs - aud.trimStartMs) / safeSpeed).toLong()
+                val tlEnd = (aud.startOffsetMs + ((srcEndMs - aud.trimStartMs) / safeSpeed).toLong())
+                    .coerceAtLeast(tlStart + 150L)
+                EditorTextOverlay(
+                    trackId = subtitleTrackId,
+                    text = cue.text,
+                    startMs = tlStart,
+                    endMs = tlEnd,
+                    isSubtitle = true,
+                    speakerId = cue.speaker.coerceIn(1, 6),
+                    colorHex = SrtParser.speakerColorFor(cue.speaker),
+                    highlightedWordIndices = SubtitleHighlightUtil.indicesForHighlightWords(cue.text, cue.highlightWords)
+                )
+            }
+            newOverlays += mappedAudio
         }
 
         val preserved = currentProject.textOverlays.filterNot { ov ->
-            ov.isSubtitle && coveredClips.any { mc ->
-                ov.startMs < mc.timelineEndMs && ov.endMs > mc.timelineStartMs
+            ov.isSubtitle && ov.trackId == subtitleTrackId && coveredRanges.any { range ->
+                ov.startMs < range.last && ov.endMs > range.first
             }
         }
         val updatedProject = currentProject.copy(
@@ -6162,7 +6601,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         refreshCachedAiSrtInfo()
         val spkLabel = if (result.maxSpeakerCount > 1) " · ${result.maxSpeakerCount} speakers" else ""
         val skipLabel = if (result.skippedNonDialogueCount > 0) " · Skipped ${result.skippedNonDialogueCount} non-dialogue" else ""
-        val engineLabel = if (result.usedOfflineWhisper) " (Whisper Large v2 offline)" else ""
+        val engineLabel = if (result.usedOfflineWhisper) " (Offline Whisper)" else ""
         emit(
             EditorEvent.ShowMessage(
                 "Subtitled ${result.clipResults.size} clips (${newOverlays.size} cues)$spkLabel$skipLabel$engineLabel."

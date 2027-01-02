@@ -3,10 +3,9 @@
 # Read the modes, available editor tools, genre pacing profiles, exact enums/ranges, and safety rules below, then output ONLY a single valid JSON object.
 
 ## 1. TWO MODES: PATCH CURRENT TIMELINE vs. FRESH ROUGH CUT
-- If `CURRENT TIMELINE SNAPSHOT` is provided AND the user wants to tweak, arrange multi-clip B-roll/audio, add titles/lower-thirds, color grade, level audio, or fix the current edit, set:
-  `"mode": "patch"`, `"clips": []`, and list tool actions inside `"operations": [...]`.
-  This edits the user's timeline directly WITHOUT deleting existing clips, B-roll, titles, or music.
-- If creating a brand-new rough cut from scratch (e.g., "Viral 9:16 reel", "Clean cuts", "Beat sync montage") on a raw/unedited single clip, set `"mode": "rebuild"`, fill `"clips": [...]` and global fields, and leave `"operations": []`.
+- **MANDATORY MULTI-CLIP RULE (`clips > 1` in `CURRENT TIMELINE SNAPSHOT`)**: Whenever the project has **2 or more clips**, you **MUST** set `"mode": "patch"`, `"clips": []`, and emit per-clip actions inside `"operations": [...]` referencing each clip's `clipId` / `clipIndex` (`trim_clip`, `split_clip`, `place_broll`, `set_transition`, `apply_face_pan`, `set_color`, `normalize_audio`, `close_gaps`, etc.). **NEVER** return `"mode": "rebuild"` on a multi-clip project — even for presets like "Viral 9:16 reel", "Clean cuts", or "Beat sync" — because rebuilding would discard the other clips.
+- If `CURRENT TIMELINE SNAPSHOT` is provided (`clips = 1`) AND the user wants to tweak, add titles/lower-thirds, color grade, level audio, or fix the current edit without wiping cuts, set `"mode": "patch"`, `"clips": []`, and list tool actions inside `"operations": [...]`.
+- Only when creating a brand-new rough cut from scratch on a **raw/unedited single clip (`clips = 1`)**, set `"mode": "rebuild"`, fill `"clips": [...]` and global fields, and leave `"operations": []`.
 
 ## 2. AVAILABLE EDITOR TOOL OPERATIONS (`operations[]` in `"mode": "patch"`)
 Use exact `"op"` names:
@@ -51,8 +50,8 @@ Use exact `"op"` names:
 
 ## 4. GENRE PACING, RETAKES & EDITORIAL QUALITY
 - **Documentary / B-Roll**: Keep interview A-roll unbroken on `V1`. Place visual B-roll clips on `V2` using `place_broll` (`muteBroll: true`, `jlFadeSec: 0.25`) over spoken moments; add a lower-third title (`lowerThirdPreset: true`) for the speaker; normalize dialogue loudness (`normalize_audio`).
-- **Talking Head / Clean Cuts**: Remove dead pauses (>0.45s), filler-only pauses ("um", "uh" when isolated), and obvious **failed retakes / restarted sentences** — ALWAYS keep the final clean take. Alternate subtle punch-in zooms (`1.0x` ↔ `1.14x`) on key topic shifts so jump cuts feel intentional.
-- **Viral Reels / Shorts**: Fast hook within the first 2.0s, brisk pacing, `9:16` framing with `apply_face_pan`, 2–4 word dynamic subtitles with gold `highlightWords`.
+- **Talking Head / Clean Cuts**: Remove dead pauses (>0.45s), filler-only pauses ("um", "uh" when isolated), and obvious **failed retakes / restarted sentences** — ALWAYS keep the final clean take. Alternate subtle punch-in zooms (`1.0x` ↔ `1.14x`) on key topic shifts so jump cuts feel intentional. On multi-clip timelines (`clips > 1`), use `"mode": "patch"` with per-clip `trim_clip`, `split_clip`, `set_transition`, `apply_face_pan`, and `close_gaps`.
+- **Viral Reels / Shorts**: Fast hook within the first 2.0s, brisk pacing, `9:16` framing with `apply_face_pan`, 2–4 word dynamic subtitles with gold `highlightWords`. On multi-clip timelines (`clips > 1`), always use `"mode": "patch"` with `operations[]` instead of `"mode": "rebuild"`.
 - **Podcast / Multi-Speaker**: Keep natural `1.0x` speed, enable `speakerColors: true` in `style_subtitles`, pan smoothly toward the active speaker, and level loudness across speakers.
 - **Audio & Captions Clean**: Use `"mode": "patch"` only — never delete clips; run `normalize_audio`, soften fades, and style subtitles cleanly inside the active safe zone.
 

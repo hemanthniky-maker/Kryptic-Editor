@@ -17,6 +17,7 @@ import kotlin.math.roundToLong
 
 object AiFfmpegMapper {
 
+    @Deprecated("Legacy single-clip render pipeline; use EditorExporter.exportProject instead.")
     suspend fun render(
         context: Context,
         inputVideoPath: String,
@@ -89,6 +90,7 @@ object AiFfmpegMapper {
      * Translates an AiEditPlan into a single LGPL-safe FFmpeg argument array using
      * h264_mediacodec hardware video encoding and AAC audio encoding.
      */
+    @Deprecated("Legacy single-clip command builder; use EditorExporter instead.")
     fun buildCommand(
         inputVideoPath: String,
         inputWidth: Int,
@@ -196,7 +198,7 @@ object AiFfmpegMapper {
                     }
                     if (brightKfs.isNotEmpty()) {
                         val bExpr = KeyframeFfmpegCompiler.compileExpression(brightKfs, 0f, "t", 0.0, -0.5f, 0.5f)
-                        hueArgs += "b='($bExpr)*4.0'"
+                        hueArgs += "b='($bExpr)*2.0'"
                     }
                     add("hue=${hueArgs.joinToString(":")}")
                 }
@@ -333,6 +335,7 @@ object AiFfmpegMapper {
         return out.mapValues { (_, list) -> list.sortedBy { it.timeOffsetSec } }
     }
 
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildAnimatedZoomCropFilter(
         scaleKfs: List<Keyframe>,
         posXKfs: List<Keyframe>,
@@ -361,12 +364,13 @@ object AiFfmpegMapper {
             KeyframeFfmpegCompiler.compileExpression(posYKfs, 0f, "t", 0.0, -1f, 1f)
         } else "0"
 
-        // Always cover-crop within scaled overhang so panning never leaks black borders
-        val cropX = "clip((iw-$outW)/2+($xShiftExpr)*$outW,0,max(0,iw-$outW))"
-        val cropY = "clip((ih-$outH)/2+($yShiftExpr)*$outH,0,max(0,ih-$outH))"
+        // Always cover-crop within scaled overhang so panning matches preview direction without black borders
+        val cropX = "clip((iw-$outW)/2-($xShiftExpr)*$outW,0,max(0,iw-$outW))"
+        val cropY = "clip((ih-$outH)/2-($yShiftExpr)*$outH,0,max(0,ih-$outH))"
         return "scale=w='max($outW,trunc($outW*($scaleExpr)/2)*2)':h='max($outH,trunc($outH*($scaleExpr)/2)*2)':eval=frame,crop=$outW:$outH:'$cropX':'$cropY'"
     }
 
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildZoomPunchFilter(
         startZoom: Double,
         endZoom: Double,
@@ -385,6 +389,7 @@ object AiFfmpegMapper {
     /**
      * Builds the dynamic aspect-ratio crop expression using normalized subject center X.
      */
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildCropFilter(
         aspectRatio: String,
         cropCenterX: Double,
@@ -446,6 +451,7 @@ object AiFfmpegMapper {
      * LGPL-safe built-in FFmpeg color grading filters combining preset + fine Color adjustments
      * (colorbalance, hue, curves) — strictly avoids the missing/GPL 'eq' filter.
      */
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildPlanColorFilter(plan: AiEditPlan): String? {
         val grade = AiTimelineBuilder.buildColorGradeFromPlan(plan)
         if (grade.isNeutral) {
@@ -463,10 +469,10 @@ object AiFfmpegMapper {
             stages += "hue=s=${fmt2(grade.saturation.toDouble())}"
         }
         if (abs(grade.warmth) > 0.005f || abs(grade.tint) > 0.005f) {
-            val rs = fmt2((grade.warmth * 0.22f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
-            val gs = fmt2((-grade.tint * 0.18f).toDouble().coerceIn(-0.45, 0.45))
-            val bs = fmt2((-grade.warmth * 0.22f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
-            stages += "colorbalance=rs=$rs:gs=$gs:bs=$bs"
+            val rs = fmt2((grade.warmth * 0.18f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
+            val gs = fmt2((-grade.tint * 0.16f).toDouble().coerceIn(-0.45, 0.45))
+            val bs = fmt2((-grade.warmth * 0.18f + grade.tint * 0.08f).toDouble().coerceIn(-0.45, 0.45))
+            stages += "colorbalance=rs=$rs:gs=$gs:bs=$bs:rm=$rs:gm=$gs:bm=$bs:rh=$rs:gh=$gs:bh=$bs"
         }
         return stages.takeIf { it.isNotEmpty() }?.joinToString(",")
     }
@@ -475,6 +481,7 @@ object AiFfmpegMapper {
      * LGPL-safe built-in FFmpeg color grading filters (colorbalance, hue, curves)
      * — intentionally avoids the GPL/missing 'eq' filter in ffmpeg-kit-full.
      */
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildColorPresetFilter(colorPreset: String): String? = when (colorPreset.lowercase(Locale.US)) {
         "warm_vintage" ->
             "colorbalance=rs=0.08:gs=0.03:bs=-0.09:rm=0.06:bm=-0.06,hue=s=0.92,curves=m='0/0.02 0.25/0.24 0.75/0.78 1/0.98'"
@@ -485,6 +492,7 @@ object AiFfmpegMapper {
         else -> null
     }
 
+    @Deprecated("Legacy filter builder; use EditorExporter instead.")
     fun buildAtempoChain(speed: Double): List<String> {
         var remaining = speed.coerceIn(0.25, 4.0)
         val filters = mutableListOf<String>()

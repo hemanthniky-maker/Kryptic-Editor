@@ -5,6 +5,9 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AiEditOperation(
     val op: String = "",
+    val tempId: String? = null,
+    val createdClipId: String? = null,
+    val assetId: String? = null,
     val clipId: String? = null,
     val clipIndex: Int? = null,
     val toIndex: Int? = null,
@@ -81,6 +84,60 @@ data class AiEditOperation(
     val lowerThirdPreset: Boolean? = null,
     val subtitleLabel: String? = null,
     val applyFacePanKeyframes: Boolean? = null
+) {
+    /** Replaces any non-finite (NaN / ±Infinity) numeric field with null so downstream coerceIn never propagates NaN. */
+    fun sanitizeNonFinite(): AiEditOperation = copy(
+        atTimelineSec = atTimelineSec?.takeIf { it.isFinite() },
+        startSec = startSec?.takeIf { it.isFinite() },
+        endSec = endSec?.takeIf { it.isFinite() },
+        trimStartSec = trimStartSec?.takeIf { it.isFinite() },
+        trimEndSec = trimEndSec?.takeIf { it.isFinite() },
+        speed = speed?.takeIf { it.isFinite() },
+        scale = scale?.takeIf { it.isFinite() },
+        endScale = endScale?.takeIf { it.isFinite() },
+        offsetX = offsetX?.takeIf { it.isFinite() },
+        offsetY = offsetY?.takeIf { it.isFinite() },
+        freeRotationDeg = freeRotationDeg?.takeIf { it.isFinite() },
+        opacity = opacity?.takeIf { it.isFinite() },
+        fadeInSec = fadeInSec?.takeIf { it.isFinite() },
+        fadeOutSec = fadeOutSec?.takeIf { it.isFinite() },
+        transitionDurationSec = transitionDurationSec?.takeIf { it.isFinite() },
+        shakeIntensity = shakeIntensity?.takeIf { it.isFinite() },
+        timeOffsetSec = timeOffsetSec?.takeIf { it.isFinite() },
+        value = value?.takeIf { it.isFinite() },
+        brightness = brightness?.takeIf { it.isFinite() },
+        contrast = contrast?.takeIf { it.isFinite() },
+        saturation = saturation?.takeIf { it.isFinite() },
+        warmth = warmth?.takeIf { it.isFinite() },
+        tint = tint?.takeIf { it.isFinite() },
+        highlights = highlights?.takeIf { it.isFinite() },
+        shadows = shadows?.takeIf { it.isFinite() },
+        sharpen = sharpen?.takeIf { it.isFinite() },
+        vignette = vignette?.takeIf { it.isFinite() },
+        hslHue = hslHue?.takeIf { it.isFinite() },
+        hslSaturation = hslSaturation?.takeIf { it.isFinite() },
+        hslLuminance = hslLuminance?.takeIf { it.isFinite() },
+        normalizedX = normalizedX?.takeIf { it.isFinite() },
+        normalizedY = normalizedY?.takeIf { it.isFinite() },
+        fontSizeSp = fontSizeSp?.takeIf { it.isFinite() },
+        pillOpacity = pillOpacity?.takeIf { it.isFinite() },
+        volume = volume?.takeIf { it.isFinite() },
+        timelineStartSec = timelineStartSec?.takeIf { it.isFinite() },
+        durationSec = durationSec?.takeIf { it.isFinite() },
+        jlFadeSec = jlFadeSec?.takeIf { it.isFinite() },
+        targetDbfs = targetDbfs?.takeIf { it.isFinite() }
+    )
+}
+
+data class AiTransactionResult(
+    val beforeProject: EditorProject,
+    val afterProject: EditorProject,
+    val appliedOps: List<AiEditOperation>,
+    val failedOps: List<AiPlanValidationIssue>,
+    val skippedOps: List<AiPlanValidationIssue>,
+    val summaryNotes: List<String> = emptyList(),
+    val rolledBack: Boolean = false,
+    val rollbackReason: String? = null
 )
 
 data class AiToolExecutionResult(
@@ -88,5 +145,6 @@ data class AiToolExecutionResult(
     val appliedCount: Int,
     val skippedCount: Int = 0,
     val summaryNotes: List<String> = emptyList(),
-    val validationIssues: List<AiPlanValidationIssue> = emptyList()
+    val validationIssues: List<AiPlanValidationIssue> = emptyList(),
+    val transaction: AiTransactionResult? = null
 )

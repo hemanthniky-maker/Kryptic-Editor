@@ -32,10 +32,10 @@ object KeyframeFfmpegCompiler {
             return fmt(clamped.toDouble())
         }
 
-        val uExpr = if (abs(timeShiftSec) <= 1e-4) {
-            timeVar
-        } else {
-            "($timeVar-${fmt(timeShiftSec)})"
+        val uExpr = when {
+            abs(timeShiftSec) <= 1e-4 -> timeVar
+            timeShiftSec > 0.0 -> "($timeVar-${fmt(timeShiftSec)})"
+            else -> "($timeVar+${fmt(-timeShiftSec)})"
         }
 
         val lastVal = clampStatic(sorted.last().value, clampMin, clampMax).toDouble()
@@ -55,11 +55,12 @@ object KeyframeFfmpegCompiler {
                 fmt(v0)
             } else {
                 val pExpr = "clip(($uExpr-${fmt(t0)})/${fmt(span)},0,1)"
+                // Match KeyframeModel cubic-bezier curves: (0.42,0,1,1), (0,0,0.58,1), (0.42,0,0.58,1).
                 val easedFactor = when (k1.easing) {
                     EasingType.LINEAR -> pExpr
-                    EasingType.EASE_IN -> "(1-cos(PI/2*$pExpr))"
-                    EasingType.EASE_OUT -> "sin(PI/2*$pExpr)"
-                    EasingType.EASE_IN_OUT -> "0.5*(1-cos(PI*$pExpr))"
+                    EasingType.EASE_IN -> "pow($pExpr,1.68)"
+                    EasingType.EASE_OUT -> "(1-pow(1-$pExpr,1.68))"
+                    EasingType.EASE_IN_OUT -> "if(lt($pExpr,0.5),2*pow($pExpr,2),1-2*pow(1-$pExpr,2))"
                 }
                 "(${fmt(v0)}+(${fmt(dv)})*$easedFactor)"
             }

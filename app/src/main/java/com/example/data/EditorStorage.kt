@@ -20,8 +20,11 @@ import com.example.model.EditorTextOverlay
 import com.example.model.EditorTrack
 import com.example.model.EditorTrackType
 import com.example.model.EditorTransitionType
+import com.example.model.AssetStatus
 import com.example.model.HslBandShift
 import com.example.model.Keyframe
+import com.example.model.MediaAsset
+import com.example.model.MediaAssetType
 import com.example.model.TextAnimationStyle
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -159,7 +162,8 @@ object EditorStorage {
 
     private fun collectProjectMediaPaths(project: EditorProject): Set<String> =
         (project.clips.flatMap { listOfNotNull(it.cachePath, it.reversedCachePath) } +
-            project.audioTracks.flatMap { listOfNotNull(it.cachePath, it.reversedCachePath) }).toSet()
+            project.audioTracks.flatMap { listOfNotNull(it.cachePath, it.reversedCachePath) } +
+            project.mediaAssets.flatMap { listOfNotNull(it.cachePath.ifBlank { null }, it.thumbnailPath) }).toSet()
 
     private fun collectAllReferencedMediaPaths(
         context: Context,
@@ -520,11 +524,33 @@ object EditorStorage {
         }
     }
 
-    private fun encodeProject(p: EditorProject): JSONObject = JSONObject().apply {
+    internal fun encodeProject(p: EditorProject): JSONObject = JSONObject().apply {
         put("id", p.id)
         put("title", p.title)
         put("updatedAtMs", p.updatedAtMs)
+        put("revision", p.revision)
         put("aspectRatio", p.aspectRatio.name)
+        put("mediaAssets", JSONArray().apply {
+            p.mediaAssets.forEach { a ->
+                put(JSONObject().apply {
+                    put("assetId", a.assetId)
+                    put("sourceUriString", a.sourceUriString)
+                    put("cachePath", a.cachePath)
+                    put("displayName", a.displayName)
+                    put("mediaType", a.mediaType.name)
+                    put("durationMs", a.durationMs)
+                    put("width", a.width)
+                    put("height", a.height)
+                    put("fps", a.fps.toDouble())
+                    put("rotationDeg", a.rotationDeg)
+                    put("hasAudio", a.hasAudio)
+                    a.rmsDbfs?.let { put("rmsDbfs", it) }
+                    a.thumbnailPath?.let { put("thumbnailPath", it) }
+                    put("isAvailable", a.isAvailable)
+                    put("processingStatus", a.processingStatus.name)
+                })
+            }
+        })
         put("tracks", JSONArray().apply {
             p.tracks.forEach { tr ->
                 put(JSONObject().apply {
@@ -542,6 +568,7 @@ object EditorStorage {
             p.clips.forEach { c ->
                 put(JSONObject().apply {
                     put("id", c.id)
+                    c.assetId?.let { put("assetId", it) }
                     put("trackId", c.trackId)
                     put("timelineStartMs", c.timelineStartMs)
                     put("sourceUriString", c.sourceUriString)
@@ -644,6 +671,7 @@ object EditorStorage {
             p.audioTracks.forEach { a ->
                 put(JSONObject().apply {
                     put("id", a.id)
+                    a.assetId?.let { put("assetId", it) }
                     put("trackId", a.trackId)
                     put("sourceUriString", a.sourceUriString)
                     put("cachePath", a.cachePath)
@@ -669,7 +697,39 @@ object EditorStorage {
         })
     }
 
-    private fun decodeProject(o: JSONObject): EditorProject {
+    internal fun decodeProject(o: JSONObject): EditorProject {
+        val mediaAssets = mutableListOf<MediaAsset>()
+        val assetsArr = o.optJSONArray("mediaAssets")
+        if (assetsArr != null) {
+            for (i in 0 until assetsArr.length()) {
+                val a = assetsArr.optJSONObject(i) ?: continue
+                val mediaType = runCatching {
+                    MediaAssetType.valueOf(a.optString("mediaType", MediaAssetType.VIDEO.name))
+                }.getOrDefault(MediaAssetType.VIDEO)
+                val status = runCatching {
+                    AssetStatus.valueOf(a.optString("processingStatus", AssetStatus.READY.name))
+                }.getOrDefault(AssetStatus.READY)
+                val assetId = a.optString("assetId").ifBlank { java.util.UUID.randomUUID().toString() }
+                mediaAssets += MediaAsset(
+                    assetId = assetId,
+                    sourceUriString = a.optString("sourceUriString"),
+                    cachePath = a.optString("cachePath"),
+                    displayName = a.optString("displayName"),
+                    mediaType = mediaType,
+                    durationMs = a.optLong("durationMs", 0L).coerceAtLeast(0L),
+                    width = a.optInt("width", 0),
+                    height = a.optInt("height", 0),
+                    fps = a.optDouble("fps", 0.0).toFloat(),
+                    rotationDeg = a.optInt("rotationDeg", 0),
+                    hasAudio = a.optBoolean("hasAudio", false),
+                    rmsDbfs = if (a.has("rmsDbfs") && !a.isNull("rmsDbfs")) a.optDouble("rmsDbfs") else null,
+                    thumbnailPath = a.optString("thumbnailPath", "").ifBlank { null },
+                    isAvailable = a.optBoolean("isAvailable", true),
+                    processingStatus = status
+                )
+            }
+        }
+
         val tracks = mutableListOf<EditorTrack>()
         val tracksArr = o.optJSONArray("tracks")
         if (tracksArr != null) {
@@ -702,6 +762,7 @@ object EditorStorage {
                 val hasRev = c.optBoolean("isReversed", false) && revPath != null && File(revPath).exists()
                 val clipObj = EditorClip(
                     id = c.optString("id"),
+                    assetId = c.optString("assetId", "").ifBlank { null },
                     trackId = c.optString("trackId", EditorClip.DEFAULT_VIDEO_TRACK_ID).ifBlank { EditorClip.DEFAULT_VIDEO_TRACK_ID },
                     timelineStartMs = if (hasStart) c.optLong("timelineStartMs", 0L) else legacyCursorMs,
                     sourceUriString = c.optString("sourceUriString"),
@@ -826,6 +887,7 @@ object EditorStorage {
                 val hasRev = a.optBoolean("isReversed", false) && revPath != null && File(revPath).exists()
                 audios += EditorAudioTrack(
                     id = a.optString("id"),
+                    assetId = a.optString("assetId", "").ifBlank { null },
                     trackId = a.optString("trackId", EditorAudioTrack.DEFAULT_AUDIO_TRACK_ID).ifBlank { EditorAudioTrack.DEFAULT_AUDIO_TRACK_ID },
                     sourceUriString = a.optString("sourceUriString"),
                     cachePath = a.optString("cachePath"),
@@ -856,11 +918,13 @@ object EditorStorage {
             id = o.optString("id"),
             title = o.optString("title", "Untitled Edit"),
             updatedAtMs = o.optLong("updatedAtMs"),
+            revision = o.optLong("revision", 0L).coerceAtLeast(0L),
             aspectRatio = ratio,
             tracks = if (tracks.isEmpty()) EditorProject.defaultTracks() else tracks,
             clips = clips,
             textOverlays = texts,
-            audioTracks = audios
+            audioTracks = audios,
+            mediaAssets = mediaAssets
         ).ensureTracksAndClamp()
     }
 

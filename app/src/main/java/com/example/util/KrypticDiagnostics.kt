@@ -63,10 +63,20 @@ object KrypticDiagnostics {
     private var sessionStartMs: Long = System.currentTimeMillis()
 
     @Volatile
-    private var sessionStartElapsed: Long = SystemClock.elapsedRealtime()
+    private var sessionStartElapsed: Long = safeElapsedRealtime()
 
     @Volatile
     private var appVersionLabel: String = "unknown"
+
+    @Volatile
+    internal var eventListener: ((category: String, action: String, details: String, durationMs: Long?) -> Unit)? = null
+
+    @PublishedApi
+    internal fun safeElapsedRealtime(): Long = try {
+        SystemClock.elapsedRealtime()
+    } catch (_: RuntimeException) {
+        System.nanoTime() / 1_000_000L
+    }
 
     private val lastCoalescedMs = ConcurrentHashMap<String, Long>()
     private val timingTotals = ConcurrentHashMap<String, TimingSummaryEntry>()
@@ -92,7 +102,7 @@ object KrypticDiagnostics {
         if (!initialized.compareAndSet(false, true)) return
 
         sessionStartMs = System.currentTimeMillis()
-        sessionStartElapsed = SystemClock.elapsedRealtime()
+        sessionStartElapsed = safeElapsedRealtime()
         appVersionLabel = runCatching {
             val pi = appCtx.packageManager.getPackageInfo(appCtx.packageName, 0)
             "${pi.versionName ?: "?"} (${pi.longVersionCode})"
@@ -163,12 +173,13 @@ object KrypticDiagnostics {
         coalesceKey: String? = null
     ) {
         if (coalesceKey != null) {
-            val now = SystemClock.elapsedRealtime()
+            val now = safeElapsedRealtime()
             val prev = lastCoalescedMs[coalesceKey] ?: 0L
             if (now - prev < SCRUB_COALESCE_MS) return
             lastCoalescedMs[coalesceKey] = now
         }
         val cleanDetails = redactSecrets(details)
+        eventListener?.invoke(category, action, cleanDetails, durationMs)
         if (durationMs != null && durationMs >= 0L) {
             val key = "$category:$action"
             timingTotals.compute(key) { _, old ->
@@ -209,14 +220,14 @@ object KrypticDiagnostics {
         details: String = "",
         block: () -> T
     ): T {
-        val start = SystemClock.elapsedRealtime()
+        val start = safeElapsedRealtime()
         return try {
             val result = block()
-            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+            val elapsed = (safeElapsedRealtime() - start).coerceAtLeast(0L)
             log(category = category, action = action, details = details, durationMs = elapsed)
             result
         } catch (t: Throwable) {
-            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+            val elapsed = (safeElapsedRealtime() - start).coerceAtLeast(0L)
             log(
                 category = "error",
                 action = "$category:$action",
@@ -233,14 +244,14 @@ object KrypticDiagnostics {
         details: String = "",
         block: suspend () -> T
     ): T {
-        val start = SystemClock.elapsedRealtime()
+        val start = safeElapsedRealtime()
         return try {
             val result = block()
-            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+            val elapsed = (safeElapsedRealtime() - start).coerceAtLeast(0L)
             log(category = category, action = action, details = details, durationMs = elapsed)
             result
         } catch (t: Throwable) {
-            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+            val elapsed = (safeElapsedRealtime() - start).coerceAtLeast(0L)
             log(
                 category = "error",
                 action = "$category:$action",
@@ -252,7 +263,7 @@ object KrypticDiagnostics {
     }
 
     suspend fun buildReportText(context: Context): String = withContext(Dispatchers.IO) {
-        val elapsedSec = ((SystemClock.elapsedRealtime() - sessionStartElapsed).coerceAtLeast(0L)) / 1000.0
+        val elapsedSec = ((safeElapsedRealtime() - sessionStartElapsed).coerceAtLeast(0L)) / 1000.0
         val header = buildString {
             appendLine("=== Kryptic Editor Session Diagnostics Report ===")
             appendLine("Generated: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())}")
@@ -341,7 +352,7 @@ object KrypticDiagnostics {
         durationMs: Long?,
         details: String
     ): String {
-        val relMs = (SystemClock.elapsedRealtime() - sessionStartElapsed).coerceAtLeast(0L)
+        val relMs = (safeElapsedRealtime() - sessionStartElapsed).coerceAtLeast(0L)
         val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
         return buildString {
             append('{')

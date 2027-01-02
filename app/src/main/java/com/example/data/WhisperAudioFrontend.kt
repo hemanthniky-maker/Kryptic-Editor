@@ -35,11 +35,12 @@ object WhisperAudioFrontend {
     const val CHUNK_SECONDS = 30
     const val CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS // 480_000
     const val N_FFT = 400
-    const val FFT_SIZE = 512 // next power of 2 for radix-2 FFT
+    const val FFT_SIZE = N_FFT // exact Whisper 400-sample STFT
+    private const val BLUESTEIN_M = 1024 // next power of 2 >= 2 * N_FFT - 1
     const val HOP_LENGTH = 160
     const val N_MELS = 80
     const val N_FRAMES = 3000 // CHUNK_SAMPLES / HOP_LENGTH
-    const val N_FREQ_BINS = FFT_SIZE / 2 + 1 // 257 (matches FFT_SIZE=512)
+    const val N_FREQ_BINS = N_FFT / 2 + 1 // 201 (matches OpenAI Whisper n_fft=400)
 
     // OpenAI whisper-large-v2 exact multilingual special token IDs (config.json / generation_config.json)
     const val TOKEN_EOT = 50257 // <|endoftext|>
@@ -57,29 +58,162 @@ object WhisperAudioFrontend {
     const val TOKEN_TIMESTAMP_END = 51864 // <|30.00|>
     const val TOKEN_SPACE = 220 // single space in begin_suppress_tokens
 
+    /**
+     * Model-aware special token IDs. Whisper Large v3 / v3-turbo adds `<|yue|>` at 50358,
+     * shifting translate/transcribe/no_speech/no_timestamps/timestamps up by +1.
+     */
+    data class WhisperTokenConfig(
+        val eot: Int = TOKEN_EOT,
+        val sot: Int = TOKEN_SOT,
+        val langBegin: Int = TOKEN_LANG_BEGIN,
+        val langEnd: Int = TOKEN_LANG_END,
+        val langEn: Int = TOKEN_LANG_EN,
+        val translate: Int = TOKEN_TRANSLATE,
+        val transcribe: Int = TOKEN_TRANSCRIBE,
+        val startOfLm: Int = TOKEN_START_OF_LM,
+        val startOfPrev: Int = TOKEN_START_OF_PREV,
+        val noSpeech: Int = TOKEN_NO_SPEECH,
+        val noTimestamps: Int = TOKEN_NO_TIMESTAMPS,
+        val timestampBegin: Int = TOKEN_TIMESTAMP_BEGIN,
+        val timestampEnd: Int = TOKEN_TIMESTAMP_END,
+        val space: Int = TOKEN_SPACE
+    ) {
+        companion object {
+            val V2_MULTILINGUAL = WhisperTokenConfig()
+            val V3_TURBO = WhisperTokenConfig(
+                eot = 50257,
+                sot = 50258,
+                langBegin = 50259,
+                langEnd = 50358,
+                langEn = 50259,
+                translate = 50359,
+                transcribe = 50360,
+                startOfLm = 50361,
+                startOfPrev = 50362,
+                noSpeech = 50363,
+                noTimestamps = 50364,
+                timestampBegin = 50365,
+                timestampEnd = 51865,
+                space = 220
+            )
+
+            fun forModel(model: com.example.model.OfflineWhisperModel): WhisperTokenConfig =
+                if (model == com.example.model.OfflineWhisperModel.LARGE_V3_TURBO) V3_TURBO else V2_MULTILINGUAL
+
+            /**
+             * Overrides token IDs from `added_tokens.json` (`{"<|transcribe|>": 50360, ...}`) or
+             * `vocab.json` when special tokens are explicitly listed.
+             */
+            fun fromTokenMap(tokenToId: Map<String, Int>, fallback: WhisperTokenConfig): WhisperTokenConfig {
+                val eot = tokenToId["<|endoftext|>"] ?: fallback.eot
+                val sot = tokenToId["<|startoftranscript|>"] ?: fallback.sot
+                val langEn = tokenToId["<|en|>"] ?: fallback.langEn
+                val translate = tokenToId["<|translate|>"] ?: fallback.translate
+                val transcribe = tokenToId["<|transcribe|>"] ?: fallback.transcribe
+                val startOfLm = tokenToId["<|startoflm|>"] ?: fallback.startOfLm
+                val startOfPrev = tokenToId["<|startofprev|>"] ?: fallback.startOfPrev
+                val noSpeech = tokenToId["<|nospeech|>"] ?: fallback.noSpeech
+                val noTimestamps = tokenToId["<|notimestamps|>"] ?: fallback.noTimestamps
+                val tsBegin = tokenToId["<|0.00|>"] ?: fallback.timestampBegin
+                val tsEnd = tokenToId["<|30.00|>"] ?: (tsBegin + 1500)
+                val langEnd = (translate - 1).coerceAtLeast(langEn)
+                return WhisperTokenConfig(
+                    eot = eot,
+                    sot = sot,
+                    langBegin = langEn,
+                    langEnd = langEnd,
+                    langEn = langEn,
+                    translate = translate,
+                    transcribe = transcribe,
+                    startOfLm = startOfLm,
+                    startOfPrev = startOfPrev,
+                    noSpeech = noSpeech,
+                    noTimestamps = noTimestamps,
+                    timestampBegin = tsBegin,
+                    timestampEnd = tsEnd,
+                    space = fallback.space
+                )
+            }
+
+            fun fromAddedTokensJson(jsonText: String, fallback: WhisperTokenConfig): WhisperTokenConfig {
+                val json = Json { ignoreUnknownKeys = true; isLenient = true }
+                val root = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull()
+                    ?: return fallback
+                val map = HashMap<String, Int>(root.size)
+                for ((k, v) in root) {
+                    val id = v.jsonPrimitive.intOrNull ?: continue
+                    map[k] = id
+                }
+                return if (map.isEmpty()) fallback else fromTokenMap(map, fallback)
+            }
+        }
+    }
+
+    private class SparseMelBand(
+        val startBin: Int,
+        val endBin: Int,
+        val weights: FloatArray
+    )
+
     private val hannWindow: FloatArray by lazy {
         FloatArray(N_FFT) { n ->
             (0.5 * (1.0 - cos(2.0 * PI * n / N_FFT))).toFloat()
         }
     }
 
-    private val melFilterbankCache = java.util.concurrent.ConcurrentHashMap<Int, Array<FloatArray>>()
+    private val melFilterbankCache = java.util.concurrent.ConcurrentHashMap<Int, Array<SparseMelBand>>()
 
-    private fun getMelFilterbank(nMels: Int): Array<FloatArray> =
+    private fun getMelFilterbank(nMels: Int): Array<SparseMelBand> =
         melFilterbankCache.getOrPut(nMels) {
-            buildWhisperMelFilterbank(
+            buildSparseWhisperMelFilterbank(
                 sampleRate = SAMPLE_RATE,
-                nFft = FFT_SIZE,
+                nFft = N_FFT,
                 nMels = nMels
             )
         }
 
     private val fftCos: FloatArray by lazy {
-        FloatArray(FFT_SIZE / 2) { k -> cos(-2.0 * PI * k / FFT_SIZE).toFloat() }
+        FloatArray(BLUESTEIN_M / 2) { k -> cos(-2.0 * PI * k / BLUESTEIN_M).toFloat() }
     }
 
     private val fftSin: FloatArray by lazy {
-        FloatArray(FFT_SIZE / 2) { k -> sin(-2.0 * PI * k / FFT_SIZE).toFloat() }
+        FloatArray(BLUESTEIN_M / 2) { k -> sin(-2.0 * PI * k / BLUESTEIN_M).toFloat() }
+    }
+
+    private val chirpCos: FloatArray by lazy {
+        val mod = 2L * N_FFT.toLong()
+        FloatArray(N_FFT) { n ->
+            val sq = (n.toLong() * n.toLong()) % mod
+            cos(-PI * sq.toDouble() / N_FFT.toDouble()).toFloat()
+        }
+    }
+
+    private val chirpSin: FloatArray by lazy {
+        val mod = 2L * N_FFT.toLong()
+        FloatArray(N_FFT) { n ->
+            val sq = (n.toLong() * n.toLong()) % mod
+            sin(-PI * sq.toDouble() / N_FFT.toDouble()).toFloat()
+        }
+    }
+
+    private val bluesteinBReal: FloatArray by lazy { computeBluesteinKernel().first }
+    private val bluesteinBImag: FloatArray by lazy { computeBluesteinKernel().second }
+
+    private fun computeBluesteinKernel(): Pair<FloatArray, FloatArray> {
+        val bR = FloatArray(BLUESTEIN_M)
+        val bI = FloatArray(BLUESTEIN_M)
+        bR[0] = chirpCos[0]
+        bI[0] = -chirpSin[0]
+        for (k in 1 until N_FFT) {
+            val cr = chirpCos[k]
+            val ci = -chirpSin[k]
+            bR[k] = cr
+            bI[k] = ci
+            bR[BLUESTEIN_M - k] = cr
+            bI[BLUESTEIN_M - k] = ci
+        }
+        fftRadix2(bR, bI)
+        return bR to bI
     }
 
     private val byteDecoder: Map<Char, Int> by lazy { buildGpt2ByteDecoder() }
@@ -96,22 +230,11 @@ object WhisperAudioFrontend {
         "captions by",
         "amara.org",
         "www.",
-        "transcribed by",
-        "bye",
-        "bye bye",
-        "you",
-        "thank you",
-        "thanks",
-        "uh",
-        "um",
-        "hm",
-        "hmm",
-        "oh",
-        "ah"
+        "transcribed by"
     )
 
     private val bracketNoiseRegex = Regex("""^\s*[\[(].*[\])]\s*$""")
-    private val nonWordRegex = Regex("""[^\p{L}\p{N}\s']+""")
+    private val nonWordRegex = Regex("""[^\p{L}\p{M}\p{N}\s']+""")
     private val multiSpaceRegex = Regex("""\s+""")
 
     /**
@@ -194,12 +317,16 @@ object WhisperAudioFrontend {
     /**
      * Returns the last emitted Whisper timestamp token inside a chunk (in seconds), or null if none.
      */
-    fun findLastTimestampSec(generatedTokens: List<Int>, chunkDurationSec: Double): Double? {
+    fun findLastTimestampSec(
+        generatedTokens: List<Int>,
+        chunkDurationSec: Double,
+        tokenConfig: WhisperTokenConfig = WhisperTokenConfig.V2_MULTILINGUAL
+    ): Double? {
         var lastTs: Double? = null
         for (tok in generatedTokens) {
-            if (tok == TOKEN_EOT) break
-            if (tok in TOKEN_TIMESTAMP_BEGIN..TOKEN_TIMESTAMP_END) {
-                lastTs = ((tok - TOKEN_TIMESTAMP_BEGIN) * 0.02).coerceIn(0.0, chunkDurationSec)
+            if (tok == tokenConfig.eot) break
+            if (tok in tokenConfig.timestampBegin..tokenConfig.timestampEnd) {
+                lastTs = ((tok - tokenConfig.timestampBegin) * 0.02).coerceIn(0.0, chunkDurationSec)
             }
         }
         return lastTs
@@ -254,11 +381,12 @@ object WhisperAudioFrontend {
 
         // Reflect padding for center=True STFT (pad = N_FFT / 2 = 200)
         val pad = N_FFT / 2
-        val real = FloatArray(FFT_SIZE)
-        val imag = FloatArray(FFT_SIZE)
+        val aReal = FloatArray(BLUESTEIN_M)
+        val aImag = FloatArray(BLUESTEIN_M)
         val magSq = FloatArray(N_FREQ_BINS)
         val logMel = FloatArray(safeMels * N_FRAMES)
         var maxVal = Float.NEGATIVE_INFINITY
+        val invM = 1f / BLUESTEIN_M.toFloat()
 
         for (frame in 0 until N_FRAMES) {
             val center = frame * HOP_LENGTH
@@ -267,30 +395,48 @@ object WhisperAudioFrontend {
                 if (idx < 0) idx = -idx
                 if (idx >= padded.size) idx = padded.size - 2 - (idx - padded.size)
                 idx = idx.coerceIn(0, padded.lastIndex)
-                real[i] = padded[idx] * hannWindow[i]
-                imag[i] = 0f
+                val windowed = padded[idx] * hannWindow[i]
+                aReal[i] = windowed * chirpCos[i]
+                aImag[i] = windowed * chirpSin[i]
             }
-            for (i in N_FFT until FFT_SIZE) {
-                real[i] = 0f
-                imag[i] = 0f
+            for (i in N_FFT until BLUESTEIN_M) {
+                aReal[i] = 0f
+                aImag[i] = 0f
             }
 
-            fftRadix2(real, imag)
+            // Bluestein exact 400-point DFT via radix-2 convolution of length 1024
+            fftRadix2(aReal, aImag)
+            for (i in 0 until BLUESTEIN_M) {
+                val ar = aReal[i]
+                val ai = aImag[i]
+                val br = bluesteinBReal[i]
+                val bi = bluesteinBImag[i]
+                aReal[i] = ar * br - ai * bi
+                // Negate imaginary part in-place to prepare for conjugate-FFT inverse transform
+                aImag[i] = -(ar * bi + ai * br)
+            }
+            fftRadix2(aReal, aImag)
 
             for (k in 0 until N_FREQ_BINS) {
-                val r = real[k]
-                val im = imag[k]
+                val cr = aReal[k] * invM
+                val ci = -aImag[k] * invM
+                val chR = chirpCos[k]
+                val chI = chirpSin[k]
+                val r = cr * chR - ci * chI
+                val im = cr * chI + ci * chR
                 magSq[k] = r * r + im * im
             }
 
             for (m in 0 until safeMels) {
-                val weights = filterbank[m]
+                val band = filterbank[m]
+                val w = band.weights
                 var sum = 0f
-                for (k in 0 until N_FREQ_BINS) {
-                    sum += weights[k] * magSq[k]
+                var j = 0
+                for (k in band.startBin..band.endBin) {
+                    sum += w[j++] * magSq[k]
                 }
                 val clamped = max(sum, 1e-10f)
-                val logVal = (ln(clamped.toDouble()) / ln(10.0)).toFloat()
+                val logVal = log10(clamped.toDouble()).toFloat()
                 logMel[m * N_FRAMES + frame] = logVal
                 if (logVal > maxVal) maxVal = logVal
             }
@@ -323,10 +469,14 @@ object WhisperAudioFrontend {
     /**
      * Decodes a sequence of non-special GPT-2 byte-level BPE tokens back into a UTF-8 string.
      */
-    fun decodeTokenIds(tokenIds: List<Int>, idToToken: Map<Int, String>): String {
+    fun decodeTokenIds(
+        tokenIds: List<Int>,
+        idToToken: Map<Int, String>,
+        tokenConfig: WhisperTokenConfig = WhisperTokenConfig.V2_MULTILINGUAL
+    ): String {
         val out = ByteArrayOutputStream()
         for (id in tokenIds) {
-            if (id >= TOKEN_EOT) continue
+            if (id >= tokenConfig.eot) continue
             val raw = idToToken[id] ?: continue
             for (ch in raw) {
                 val b = byteDecoder[ch]
@@ -352,7 +502,8 @@ object WhisperAudioFrontend {
         generatedTokens: List<Int>,
         idToToken: Map<Int, String>,
         chunkOffsetSec: Double,
-        chunkDurationSec: Double
+        chunkDurationSec: Double,
+        tokenConfig: WhisperTokenConfig = WhisperTokenConfig.V2_MULTILINGUAL
     ): List<AiCaptionPlan> {
         if (generatedTokens.isEmpty()) return emptyList()
         val rawSegments = mutableListOf<Triple<Double, Double, String>>()
@@ -360,13 +511,13 @@ object WhisperAudioFrontend {
         val curWords = mutableListOf<Int>()
 
         for (tok in generatedTokens) {
-            if (tok == TOKEN_EOT) break
-            if (tok in TOKEN_TIMESTAMP_BEGIN..TOKEN_TIMESTAMP_END) {
-                val ts = ((tok - TOKEN_TIMESTAMP_BEGIN) * 0.02).coerceIn(0.0, chunkDurationSec)
+            if (tok == tokenConfig.eot) break
+            if (tok in tokenConfig.timestampBegin..tokenConfig.timestampEnd) {
+                val ts = ((tok - tokenConfig.timestampBegin) * 0.02).coerceIn(0.0, chunkDurationSec)
                 if (curStart == null) {
                     curStart = ts
                 } else if (curWords.isNotEmpty() && ts > curStart + 0.08) {
-                    val text = decodeTokenIds(curWords, idToToken)
+                    val text = decodeTokenIds(curWords, idToToken, tokenConfig)
                     if (text.isNotBlank() && !isLikelyHallucinatedOrNonSpeech(text)) {
                         rawSegments += Triple(curStart, ts, text)
                     }
@@ -375,13 +526,13 @@ object WhisperAudioFrontend {
                 } else {
                     curStart = ts
                 }
-            } else if (tok < TOKEN_EOT) {
+            } else if (tok < tokenConfig.eot) {
                 curWords += tok
             }
         }
         // Flush trailing text if Whisper stopped cleanly without closing timestamp
         if (curWords.isNotEmpty()) {
-            val text = decodeTokenIds(curWords, idToToken)
+            val text = decodeTokenIds(curWords, idToToken, tokenConfig)
             val start = curStart ?: 0.0
             if (text.isNotBlank() && !isLikelyHallucinatedOrNonSpeech(text)) {
                 val estWordCount = text.split(multiSpaceRegex).count { it.isNotBlank() }.coerceAtLeast(1)
@@ -412,9 +563,15 @@ object WhisperAudioFrontend {
             } else {
                 val totalChars = words.sumOf { it.length.coerceAtLeast(1) }.toDouble()
                 var cursor = absStart
-                words.chunked(maxWordsPerCue).forEach { group ->
+                val groups = words.chunked(maxWordsPerCue)
+                groups.forEachIndexed { idx, group ->
+                    if (cursor >= absEnd) return@forEachIndexed
                     val share = group.sumOf { it.length.coerceAtLeast(1) }.toDouble() / totalChars
-                    val cueEnd = (cursor + segDur * share).coerceAtMost(absEnd).coerceAtLeast(cursor + 0.25)
+                    val cueEnd = if (idx == groups.lastIndex) {
+                        absEnd
+                    } else {
+                        (cursor + segDur * share).coerceAtLeast(cursor + 0.25).coerceAtMost(absEnd)
+                    }
                     val cueText = group.joinToString(" ")
                     if (!isLikelyHallucinatedOrNonSpeech(cueText)) {
                         cues += AiCaptionPlan(
@@ -446,9 +603,8 @@ object WhisperAudioFrontend {
             .replace(multiSpaceRegex, " ")
             .trim()
         if (normalized.isEmpty()) return true
-        if (normalized.length <= 1) return true
         if (normalized in hallucinationPatterns) return true
-        if (isSingleCueInClip && normalized in setOf("okay", "yes", "no", "hey", "hello", "hi", "music", "applause", "laughter", "silence", "inaudible")) {
+        if (isSingleCueInClip && normalized in setOf("music", "applause", "laughter", "silence", "inaudible")) {
             return true
         }
         // Catch repetitive loops like "the the the the" or "go go go go"
@@ -567,9 +723,14 @@ object WhisperAudioFrontend {
         val segDur = (cue.endSec - cue.startSec).coerceAtLeast(0.35)
         val totalChars = words.sumOf { it.length.coerceAtLeast(1) }.toDouble()
         var cursor = cue.startSec
-        return targetGroups.map { group ->
+        return targetGroups.mapIndexedNotNull { idx, group ->
+            if (cursor >= cue.endSec) return@mapIndexedNotNull null
             val share = group.sumOf { it.length.coerceAtLeast(1) }.toDouble() / totalChars
-            val cueEnd = (cursor + segDur * share).coerceAtMost(cue.endSec).coerceAtLeast(cursor + 0.25)
+            val cueEnd = if (idx == targetGroups.lastIndex) {
+                cue.endSec
+            } else {
+                (cursor + segDur * share).coerceAtLeast(cursor + 0.25).coerceAtMost(cue.endSec)
+            }
             val built = cue.copy(
                 startSec = round2(cursor),
                 endSec = round2(cueEnd),
@@ -642,11 +803,11 @@ object WhisperAudioFrontend {
     /**
      * Builds the Slaney-normalized 80-mel triangular filterbank identical to librosa / OpenAI Whisper.
      */
-    private fun buildWhisperMelFilterbank(
+    private fun buildSparseWhisperMelFilterbank(
         sampleRate: Int,
         nFft: Int,
         nMels: Int
-    ): Array<FloatArray> {
+    ): Array<SparseMelBand> {
         val nFreqs = nFft / 2 + 1
         val freqBins = DoubleArray(nFreqs) { k -> (k.toDouble() * sampleRate) / nFft.toDouble() }
         val fMinMel = hzToMelSlaney(0.0)
@@ -655,24 +816,35 @@ object WhisperAudioFrontend {
             fMinMel + (fMaxMel - fMinMel) * i.toDouble() / (nMels + 1).toDouble()
         }
         val hzPoints = DoubleArray(nMels + 2) { i -> melToHzSlaney(melPoints[i]) }
-        val filters = Array(nMels) { FloatArray(nFreqs) }
-
-        for (m in 0 until nMels) {
+        return Array(nMels) { m ->
             val fLeft = hzPoints[m]
             val fCenter = hzPoints[m + 1]
             val fRight = hzPoints[m + 2]
             val enorm = 2.0 / (fRight - fLeft).coerceAtLeast(1e-9)
+            var first = -1
+            var last = -1
+            val dense = FloatArray(nFreqs)
             for (k in 0 until nFreqs) {
                 val f = freqBins[k]
-                val w = when {
-                    f < fLeft || f > fRight -> 0.0
-                    f <= fCenter -> (f - fLeft) / (fCenter - fLeft).coerceAtLeast(1e-9)
-                    else -> (fRight - f) / (fRight - fCenter).coerceAtLeast(1e-9)
+                if (f < fLeft || f > fRight) continue
+                val w = if (f <= fCenter) {
+                    (f - fLeft) / (fCenter - fLeft).coerceAtLeast(1e-9)
+                } else {
+                    (fRight - f) / (fRight - fCenter).coerceAtLeast(1e-9)
                 }
-                filters[m][k] = (w * enorm).toFloat()
+                val scaled = (w * enorm).toFloat()
+                if (scaled > 0f) {
+                    dense[k] = scaled
+                    if (first < 0) first = k
+                    last = k
+                }
+            }
+            if (first < 0) {
+                SparseMelBand(0, -1, FloatArray(0))
+            } else {
+                SparseMelBand(first, last, dense.copyOfRange(first, last + 1))
             }
         }
-        return filters
     }
 
     private fun hzToMelSlaney(hz: Double): Double {

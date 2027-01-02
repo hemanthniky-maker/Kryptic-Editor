@@ -2,11 +2,14 @@ package com.example.data
 
 import com.example.model.AiEditOperation
 import com.example.model.AiPlanValidationIssue
+import com.example.model.AssetStatus
 import com.example.model.EditorClip
 import com.example.model.EditorProject
 import com.example.model.EditorTrackType
+import com.example.model.MediaAssetType
 import com.example.model.SafeZoneGeometry
 import com.example.model.SafeZonePreset
+import com.example.util.KrypticDiagnostics
 import java.util.Locale
 import kotlin.math.abs
 
@@ -52,7 +55,9 @@ object AiPlanValidator {
         "place_audio_sfx",
         "freeze_frame",
         "normalize_audio",
-        "apply_face_pan"
+        "apply_face_pan",
+        "insert_clip_from_asset",
+        "insert_audio_from_asset"
     )
 
     fun validate(
@@ -83,8 +88,38 @@ object AiPlanValidator {
             "detach_audio", "freeze_frame", "apply_face_pan"
         )
 
+        val strictClipIdOps = setOf(
+            "split_clip", "trim_clip", "delete_clip", "duplicate_clip", "freeze_frame", "place_broll"
+        )
+        val strictTextIdOps = setOf("update_text", "delete_text")
+
         var potentialNewClips = 0
         var potentialNewTexts = 0
+        val deletedClipIds = mutableSetOf<String>()
+        val deletedTextIds = mutableSetOf<String>()
+        val knownTempClipIds = mutableSetOf<String>()
+        val knownTempTextIds = mutableSetOf<String>()
+        val knownTempAudioIds = mutableSetOf<String>()
+
+        fun resolveLiveClip(clipId: String?, clipIndex: Int?): EditorClip? {
+            if (!clipId.isNullOrBlank()) {
+                return sortedClips.firstOrNull { it.id == clipId && it.id !in deletedClipIds }
+            }
+            if (clipIndex != null) {
+                return sortedClips.getOrNull(clipIndex)?.takeIf { it.id !in deletedClipIds }
+            }
+            return null
+        }
+
+        fun resolveLiveText(textId: String?, textIndex: Int?): com.example.model.EditorTextOverlay? {
+            if (!textId.isNullOrBlank()) {
+                return project.textOverlays.firstOrNull { it.id == textId && it.id !in deletedTextIds }
+            }
+            if (textIndex != null) {
+                return nonSubTexts.getOrNull(textIndex)?.takeIf { it.id !in deletedTextIds }
+            }
+            return null
+        }
 
         operations.forEachIndexed { idx, op ->
             val kind = op.op.trim().lowercase(Locale.US)
@@ -97,21 +132,37 @@ object AiPlanValidator {
                 return@forEachIndexed
             }
 
-            // Validate clip target existence & lock state for single-clip ops
-            val resolvedClip: EditorClip? = if (kind in requiresSingleClip ||
-                (kind in clipTargetedOps && (!op.clipId.isNullOrBlank() && !op.clipId.equals("all", true) || op.clipIndex != null))
+            // Validate clip target existence & lock state (strict stable IDs for structural mutations)
+            val requestedClipId = op.clipId?.trim().orEmpty()
+            val isTempClipRef = requestedClipId.isNotEmpty() && requestedClipId in knownTempClipIds
+            if (kind in strictClipIdOps && requestedClipId.isEmpty()) {
+                issues += AiPlanValidationIssue(
+                    idx,
+                    kind,
+                    "Missing required stable clipId for $kind (index fallback disabled)"
+                )
+                return@forEachIndexed
+            }
+
+            val resolvedClip: EditorClip? = if (isTempClipRef) {
+                null
+            } else if (kind in strictClipIdOps) {
+                resolveLiveClip(requestedClipId, null)
+            } else if (kind in requiresSingleClip ||
+                (kind in clipTargetedOps && (requestedClipId.isNotEmpty() && !requestedClipId.equals("all", true) || op.clipIndex != null))
             ) {
-                resolveClipStrict(sortedClips, op.clipId, op.clipIndex)
+                resolveLiveClip(op.clipId, op.clipIndex)
             } else {
                 null
             }
-            val isDeferredNewClipIndex = op.clipId.isNullOrBlank() &&
+            val isDeferredNewClipIndex = kind !in strictClipIdOps &&
+                op.clipId.isNullOrBlank() &&
                 op.clipIndex != null &&
                 op.clipIndex >= sortedClips.size &&
                 op.clipIndex < sortedClips.size + potentialNewClips
 
             if (kind in requiresSingleClip) {
-                if (resolvedClip == null && !isDeferredNewClipIndex) {
+                if (resolvedClip == null && !isTempClipRef && !isDeferredNewClipIndex) {
                     issues += AiPlanValidationIssue(
                         idx,
                         kind,
@@ -129,8 +180,8 @@ object AiPlanValidator {
                 }
             } else if (kind in clipTargetedOps) {
                 val hasExplicitAudioOnly = (kind == "set_fades" || kind == "set_audio" || kind == "normalize_audio") && !op.audioId.isNullOrBlank()
-                if (!hasExplicitAudioOnly && (!op.clipId.isNullOrBlank() && !op.clipId.equals("all", true) || op.clipIndex != null)) {
-                    if (resolvedClip == null && !isDeferredNewClipIndex) {
+                if (!hasExplicitAudioOnly && ((requestedClipId.isNotEmpty() && !requestedClipId.equals("all", true)) || op.clipIndex != null)) {
+                    if (resolvedClip == null && !isTempClipRef && !isDeferredNewClipIndex) {
                         issues += AiPlanValidationIssue(
                             idx,
                             kind,
@@ -233,7 +284,7 @@ object AiPlanValidator {
                             op.textIndex != null &&
                             op.textIndex >= nonSubTexts.size &&
                             op.textIndex < nonSubTexts.size + potentialNewTexts
-                        val txt = resolveTextStrict(project, nonSubTexts, op.textId, op.textIndex)
+                        val txt = resolveLiveText(op.textId, op.textIndex)
                         if (txt == null && !isDeferredTextIdx) {
                             issues += AiPlanValidationIssue(idx, kind, "Target text overlay not found")
                             return@forEachIndexed
@@ -242,8 +293,28 @@ object AiPlanValidator {
                             issues += AiPlanValidationIssue(idx, kind, "Text overlay track is locked")
                             return@forEachIndexed
                         }
+                    } else if (op.clipId.equals("all", true)) {
+                        val liveUnlocked = sortedClips.any { it.id !in deletedClipIds && it.trackId !in lockedTrackIds }
+                        if (!liveUnlocked && potentialNewClips == 0) {
+                            issues += AiPlanValidationIssue(idx, kind, "No unlocked clips available for keyframe")
+                            return@forEachIndexed
+                        }
+                    } else if (!op.clipId.isNullOrBlank() || op.clipIndex != null) {
+                        val c = resolveLiveClip(op.clipId, op.clipIndex)
+                        if (c == null && !isDeferredNewClipIndex) {
+                            issues += AiPlanValidationIssue(
+                                idx,
+                                kind,
+                                "Target clip not found for keyframe (id=${op.clipId ?: "null"}, index=${op.clipIndex ?: "null"})"
+                            )
+                            return@forEachIndexed
+                        }
+                        if (c != null && c.trackId in lockedTrackIds) {
+                            issues += AiPlanValidationIssue(idx, kind, "Clip '${c.displayName}' is on a locked track")
+                            return@forEachIndexed
+                        }
                     } else {
-                        val c = resolveClipStrict(sortedClips, op.clipId, op.clipIndex) ?: sortedClips.firstOrNull()
+                        val c = sortedClips.firstOrNull { it.id !in deletedClipIds }
                         if (c == null && potentialNewClips == 0) {
                             issues += AiPlanValidationIssue(idx, kind, "Target clip not found for keyframe")
                             return@forEachIndexed
@@ -255,8 +326,22 @@ object AiPlanValidator {
                     }
                 }
                 "apply_motion_preset" -> {
-                    if (op.motionPreset.isNullOrBlank()) {
-                        issues += AiPlanValidationIssue(idx, kind, "Missing motionPreset")
+                    if (op.motionPreset.isNullOrBlank() || !AiTimelineBuilder.isKnownMotionPreset(op.motionPreset)) {
+                        issues += AiPlanValidationIssue(
+                            idx,
+                            kind,
+                            "Unrecognized motionPreset '${op.motionPreset ?: "null"}'"
+                        )
+                        return@forEachIndexed
+                    }
+                }
+                "set_color" -> {
+                    if (!op.colorPreset.isNullOrBlank() && !AiTimelineBuilder.isKnownColorPreset(op.colorPreset)) {
+                        issues += AiPlanValidationIssue(
+                            idx,
+                            kind,
+                            "Unrecognized colorPreset '${op.colorPreset}'"
+                        )
                         return@forEachIndexed
                     }
                 }
@@ -342,14 +427,19 @@ object AiPlanValidator {
                     }
                 }
                 "update_text", "delete_text" -> {
-                    val isDeferredTextIdx = op.textId.isNullOrBlank() &&
-                        op.textIndex != null &&
-                        op.textIndex >= nonSubTexts.size &&
-                        op.textIndex < nonSubTexts.size + potentialNewTexts
-                    val match = resolveTextStrict(project, nonSubTexts, op.textId, op.textIndex)
-                        ?: if (op.textId.isNullOrBlank() && op.textIndex == null) nonSubTexts.firstOrNull() else null
-                    if (match == null && !isDeferredTextIdx) {
-                        issues += AiPlanValidationIssue(idx, kind, "Target text overlay not found")
+                    val requestedTextId = op.textId?.trim().orEmpty()
+                    if (requestedTextId.isEmpty()) {
+                        issues += AiPlanValidationIssue(
+                            idx,
+                            kind,
+                            "Missing required stable textId for $kind (index fallback disabled)"
+                        )
+                        return@forEachIndexed
+                    }
+                    val isTempTextRef = requestedTextId in knownTempTextIds
+                    val match = if (isTempTextRef) null else resolveLiveText(requestedTextId, null)
+                    if (match == null && !isTempTextRef) {
+                        issues += AiPlanValidationIssue(idx, kind, "Target text overlay not found (id=$requestedTextId)")
                         return@forEachIndexed
                     }
                     if (match != null && match.trackId in lockedTrackIds) {
@@ -455,18 +545,173 @@ object AiPlanValidator {
                         return@forEachIndexed
                     }
                 }
+                "insert_clip_from_asset" -> {
+                    val assetId = op.assetId?.trim().orEmpty()
+                    if (assetId.isEmpty()) {
+                        issues += AiPlanValidationIssue(idx, kind, "Missing assetId for insert_clip_from_asset")
+                        return@forEachIndexed
+                    }
+                    val asset = project.findMediaAsset(assetId)
+                    if (asset == null) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '$assetId' not found in project registry")
+                        return@forEachIndexed
+                    }
+                    if (!asset.isAvailable || asset.processingStatus == AssetStatus.MISSING) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is missing/unavailable")
+                        return@forEachIndexed
+                    }
+                    if (asset.processingStatus == AssetStatus.UNSUPPORTED) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is unsupported")
+                        return@forEachIndexed
+                    }
+                    if (asset.mediaType == MediaAssetType.AUDIO) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is audio-only; use insert_audio_from_asset")
+                        return@forEachIndexed
+                    }
+                    val destName = op.targetTrack?.trim()?.takeIf { it.isNotEmpty() } ?: "V1"
+                    val destTrack = project.tracks.firstOrNull {
+                        it.type == EditorTrackType.VIDEO && (it.id == destName || it.name.equals(destName, true))
+                    }
+                    if (destTrack != null && destTrack.id in lockedTrackIds) {
+                        issues += AiPlanValidationIssue(idx, kind, "Destination video track '${destTrack.name}' is locked")
+                        return@forEachIndexed
+                    }
+                    if (op.timelineStartSec != null && op.timelineStartSec < 0.0) {
+                        issues += AiPlanValidationIssue(idx, kind, "timelineStartSec must be >= 0")
+                        return@forEachIndexed
+                    }
+                    if (op.trimStartSec != null && op.trimEndSec != null && op.trimEndSec <= op.trimStartSec + 0.1) {
+                        issues += AiPlanValidationIssue(idx, kind, "trimEndSec must be greater than trimStartSec")
+                        return@forEachIndexed
+                    }
+                }
+                "insert_audio_from_asset" -> {
+                    val assetId = op.assetId?.trim().orEmpty()
+                    if (assetId.isEmpty()) {
+                        issues += AiPlanValidationIssue(idx, kind, "Missing assetId for insert_audio_from_asset")
+                        return@forEachIndexed
+                    }
+                    val asset = project.findMediaAsset(assetId)
+                    if (asset == null) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '$assetId' not found in project registry")
+                        return@forEachIndexed
+                    }
+                    if (!asset.isAvailable || asset.processingStatus == AssetStatus.MISSING) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is missing/unavailable")
+                        return@forEachIndexed
+                    }
+                    if (asset.processingStatus == AssetStatus.UNSUPPORTED) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is unsupported")
+                        return@forEachIndexed
+                    }
+                    if (asset.mediaType == MediaAssetType.IMAGE) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' is an image and has no audio")
+                        return@forEachIndexed
+                    }
+                    if (asset.mediaType == MediaAssetType.VIDEO && !asset.hasAudio) {
+                        issues += AiPlanValidationIssue(idx, kind, "Media asset '${asset.displayName}' has no audio stream")
+                        return@forEachIndexed
+                    }
+                    val destName = op.targetTrack?.trim()?.takeIf { it.isNotEmpty() } ?: "A1"
+                    val destTrack = project.tracks.firstOrNull {
+                        it.type == EditorTrackType.AUDIO && (it.id == destName || it.name.equals(destName, true))
+                    }
+                    if (destTrack != null && destTrack.id in lockedTrackIds) {
+                        issues += AiPlanValidationIssue(idx, kind, "Destination audio track '${destTrack.name}' is locked")
+                        return@forEachIndexed
+                    }
+                    if (op.timelineStartSec != null && op.timelineStartSec < 0.0) {
+                        issues += AiPlanValidationIssue(idx, kind, "timelineStartSec must be >= 0")
+                        return@forEachIndexed
+                    }
+                    if (op.trimStartSec != null && op.trimEndSec != null && op.trimEndSec <= op.trimStartSec + 0.1) {
+                        issues += AiPlanValidationIssue(idx, kind, "trimEndSec must be greater than trimStartSec")
+                        return@forEachIndexed
+                    }
+                }
             }
 
             valid += op
-            if (kind == "split_clip" || kind == "duplicate_clip" || kind == "freeze_frame") {
-                potentialNewClips++
-            } else if (kind == "add_text") {
-                potentialNewTexts++
+            val aliasTemp = op.tempId?.trim()?.takeIf { it.isNotEmpty() }
+            val aliasCreated = op.createdClipId?.trim()?.takeIf { it.isNotEmpty() }
+            when (kind) {
+                "split_clip", "duplicate_clip", "insert_clip_from_asset" -> {
+                    potentialNewClips++
+                    aliasTemp?.let { knownTempClipIds += it }
+                    aliasCreated?.let { knownTempClipIds += it }
+                }
+                "freeze_frame" -> {
+                    val c = resolvedClip
+                    val atMs = ((op.atTimelineSec ?: c?.let { it.timelineStartMs / 1000.0 }) ?: -1.0) * 1000.0
+                    val splitsMidClip = c != null &&
+                        atMs > c.timelineStartMs + 250.0 &&
+                        atMs < c.timelineEndMs - 250.0
+                    potentialNewClips += if (splitsMidClip) 2 else 1
+                    aliasTemp?.let { knownTempClipIds += it }
+                    aliasCreated?.let { knownTempClipIds += it }
+                }
+                "delete_clip" -> {
+                    resolvedClip?.id?.let { deletedClipIds += it }
+                    if (!op.clipId.isNullOrBlank()) knownTempClipIds.remove(op.clipId.trim())
+                }
+                "add_text" -> {
+                    potentialNewTexts++
+                    aliasTemp?.let { knownTempTextIds += it }
+                }
+                "insert_audio_from_asset" -> {
+                    aliasTemp?.let { knownTempAudioIds += it }
+                }
+                "delete_text" -> {
+                    val match = resolveLiveText(op.textId, null)
+                    match?.id?.let { deletedTextIds += it }
+                    if (!op.textId.isNullOrBlank()) knownTempTextIds.remove(op.textId.trim())
+                }
             }
             actions += describeOperationHuman(op, project)
         }
 
+        val skippedIssues = issues.filter { it.wasSkipped }
+        val reasonsSummary = skippedIssues.take(12).joinToString("; ") { issue ->
+            "${issue.opName}:${classifyReasonCode(issue.reason)}"
+        }
+        KrypticDiagnostics.log(
+            category = "ai_validator",
+            action = "validate_summary",
+            details = "incomingOps=${operations.size}, validOps=${valid.size}, skipped=${skippedIssues.size}, " +
+                "warnings=${issues.size - skippedIssues.size}" +
+                if (reasonsSummary.isNotBlank()) ", reasons=[$reasonsSummary]" else ""
+        )
         return AiPlanValidationResult(validOps = valid, issues = issues, actionLines = actions)
+    }
+
+    private fun classifyReasonCode(reason: String): String {
+        val lower = reason.lowercase(Locale.US)
+        return when {
+            lower.contains("unsupported tool") -> "unsupported_op"
+            lower.contains("nan/infinite") -> "non_finite"
+            lower.contains("not found") -> "target_not_found"
+            lower.contains("locked") -> "track_locked"
+            lower.contains("aspect ratio") -> "bad_aspect_ratio"
+            lower.contains("still image") -> "is_still_image"
+            lower.contains("split point") -> "bad_split_point"
+            lower.contains("trim end") -> "bad_trim_range"
+            lower.contains("toindex") -> "bad_reorder_index"
+            lower.contains("speed") -> "speed_out_of_range"
+            lower.contains("unrecognized motionpreset") -> "unknown_motion_preset"
+            lower.contains("unrecognized colorpreset") -> "unknown_color_preset"
+            lower.contains("no embedded audio") -> "no_embedded_audio"
+            lower.contains("freeze frame duration") -> "bad_freeze_duration"
+            lower.contains("cannot be empty") -> "empty_text"
+            lower.contains("missing required stable") -> "missing_stable_id"
+            lower.contains("missing assetid") -> "missing_asset_id"
+            lower.contains("not found in project registry") -> "asset_not_found"
+            lower.contains("missing/unavailable") -> "asset_unavailable"
+            lower.contains("is unsupported") -> "asset_unsupported"
+            lower.contains("is audio-only") || lower.contains("is an image and has no audio") -> "asset_wrong_type"
+            lower.contains("has no audio stream") -> "asset_no_audio"
+            lower.contains("subtitle cue") -> "missing_subtitle_cue"
+            else -> "invalid_arg"
+        }
     }
 
     fun formatIssuesForRepairPrompt(issues: List<AiPlanValidationIssue>): String {
@@ -516,6 +761,14 @@ object AiPlanValidator {
             "freeze_frame" -> "Insert ${fmt2(op.durationSec ?: 2.0)}s freeze frame on $targetLabel"
             "normalize_audio" -> "Level loudness across ${if (op.clipId.equals("all", true) || (op.clipId == null && op.clipIndex == null)) "all speaking clips" else targetLabel}"
             "apply_face_pan" -> "Add face-tracking pan keyframes on $targetLabel"
+            "insert_clip_from_asset" -> {
+                val assetName = project.findMediaAsset(op.assetId)?.displayName?.take(22) ?: op.assetId.orEmpty().take(12)
+                "Insert $assetName onto ${op.targetTrack ?: "V1"}"
+            }
+            "insert_audio_from_asset" -> {
+                val assetName = project.findMediaAsset(op.assetId)?.displayName?.take(22) ?: op.assetId.orEmpty().take(12)
+                "Insert audio $assetName onto ${op.targetTrack ?: "A1"}"
+            }
             else -> kind.replace('_', ' ').replaceFirstChar { it.uppercase() }
         }
     }

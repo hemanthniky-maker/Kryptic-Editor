@@ -48,8 +48,11 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -1142,7 +1145,8 @@ fun KrypticAiMagicBottomSheet(
     onTogglePreviewBeforeApply: (Boolean) -> Unit = {},
     onSaveCustomRules: (String) -> Unit = {},
     onConfirmPendingPlan: () -> Unit = {},
-    onDismissPendingPlan: () -> Unit = {}
+    onDismissPendingPlan: () -> Unit = {},
+    onTogglePendingOp: (Int) -> Unit = {}
 ) {
     var promptText by remember { mutableStateOf("") }
     var selectedPreset by remember { mutableStateOf<AiMagicPreset?>(null) }
@@ -1616,10 +1620,17 @@ fun KrypticAiMagicBottomSheet(
 
             // Plan Diff Preview Card (when Preview Plan Before Applying is enabled)
             if (pendingPlanPreview != null) {
+                val hasInteractiveOps = pendingPlanPreview.usePatchMode && pendingPlanPreview.operations.isNotEmpty()
+                val approvedCount = pendingPlanPreview.approvedOpIndices.size
+                val canApplyPlan = !hasInteractiveOps || approvedCount > 0
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    border = BorderStroke(
+                        1.dp,
+                        if (pendingPlanPreview.hasRevisionConflict) StatusAmber.copy(alpha = 0.7f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("ai_pending_plan_card")
@@ -1629,28 +1640,96 @@ fun KrypticAiMagicBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Preview Planned Edits (${pendingPlanPreview.actionLines.size})",
+                            text = if (hasInteractiveOps) {
+                                "Preview Planned Edits ($approvedCount/${pendingPlanPreview.operations.size} selected)"
+                            } else {
+                                "Preview Planned Edits (${pendingPlanPreview.actionLines.size})"
+                            },
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        pendingPlanPreview.actionLines.take(12).forEach { line ->
-                            Row(
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        if (pendingPlanPreview.hasRevisionConflict && !pendingPlanPreview.conflictMessage.isNullOrBlank()) {
+                            Surface(
+                                color = StatusAmber.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, StatusAmber.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_plan_conflict_banner")
                             ) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = StatusGreen,
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Warning,
+                                        contentDescription = "Timeline changed warning",
+                                        tint = StatusAmber,
+                                        modifier = Modifier
+                                            .padding(top = 1.dp)
+                                            .size(16.dp)
+                                    )
+                                    Text(
+                                        text = pendingPlanPreview.conflictMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                        if (hasInteractiveOps) {
+                            pendingPlanPreview.operations.take(24).forEachIndexed { idx, op ->
+                                val isChecked = idx in pendingPlanPreview.approvedOpIndices
+                                val line = pendingPlanPreview.actionLines.getOrNull(idx)
+                                    ?: "${op.op}${op.clipId?.let { " ($it)" } ?: ""}"
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .size(14.dp)
-                                )
-                                Text(
-                                    text = line,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onTogglePendingOp(idx) }
+                                        .padding(end = 6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { onTogglePendingOp(idx) },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("ai_plan_op_checkbox_$idx")
+                                    )
+                                    Text(
+                                        text = line,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isChecked) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
+                            pendingPlanPreview.actionLines.take(12).forEach { line ->
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = StatusGreen,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(14.dp)
+                                    )
+                                    Text(
+                                        text = line,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                         val skippedIssues = pendingPlanPreview.validationIssues.filter { it.wasSkipped }
@@ -1677,13 +1756,20 @@ fun KrypticAiMagicBottomSheet(
                             }
                             Button(
                                 onClick = onConfirmPendingPlan,
+                                enabled = canApplyPlan,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
                                     .testTag("ai_plan_apply_button")
                             ) {
-                                Text("Apply Plan", fontWeight = FontWeight.Bold)
+                                val applyLabel = when {
+                                    hasInteractiveOps && pendingPlanPreview.hasRevisionConflict -> "Apply Valid ($approvedCount)"
+                                    hasInteractiveOps -> "Apply ($approvedCount)"
+                                    pendingPlanPreview.hasRevisionConflict -> "Apply Valid Ops"
+                                    else -> "Apply Plan"
+                                }
+                                Text(applyLabel, fontWeight = FontWeight.Bold)
                             }
                         }
                     }

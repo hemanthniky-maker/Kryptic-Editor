@@ -309,6 +309,7 @@ fun EditorScreen(
     onSetCustomEditingRules: (String) -> Unit = {},
     onConfirmPendingAiPlan: () -> Unit = {},
     onDismissPendingAiPlan: () -> Unit = {},
+    onTogglePendingAiOp: (Int) -> Unit = {},
     onResolvePending4kImport: (FourKDownscaleOption, Boolean) -> Unit = { _, _ -> },
     onCancel4kTranscode: () -> Unit = {},
     onToggleFillAspectFrame: () -> Unit = {},
@@ -1430,7 +1431,8 @@ fun EditorScreen(
             onTogglePreviewBeforeApply = onSetPreviewPlanBeforeApply,
             onSaveCustomRules = onSetCustomEditingRules,
             onConfirmPendingPlan = onConfirmPendingAiPlan,
-            onDismissPendingPlan = onDismissPendingAiPlan
+            onDismissPendingPlan = onDismissPendingAiPlan,
+            onTogglePendingOp = onTogglePendingAiOp
         )
     }
 
